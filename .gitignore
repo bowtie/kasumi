@@ -1,0 +1,5 @@
+# Build output
+/target/
+
+# Kasumi (separate RTSS overlay project), kept here for reference only
+/mado/

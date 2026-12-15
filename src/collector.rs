@@ -1,0 +1,1059 @@
+//! Frame data collector: reads Windows event tracing (ETW) and keeps per-process frame statistics.
+//!
+//! - Presented frames: DXGI and Direct3D 9 present calls, plus DxgKrnl flips from other APIs
+//!   (Vulkan, OpenGL). With frame generation the generated frames are presented too, so this counts them.
+//! - Real frames: NVIDIA Reflex PC Latency (PCLStats) markers, one simulation start per rendered frame.
+//! - CPU busy per real frame: simulation, render submit and present spans per Reflex frame. The idea of
+//!   summing them comes from Special K (no Special K code is used); when the engine runs the game and
+//!   render threads in parallel, the slower thread is used instead of the sum.
+//! - Displayed frames: when each present actually reached the screen (DxgKrnl flip and vsync events),
+//!   like PresentMon's MsBetweenDisplayChange.
+//! - GPU busy: time during which at least one of the process's GPU packets was running on any engine.
+//!
+//! The DxgKrnl event ids, field names and the present -> submit sequence -> flip -> vsync linking, as well
+//! as the GPU packet queue model, follow PresentMon (https://github.com/GameTechDev/PresentMon):
+//!   Copyright (C) 2017-2026 Intel Corporation
+//!   Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved
+//!   SPDX-License-Identifier: MIT
+//! The logic here is a simplified Rust re-implementation, not a copy of its code.
+//!
+//! Needs administrator rights (real-time event tracing).
+
+use ferrisetw::parser::Parser;
+use ferrisetw::provider::{EventFilter, Provider};
+use ferrisetw::schema_locator::SchemaLocator;
+use ferrisetw::trace::{stop_trace_by_name, TraceTrait, UserTrace};
+use ferrisetw::EventRecord;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
+
+
+const DXGI: &str = "ca11c036-0102-4a2d-a6ad-f03cfed5d3c9"; // Microsoft-Windows-DXGI
+const D3D9: &str = "783aca0a-790e-4d7f-8451-aa850511c6b9"; // Microsoft-Windows-D3D9
+const PCL: &str = "0d216f06-82a6-4d49-bc4f-8f38ae56efab"; // PCLStatsTraceLoggingProvider (NVIDIA Reflex)
+const DXGK: &str = "802ec45a-1e99-4b83-9920-87c98277ba9d"; // Microsoft-Windows-DxgKrnl
+
+const DXGI_PRESENT_START: u16 = 42;
+const DXGI_PRESENT_MPO_START: u16 = 55;
+const D3D9_PRESENT_START: u16 = 1;
+
+// DxgKrnl event ids (from PresentMon's Microsoft_Windows_DxgKrnl.h)
+const VSYNC_DPC: u16 = 17;
+const DEVICE_START: u16 = 27;
+const DEVICE_STOP: u16 = 28;
+const DEVICE_DCSTART: u16 = 29;
+const CONTEXT_START: u16 = 30;
+const CONTEXT_STOP: u16 = 31;
+const CONTEXT_DCSTART: u16 = 32;
+const MMIO_FLIP: u16 = 116;
+const BLIT: u16 = 166;
+const FLIP: u16 = 168;
+const PRESENT_HISTORY_START: u16 = 171;
+const DMA_PACKET_START: u16 = 175;
+const DMA_PACKET_INFO: u16 = 177;
+const QUEUE_PACKET_START: u16 = 178;
+const QUEUE_PACKET_STOP: u16 = 180;
+const QUEUE_PACKET_START_WAIT: u16 = 244;
+const FLIP_MPO: u16 = 252;
+const MMIO_FLIP_MPO: u16 = 259;
+const INDEPENDENT_FLIP: u16 = 266;
+const VSYNC_DPC_MPO: u16 = 273;
+const HSYNC_DPC_MPO: u16 = 382;
+const HWQUEUE_START: u16 = 422;
+const HWQUEUE_STOP: u16 = 423;
+const HWQUEUE_DCSTART: u16 = 424;
+const DXGK_EVENTS: &[u16] = &[
+    VSYNC_DPC, DEVICE_START, DEVICE_STOP, DEVICE_DCSTART, CONTEXT_START, CONTEXT_STOP, CONTEXT_DCSTART, MMIO_FLIP,
+    BLIT, FLIP, PRESENT_HISTORY_START, DMA_PACKET_START, DMA_PACKET_INFO, QUEUE_PACKET_START, QUEUE_PACKET_STOP,
+    QUEUE_PACKET_START_WAIT, FLIP_MPO, MMIO_FLIP_MPO, INDEPENDENT_FLIP, VSYNC_DPC_MPO, HSYNC_DPC_MPO, HWQUEUE_START,
+    HWQUEUE_STOP, HWQUEUE_DCSTART,
+];
+// Keywords Base | Resource | LongHaul | Present. PresentMon never uses the Performance keyword bit.
+const DXGK_KEYWORDS: u64 = 0x0800_0841;
+const DXGK_RUNDOWN_KEYWORDS: u64 = 0x840;
+
+const PACKET_MMIOFLIP: u32 = 3;
+const PACKET_SOFTWARE: u32 = 7;
+const FLIP_IMMEDIATE: u32 = 2;
+// FlipEntryStatus values that mean "not on screen yet"
+const FLIP_WAIT_VSYNC: u32 = 5;
+const FLIP_WAIT_PASSIVE: u32 = 13;
+const FLIP_WAIT_POST: u32 = 14;
+const MODEL_REDIRECTED_GDI: u32 = 1;
+const DMA_COMPLETED: u32 = 1;
+
+// PCLStats markers (values from NVIDIA's public pclstats.h)
+const SIMULATION_START: u32 = 0;
+const SIMULATION_END: u32 = 1;
+const RENDERSUBMIT_START: u32 = 2;
+const RENDERSUBMIT_END: u32 = 3;
+const PRESENT_START: u32 = 4;
+const PRESENT_END: u32 = 5;
+
+const TICKS_PER_SEC: i64 = 10_000_000; // event timestamps are in 100 ns units
+const TICKS_PER_MS: f64 = 10_000.0;
+const WINDOW: i64 = TICKS_PER_SEC; // stats over the last second
+const KEEP: i64 = 3 * TICKS_PER_SEC;
+const MAX_QUEUED_PACKETS: usize = 1024;
+
+macro_rules! get {
+    ($parser:expr, $t:ty, $name:expr) => {
+        $parser.try_parse::<$t>($name).ok()
+    };
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum Mode {
+    Unknown,
+    LegacyFlip,
+    IndependentFlip,
+    MpoFlip,
+    Composed,
+    ComposedCopy,
+}
+
+impl Mode {
+    fn name(self) -> &'static str {
+        match self {
+            Mode::Unknown => "unknown",
+            Mode::LegacyFlip => "fullscreen flip",
+            Mode::IndependentFlip => "independent flip",
+            Mode::MpoFlip => "MPO flip",
+            Mode::Composed => "composed by DWM (display time not tracked yet)",
+            Mode::ComposedCopy => "composed copy (display time not tracked yet)",
+        }
+    }
+}
+
+struct Present {
+    pid: u32,
+    start: i64,
+    seq: Option<u32>,
+    mode: Mode,
+    screen: Option<i64>,
+    screen_on_queue_done: bool, // legacy flip without a separate flip event: displayed when the packet completes
+}
+
+/// One Reflex frame's markers.
+#[derive(Default)]
+struct PclFrame {
+    t: [Option<i64>; 6],
+}
+
+#[derive(Default)]
+struct Proc {
+    presents: VecDeque<i64>,         // present timestamps
+    sim_starts: VecDeque<i64>,       // Reflex simulation-start timestamps (one per real frame)
+    frames: BTreeMap<u64, PclFrame>, // open Reflex frames by frame id
+    latency: VecDeque<(i64, f64)>,   // (timestamp, simulation start -> present start ms): pipeline depth
+    displayed: VecDeque<i64>,        // screen times
+    gpu_busy: VecDeque<(i64, i64)>,  // (end, duration) of busy intervals
+    gpu_running: u32,
+    gpu_run_start: i64,
+    last_runtime_present: i64,
+    markers: BTreeMap<u32, u64>, // Reflex marker counts by type (diagnostics)
+    last_frame: [u64; 6],        // latest FrameID seen per marker 0-5 (diagnostics)
+    spans: [VecDeque<(i64, f64)>; 3], // (end timestamp, ms) of simulation, render submit and present spans
+}
+
+struct Ctx {
+    node: (u64, u32),
+    pid: Option<u32>,
+    hwqueue: bool,
+}
+
+struct Pkt {
+    ctx: u64,
+    seq: u32,
+    pid: Option<u32>,
+    done: bool,
+}
+
+#[derive(Default)]
+struct State {
+    now: i64,
+    procs: HashMap<u32, Proc>,
+    pcl_events: u64,
+    events: u64, // all events received (diagnostics)
+    process_end: Option<String>, // set if the event processing thread returned
+    // display path
+    next_id: u64,
+    presents: HashMap<u64, Present>,
+    by_thread: HashMap<u32, u64>,
+    by_seq: HashMap<u32, Vec<u64>>,
+    // GPU path
+    devices: HashMap<u64, u64>, // hDevice -> adapter
+    contexts: HashMap<u64, Ctx>,
+    nodes: HashMap<(u64, u32), VecDeque<Pkt>>,
+    // diagnostics
+    dxgk_counts: BTreeMap<u16, u64>,
+    dxgk_parse_errors: BTreeMap<u16, u64>,
+    mpo_status: BTreeMap<(u32, bool), u64>, // (FlipEntryStatusAfterFlip, matched a present) -> count
+    mmio_flags: BTreeMap<(u32, bool), u64>, // (MMIOFlip Flags, matched a present) -> count
+    last_mpo_seqs: Vec<u32>,                // recent MPO flip submit sequences (diagnostics)
+    last_hsync: String,                     // last HSync DPC FlipSubmitSequence bytes (diagnostics)
+}
+
+fn trim(q: &mut VecDeque<i64>, now: i64) {
+    while q.front().is_some_and(|&t| t < now - KEEP) {
+        q.pop_front();
+    }
+}
+
+fn trim_pairs<T>(q: &mut VecDeque<(i64, T)>, now: i64) {
+    while q.front().is_some_and(|(t, _)| *t < now - KEEP) {
+        q.pop_front();
+    }
+}
+
+fn usable_pid(pid: u32) -> Option<u32> {
+    (pid != 0 && pid != 4).then_some(pid)
+}
+
+impl State {
+    fn new_present(&mut self, pid: u32, tid: u32, ts: i64) -> u64 {
+        self.next_id += 1;
+        let id = self.next_id;
+        self.presents.insert(
+            id,
+            Present { pid, start: ts, seq: None, mode: Mode::Unknown, screen: None, screen_on_queue_done: false },
+        );
+        self.by_thread.insert(tid, id);
+        let p = self.procs.entry(pid).or_default();
+        p.presents.push_back(ts);
+        trim(&mut p.presents, ts);
+        id
+    }
+
+    /// The present a DxgKrnl event on this thread belongs to: the latest one started on the thread.
+    fn thread_present(&self, tid: u32) -> Option<u64> {
+        self.by_thread.get(&tid).copied().filter(|id| self.presents.contains_key(id))
+    }
+
+    /// Present waiting for a flip event: the thread's present, else the process's oldest recent one
+    /// without a submit sequence (for runtimes that submit flips from another thread).
+    fn present_for_flip(&self, pid: u32, tid: u32, ts: i64) -> Option<u64> {
+        if let Some(id) = self.thread_present(tid).filter(|id| self.presents[id].seq.is_none()) {
+            return Some(id);
+        }
+        self.presents
+            .iter()
+            .filter(|(_, p)| p.pid == pid && p.seq.is_none() && ts - p.start < TICKS_PER_SEC / 5)
+            .min_by_key(|(_, p)| p.start)
+            .map(|(&id, _)| id)
+    }
+
+    fn present_by_seq(&self, seq: u32) -> Option<u64> {
+        self.by_seq
+            .get(&seq)?
+            .iter()
+            .filter(|id| self.presents.get(id).is_some_and(|p| p.screen.is_none()))
+            .min_by_key(|id| self.presents[id].start)
+            .copied()
+    }
+
+    fn set_screen(&mut self, id: u64, ts: i64) {
+        let Some(p) = self.presents.get_mut(&id) else { return };
+        if p.screen.is_some() {
+            return;
+        }
+        p.screen = Some(ts);
+        let pid = p.pid;
+        let proc_ = self.procs.entry(pid).or_default();
+        proc_.displayed.push_back(ts);
+        trim(&mut proc_.displayed, ts);
+    }
+
+    fn screen_by_seq(&mut self, seq: u32, ts: i64) {
+        if let Some(id) = self.present_by_seq(seq) {
+            self.set_screen(id, ts);
+        }
+    }
+
+    fn cleanup(&mut self) {
+        let cutoff = self.now - KEEP;
+        self.presents.retain(|_, p| p.start >= cutoff);
+        let presents = &self.presents;
+        self.by_thread.retain(|_, id| presents.contains_key(id));
+        self.by_seq.retain(|_, ids| {
+            ids.retain(|id| presents.contains_key(id));
+            !ids.is_empty()
+        });
+    }
+
+    // ---- GPU packet queues ----
+
+    fn gpu_start(&mut self, pid: Option<u32>, ts: i64) {
+        let Some(pid) = pid else { return };
+        let p = self.procs.entry(pid).or_default();
+        p.gpu_running += 1;
+        if p.gpu_running == 1 {
+            p.gpu_run_start = ts;
+        }
+    }
+
+    fn gpu_stop(&mut self, pid: Option<u32>, ts: i64) {
+        let Some(pid) = pid else { return };
+        let p = self.procs.entry(pid).or_default();
+        if p.gpu_running == 0 {
+            return;
+        }
+        p.gpu_running -= 1;
+        if p.gpu_running == 0 && ts > p.gpu_run_start {
+            p.gpu_busy.push_back((ts, ts - p.gpu_run_start));
+            trim_pairs(&mut p.gpu_busy, ts);
+        }
+    }
+
+    fn enqueue(&mut self, ctx: u64, seq: u32, wait: bool, ts: i64) {
+        let Some(c) = self.contexts.get(&ctx) else { return };
+        let node = c.node;
+        let pid = if wait { None } else { c.pid };
+        let q = self.nodes.entry(node).or_default();
+        q.push_back(Pkt { ctx, seq, pid, done: false });
+        let len = q.len();
+        if len == 1 {
+            self.gpu_start(pid, ts);
+        } else if len > MAX_QUEUED_PACKETS {
+            self.retire_front(node, ts);
+        }
+    }
+
+    fn complete(&mut self, ctx: u64, seq: u32, ts: i64) {
+        let Some(c) = self.contexts.get(&ctx) else { return };
+        let node = c.node;
+        let Some(q) = self.nodes.get_mut(&node) else { return };
+        let Some(idx) = q.iter().position(|k| k.ctx == ctx && k.seq == seq) else { return };
+        if idx == 0 {
+            self.retire_front(node, ts);
+        } else {
+            q[idx].done = true; // finished out of order; retired without time when it reaches the front
+        }
+    }
+
+    fn retire_front(&mut self, node: (u64, u32), ts: i64) {
+        let Some(q) = self.nodes.get_mut(&node) else { return };
+        let Some(front) = q.pop_front() else { return };
+        self.gpu_stop(front.pid, ts);
+        loop {
+            let q = self.nodes.get_mut(&node).unwrap();
+            match q.front() {
+                Some(k) if k.done => {
+                    q.pop_front();
+                }
+                Some(k) => {
+                    let pid = k.pid;
+                    self.gpu_start(pid, ts);
+                    break;
+                }
+                None => break,
+            }
+        }
+    }
+
+    fn drop_node(&mut self, node: (u64, u32), ts: i64) {
+        while self.nodes.get(&node).is_some_and(|q| !q.is_empty()) {
+            self.retire_front(node, ts);
+        }
+        self.nodes.remove(&node);
+    }
+
+    // ---- DxgKrnl ----
+
+    fn dxgk(&mut self, rec: &EventRecord, parser: &Parser) -> Option<()> {
+        let id = rec.event_id();
+        let ts = rec.raw_timestamp();
+        let pid = rec.process_id();
+        let tid = rec.thread_id();
+        match id {
+            // display path
+            FLIP | FLIP_MPO => {
+                let pres = match self.present_for_flip(pid, tid, ts) {
+                    Some(p) => p,
+                    // No runtime present (Vulkan, OpenGL): the flip itself is the present.
+                    None if self.procs.get(&pid).is_none_or(|p| ts - p.last_runtime_present > TICKS_PER_SEC) => {
+                        self.new_present(pid, tid, ts)
+                    }
+                    None => return Some(()),
+                };
+                let p = self.presents.get_mut(&pres)?;
+                if id == FLIP_MPO {
+                    p.mode = Mode::MpoFlip;
+                } else {
+                    p.mode = Mode::LegacyFlip;
+                    let mmio = get!(parser, u32, "MMIOFlip").unwrap_or(1);
+                    p.screen_on_queue_done = mmio == 0;
+                }
+            }
+            BLIT => {
+                if let Some(pres) = self.thread_present(tid) {
+                    self.presents.get_mut(&pres)?.mode = Mode::ComposedCopy;
+                }
+            }
+            PRESENT_HISTORY_START => {
+                let model = get!(parser, u32, "Model")?;
+                if model != MODEL_REDIRECTED_GDI {
+                    if let Some(pres) = self.thread_present(tid) {
+                        let p = self.presents.get_mut(&pres)?;
+                        if p.mode == Mode::Unknown {
+                            p.mode = Mode::Composed;
+                        }
+                    }
+                }
+            }
+            QUEUE_PACKET_START => {
+                let packet = get!(parser, u32, "PacketType")?;
+                let seq = get!(parser, u32, "SubmitSequence")?;
+                let ctx = get!(parser, u64, "hContext")?;
+                let present = get!(parser, u32, "bPresent").unwrap_or(0) != 0;
+                if packet == PACKET_MMIOFLIP || packet == PACKET_SOFTWARE || present {
+                    if let Some(pres) = self.present_for_flip(pid, tid, ts) {
+                        self.presents.get_mut(&pres)?.seq = Some(seq);
+                        self.by_seq.entry(seq).or_default().push(pres);
+                    }
+                }
+                self.claim_context(ctx, pid);
+                if self.contexts.get(&ctx).is_some_and(|c| c.hwqueue) {
+                    self.enqueue(ctx, seq, false, ts);
+                }
+            }
+            QUEUE_PACKET_START_WAIT => {
+                let ctx = get!(parser, u64, "hContext")?;
+                let seq = get!(parser, u32, "SubmitSequence")?;
+                self.claim_context(ctx, pid);
+                if self.contexts.get(&ctx).is_some_and(|c| c.hwqueue) {
+                    self.enqueue(ctx, seq, true, ts);
+                }
+            }
+            QUEUE_PACKET_STOP => {
+                let ctx = get!(parser, u64, "hContext")?;
+                let seq = get!(parser, u32, "SubmitSequence")?;
+                if self.contexts.get(&ctx).is_some_and(|c| c.hwqueue) {
+                    self.complete(ctx, seq, ts);
+                }
+                if let Some(pres) = self.present_by_seq(seq) {
+                    if self.presents[&pres].screen_on_queue_done {
+                        self.set_screen(pres, ts);
+                    }
+                }
+            }
+            MMIO_FLIP => {
+                let seq = get!(parser, u32, "FlipSubmitSequence")?;
+                let flags = get!(parser, u32, "Flags").unwrap_or(0);
+                *self.mmio_flags.entry((flags, self.present_by_seq(seq).is_some())).or_default() += 1;
+                if let Some(pres) = self.present_by_seq(seq) {
+                    let p = self.presents.get_mut(&pres)?;
+                    if p.mode == Mode::Composed || p.mode == Mode::Unknown {
+                        p.mode = Mode::IndependentFlip;
+                    }
+                    if flags & FLIP_IMMEDIATE != 0 {
+                        self.set_screen(pres, ts);
+                    }
+                }
+            }
+            INDEPENDENT_FLIP => {
+                let seq = get!(parser, u32, "SubmitSequence")?;
+                if let Some(pres) = self.present_by_seq(seq) {
+                    self.presents.get_mut(&pres)?.mode = Mode::IndependentFlip;
+                }
+            }
+            MMIO_FLIP_MPO => {
+                let seq = (get!(parser, u64, "FlipSubmitSequence")? >> 32) as u32;
+                let status = get!(parser, u32, "FlipEntryStatusAfterFlip");
+                let matched = self.present_by_seq(seq).is_some();
+                *self.mpo_status.entry((status.unwrap_or(u32::MAX), matched)).or_default() += 1;
+                self.last_mpo_seqs.push(seq);
+                // Waiting statuses get their screen time from the vsync DPC. Anything else is on screen
+                // now: FlipWaitComplete, and FlipWaitHSync (a tearing flip that lands at the next
+                // scanline, microseconds after this event).
+                if !matches!(status, Some(FLIP_WAIT_VSYNC | FLIP_WAIT_PASSIVE | FLIP_WAIT_POST)) {
+                    self.screen_by_seq(seq, ts);
+                }
+            }
+            VSYNC_DPC => {
+                let seq = (get!(parser, u64, "FlipFenceId")? >> 32) as u32;
+                self.screen_by_seq(seq, ts);
+            }
+            VSYNC_DPC_MPO | HSYNC_DPC_MPO => {
+                let raw: Vec<u8> = get!(parser, Vec<u8>, "FlipSubmitSequence")?;
+                let count = get!(parser, u32, "FlipEntryCount").map_or(usize::MAX, |c| c as usize);
+                if id == HSYNC_DPC_MPO {
+                    self.last_hsync = format!("count {count}, raw {:02x?}", &raw[..raw.len().min(32)]);
+                }
+                for chunk in raw.chunks_exact(8).take(count) {
+                    let v = u64::from_ne_bytes(chunk.try_into().unwrap());
+                    let seq = (v >> 32) as u32;
+                    if seq != 0 {
+                        self.screen_by_seq(seq, ts);
+                    }
+                }
+            }
+
+            // GPU path
+            DEVICE_START | DEVICE_DCSTART => {
+                let adapter = get!(parser, u64, "pDxgAdapter")?;
+                let dev = get!(parser, u64, "hDevice")?;
+                self.devices.insert(dev, adapter);
+            }
+            DEVICE_STOP => {
+                let dev = get!(parser, u64, "hDevice")?;
+                self.devices.remove(&dev);
+            }
+            CONTEXT_START | CONTEXT_DCSTART => {
+                let ctx = get!(parser, u64, "hContext")?;
+                let dev = get!(parser, u64, "hDevice")?;
+                let ordinal = get!(parser, u32, "NodeOrdinal")?;
+                let adapter = *self.devices.get(&dev)?;
+                // Rundown (DCStart) events come from the tracing process, not the context's owner.
+                let owner = if id == CONTEXT_DCSTART { None } else { usable_pid(pid) };
+                self.contexts.insert(ctx, Ctx { node: (adapter, ordinal), pid: owner, hwqueue: false });
+            }
+            CONTEXT_STOP => {
+                let ctx = get!(parser, u64, "hContext")?;
+                self.contexts.remove(&ctx);
+                let children: Vec<u64> = self
+                    .contexts
+                    .iter()
+                    .filter(|(_, c)| c.hwqueue && c.node.0 == ctx)
+                    .map(|(&k, _)| k)
+                    .collect();
+                for k in children {
+                    let c = self.contexts.remove(&k).unwrap();
+                    self.drop_node(c.node, ts);
+                }
+            }
+            HWQUEUE_START | HWQUEUE_DCSTART => {
+                let parent = get!(parser, u64, "hContext")?;
+                let queue = get!(parser, u64, "ParentDxgHwQueue")?;
+                let owner = self.contexts.get(&parent).and_then(|c| c.pid);
+                // Each hardware queue gets its own node so its sequence ids stay in order.
+                // The node key's first half is the parent context, so stopping the parent can find it.
+                self.contexts.insert(queue, Ctx { node: (parent, queue as u32 ^ (queue >> 32) as u32), pid: owner, hwqueue: true });
+            }
+            HWQUEUE_STOP => {
+                let queue = get!(parser, u64, "ParentDxgHwQueue")?;
+                if let Some(c) = self.contexts.remove(&queue) {
+                    self.drop_node(c.node, ts);
+                }
+            }
+            DMA_PACKET_START => {
+                let ctx = get!(parser, u64, "hContext")?;
+                let seq = get!(parser, u32, "ulQueueSubmitSequence")?;
+                if seq != 0 && self.contexts.get(&ctx).is_some_and(|c| !c.hwqueue) {
+                    self.enqueue(ctx, seq, false, ts);
+                }
+            }
+            DMA_PACKET_INFO => {
+                let ctx = get!(parser, u64, "hContext")?;
+                let seq = get!(parser, u32, "ulQueueSubmitSequence")?;
+                if get!(parser, u32, "InterruptType").is_some_and(|t| t != DMA_COMPLETED) {
+                    return Some(());
+                }
+                self.complete(ctx, seq, ts);
+            }
+            _ => {}
+        }
+        Some(())
+    }
+
+    /// Contexts learned from the rundown have no owner; the first packet a process queues on them names it.
+    fn claim_context(&mut self, ctx: u64, pid: u32) {
+        if let (Some(c), Some(pid)) = (self.contexts.get_mut(&ctx), usable_pid(pid)) {
+            if c.pid.is_none() {
+                c.pid = Some(pid);
+            }
+        }
+    }
+
+    // ---- Reflex ----
+
+    fn pcl(&mut self, pid: u32, marker: u32, frame: u64, ts: i64) {
+        self.pcl_events += 1;
+        let p = self.procs.entry(pid).or_default();
+        *p.markers.entry(marker).or_default() += 1;
+        if marker > PRESENT_END {
+            return;
+        }
+        if marker == SIMULATION_START {
+            p.sim_starts.push_back(ts);
+            trim(&mut p.sim_starts, ts);
+        }
+        p.last_frame[marker as usize] = frame;
+        let f = p.frames.entry(frame).or_default();
+        f.t[marker as usize] = Some(ts);
+        let sim_start = f.t[SIMULATION_START as usize];
+        // Each span (simulation, render submit, present) is measured on its own when its end marker
+        // arrives. The markers come from different game threads, so ETW can deliver them out of order;
+        // waiting for a whole frame and then judging it complete loses spans.
+        let span = match marker {
+            SIMULATION_END => Some((SIMULATION_START, 0)),
+            RENDERSUBMIT_END => Some((RENDERSUBMIT_START, 1)),
+            PRESENT_END => Some((PRESENT_START, 2)),
+            _ => None,
+        };
+        if let Some((start_marker, slot)) = span {
+            if let Some(start) = f.t[start_marker as usize].filter(|&s| ts >= s) {
+                let q = &mut p.spans[slot];
+                q.push_back((ts, (ts - start) as f64 / TICKS_PER_MS));
+                trim_pairs(q, ts);
+            }
+        }
+        if marker == PRESENT_START {
+            if let Some(start) = sim_start {
+                p.latency.push_back((ts, (ts - start) as f64 / TICKS_PER_MS));
+                trim_pairs(&mut p.latency, ts);
+            }
+        }
+        while p.frames.len() > 256 {
+            p.frames.pop_first();
+        }
+    }
+}
+
+fn avg(v: &[f64]) -> f64 {
+    if v.is_empty() { 0.0 } else { v.iter().sum::<f64>() / v.len() as f64 }
+}
+
+fn p99(mut v: Vec<f64>) -> f64 {
+    v.sort_by(|a, b| a.total_cmp(b));
+    v.get(((v.len() as f64) * 0.99) as usize).or(v.last()).copied().unwrap_or(0.0)
+}
+
+/// Asks DxgKrnl to report the devices, contexts and hardware queues that already exist
+/// (EVENT_CONTROL_CODE_CAPTURE_STATE), as PresentMon does. The session's event id filter still applies.
+fn request_dxgk_rundown(session: &str) -> Result<(), String> {
+    use windows::core::{GUID, HSTRING};
+    use windows::Win32::System::Diagnostics::Etw::{
+        ControlTraceW, EnableTraceEx2, CONTROLTRACE_HANDLE, EVENT_CONTROL_CODE_CAPTURE_STATE, EVENT_TRACE_CONTROL_QUERY,
+        EVENT_TRACE_PROPERTIES,
+    };
+    let props_size = std::mem::size_of::<EVENT_TRACE_PROPERTIES>();
+    let total = props_size + 2 * 1024 * 2;
+    let mut buf = vec![0u64; total.div_ceil(8)];
+    let props = buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES;
+    unsafe {
+        (*props).Wnode.BufferSize = total as u32;
+        (*props).LoggerNameOffset = props_size as u32;
+        (*props).LogFileNameOffset = (props_size + 2048) as u32;
+        let err = ControlTraceW(CONTROLTRACE_HANDLE { Value: 0 }, &HSTRING::from(session), props, EVENT_TRACE_CONTROL_QUERY);
+        if err.0 != 0 {
+            return Err(format!("query session: error {}", err.0));
+        }
+        let handle = CONTROLTRACE_HANDLE { Value: (*props).Wnode.Anonymous1.HistoricalContext };
+        let guid = GUID::from(DXGK);
+        let err = EnableTraceEx2(handle, &guid, EVENT_CONTROL_CODE_CAPTURE_STATE.0, 0, DXGK_RUNDOWN_KEYWORDS, 0, 0, None);
+        if err.0 != 0 {
+            return Err(format!("capture state: error {}", err.0));
+        }
+    }
+    Ok(())
+}
+
+pub fn foreground_pid() -> u32 {
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    let mut pid = 0u32;
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    pid
+}
+
+pub fn process_name(pid: u32) -> Option<String> {
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 260];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_FORMAT(0), PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
+        let _ = CloseHandle(h);
+        if !ok {
+            return None;
+        }
+        let path = String::from_utf16_lossy(&buf[..len as usize]);
+        path.rsplit('\\').next().map(str::to_string)
+    }
+}
+
+// ---- Public API ----
+
+/// CPU busy per real frame, from Reflex markers.
+pub struct CpuStats {
+    pub ms: f64,
+    /// "game thread", "render thread", "present" (the slowest parallel span) or "serial" (spans summed).
+    pub limiter: &'static str,
+    pub sim: f64,
+    pub submit: f64,
+    pub present: f64,
+    pub overlapped: u32,
+    pub pairs: u32,
+}
+
+/// One process's frame statistics over the last second.
+pub struct Stats {
+    pub presented_fps: usize,
+    pub present_avg_ms: f64,
+    pub present_p99_ms: f64,
+    /// Real (rendered) frames from Reflex markers; None if this process sends none.
+    pub real_fps: Option<usize>,
+    /// Whether any process has sent Reflex markers since the start.
+    pub reflex_seen: bool,
+    pub displayed_fps: usize,
+    pub display_avg_ms: f64,
+    pub display_p99_ms: f64,
+    /// Present modes in the last second, most frequent first.
+    pub modes: Vec<(&'static str, usize)>,
+    pub gpu_busy_pct: f64,
+    /// GPU busy ms per real frame (or per presented frame without Reflex).
+    pub gpu_ms: f64,
+    pub cpu: Option<CpuStats>,
+    /// Simulation start -> present start (pipeline latency), ms.
+    pub latency_ms: Option<f64>,
+}
+
+impl Stats {
+    /// "GPU bound" if GPU ms > CPU ms x 1.15, "CPU bound" for the reverse, else "balanced".
+    pub fn verdict(&self) -> Option<&'static str> {
+        let cpu = self.cpu.as_ref()?.ms;
+        if self.gpu_ms <= 0.0 {
+            return None;
+        }
+        Some(if self.gpu_ms > cpu * 1.15 {
+            "GPU bound"
+        } else if cpu > self.gpu_ms * 1.15 {
+            "CPU bound"
+        } else {
+            "balanced"
+        })
+    }
+
+    pub fn frame_gen_ratio(&self) -> Option<f64> {
+        self.real_fps.filter(|&r| r > 0).map(|r| self.presented_fps as f64 / r as f64)
+    }
+}
+
+/// A running ETW session. Dropping it stops the session.
+pub struct Collector {
+    state: Arc<Mutex<State>>,
+    session: String,
+    _trace: UserTrace,
+}
+
+impl Collector {
+    /// Starts the real-time session (needs administrator rights). A rundown failure only means
+    /// GPU contexts that existed before the start are not counted; it is returned as a warning.
+    /// `session` names the ETW session; a leftover session with that name is stopped first.
+    pub fn start(session: &str) -> Result<(Collector, Option<String>), String> {
+        // A session left over from a run that was killed would block the new one.
+        let _ = stop_trace_by_name(session);
+        let state = Arc::new(Mutex::new(State::default()));
+
+        let present = |state: Arc<Mutex<State>>, wanted: &'static [u16]| {
+            move |rec: &EventRecord, _: &SchemaLocator| {
+                if !wanted.contains(&rec.event_id()) {
+                    return;
+                }
+                let ts = rec.raw_timestamp();
+                let mut s = state.lock().unwrap();
+                s.now = s.now.max(ts);
+                s.events += 1;
+                let pid = rec.process_id();
+                s.new_present(pid, rec.thread_id(), ts);
+                s.procs.get_mut(&pid).unwrap().last_runtime_present = ts;
+            }
+        };
+
+        let pcl_state = state.clone();
+        let pcl = move |rec: &EventRecord, schemas: &SchemaLocator| {
+            let Ok(schema) = schemas.event_schema(rec) else { return };
+            let parser = Parser::create(rec, &schema);
+            let (Ok(marker), Ok(frame)) = (parser.try_parse::<u32>("Marker"), parser.try_parse::<u64>("FrameID"))
+            else {
+                return;
+            };
+            let ts = rec.raw_timestamp();
+            let mut s = pcl_state.lock().unwrap();
+            s.now = s.now.max(ts);
+            s.events += 1;
+            s.pcl(rec.process_id(), marker, frame, ts);
+        };
+
+        let dxgk_state = state.clone();
+        let dxgk = move |rec: &EventRecord, schemas: &SchemaLocator| {
+            let mut s = dxgk_state.lock().unwrap();
+            s.now = s.now.max(rec.raw_timestamp());
+            s.events += 1;
+            *s.dxgk_counts.entry(rec.event_id()).or_default() += 1;
+            let ok = match schemas.event_schema(rec) {
+                Ok(schema) => s.dxgk(rec, &Parser::create(rec, &schema)).is_some(),
+                Err(_) => false,
+            };
+            if !ok {
+                *s.dxgk_parse_errors.entry(rec.event_id()).or_default() += 1;
+            }
+        };
+
+        let trace = UserTrace::new()
+            .named(session.to_string())
+            .enable(
+                Provider::by_guid(DXGI)
+                    .add_callback(present(state.clone(), &[DXGI_PRESENT_START, DXGI_PRESENT_MPO_START]))
+                    .build(),
+            )
+            .enable(Provider::by_guid(D3D9).add_callback(present(state.clone(), &[D3D9_PRESENT_START])).build())
+            .enable(Provider::by_guid(PCL).add_callback(pcl).build())
+            .enable(
+                Provider::by_guid(DXGK)
+                    .any(DXGK_KEYWORDS)
+                    .level(4)
+                    .add_filter(EventFilter::ByEventIds(DXGK_EVENTS.to_vec()))
+                    .add_callback(dxgk)
+                    .build(),
+            )
+            .start()
+            .map_err(|e| format!("could not start event tracing: {e:?} (needs administrator rights)"))?;
+        let (trace, handle) = trace;
+        // Process events on our own thread so that, if processing ends, the reason is kept.
+        let thread_state = state.clone();
+        std::thread::spawn(move || {
+            let result = UserTrace::process_from_handle(handle);
+            thread_state.lock().unwrap().process_end = Some(format!("{result:?}"));
+        });
+
+        // GPU contexts created before this session started are only reported if we ask for a rundown.
+        let warning = request_dxgk_rundown(session)
+            .err()
+            .map(|e| format!("GPU context rundown failed ({e}); GPU busy only counts contexts created from now on"));
+        Ok((Collector { state, session: session.to_string(), _trace: trace }, warning))
+    }
+
+    /// Statistics for one process over the last second, or None if it has sent no frame events.
+    pub fn stats(&self, pid: u32) -> Option<Stats> {
+        let mut s = self.state.lock().unwrap();
+        s.cleanup();
+        s.stats(pid)
+    }
+
+    /// Diagnostic lines (event counts, flip statuses, Reflex markers). Resets the per-interval counters.
+    pub fn debug_text(&self, pid: u32) -> String {
+        let mut s = self.state.lock().unwrap();
+        s.debug_text(pid)
+    }
+}
+
+impl State {
+    fn stats(&self, pid: u32) -> Option<Stats> {
+        let p = self.procs.get(&pid)?;
+        let now = self.now;
+        let from = now - WINDOW;
+
+        let recent: Vec<i64> = p.presents.iter().copied().filter(|&t| t >= from).collect();
+        let gaps: Vec<f64> = recent.windows(2).map(|w| (w[1] - w[0]) as f64 / TICKS_PER_MS).collect();
+        let real = p.sim_starts.iter().filter(|&&t| t >= from).count();
+
+        let mut shown: Vec<i64> = p.displayed.iter().copied().filter(|&t| t >= from).collect();
+        shown.sort_unstable();
+        let dgaps: Vec<f64> = shown.windows(2).map(|w| (w[1] - w[0]) as f64 / TICKS_PER_MS).collect();
+
+        let mut modes: BTreeMap<Mode, usize> = BTreeMap::new();
+        for pr in self.presents.values().filter(|pr| pr.pid == pid && pr.start >= from) {
+            *modes.entry(pr.mode).or_default() += 1;
+        }
+        let mut modes: Vec<(&'static str, usize)> = modes.into_iter().map(|(m, n)| (m.name(), n)).collect();
+        modes.sort_by(|a, b| b.1.cmp(&a.1));
+
+        let mut busy: i64 = p.gpu_busy.iter().filter(|&&(end, _)| end > from).map(|&(end, d)| d.min(end - from)).sum();
+        if p.gpu_running > 0 {
+            busy += now - p.gpu_run_start.max(from);
+        }
+        let busy_ms = busy as f64 / TICKS_PER_MS;
+        let frames = if real > 0 { real } else { recent.len() };
+        let gpu_ms = if frames > 0 { busy_ms / frames as f64 } else { 0.0 };
+
+        let span_avg: Vec<Option<f64>> = p
+            .spans
+            .iter()
+            .map(|q| {
+                let v: Vec<f64> = q.iter().filter(|&&(t, _)| t >= from).map(|&(_, ms)| ms).collect();
+                (!v.is_empty()).then(|| avg(&v))
+            })
+            .collect();
+        let cpu = span_avg[0].map(|sim| {
+            let part = |i: usize| span_avg[i].unwrap_or(0.0);
+            // Engines like Unreal simulate frame N+1 on the game thread while the render thread
+            // submits frame N. Then the spans run in parallel and the slower thread sets the pace;
+            // adding them would count the same wall time twice. Pipelined = the next frame's
+            // simulation starts before this frame's render submit ends.
+            let frames: Vec<&PclFrame> = p.frames.values().collect();
+            let (mut pairs, mut overlapped) = (0u32, 0u32);
+            for w in frames.windows(2) {
+                if let (Some(submit_end), Some(next_sim)) =
+                    (w[0].t[RENDERSUBMIT_END as usize], w[1].t[SIMULATION_START as usize])
+                {
+                    pairs += 1;
+                    overlapped += (next_sim < submit_end) as u32;
+                }
+            }
+            // In a pipelined engine (Unreal: game thread, render thread, RHI thread) the simulation, render
+            // submit and present spans run on different threads at the same time, so the slowest one sets
+            // the pace. Verified: at 138 real fps (7.2 ms) the spans were sim 5.4, submit 7.2, present 2.9.
+            let (ms, limiter) = if pairs > 0 && overlapped * 2 > pairs {
+                let (submit, present) = (part(1), part(2));
+                if sim >= submit && sim >= present {
+                    (sim, "game thread")
+                } else if submit >= present {
+                    (submit, "render thread")
+                } else {
+                    (present, "present")
+                }
+            } else {
+                (sim + part(1) + part(2), "serial")
+            };
+            CpuStats { ms, limiter, sim, submit: part(1), present: part(2), overlapped, pairs }
+        });
+        let lat: Vec<f64> = p.latency.iter().filter(|&&(t, _)| t >= from).map(|&(_, ms)| ms).collect();
+
+        Some(Stats {
+            presented_fps: recent.len(),
+            present_avg_ms: avg(&gaps),
+            present_p99_ms: p99(gaps),
+            real_fps: (real > 0).then_some(real),
+            reflex_seen: self.pcl_events > 0,
+            displayed_fps: shown.len(),
+            display_avg_ms: avg(&dgaps),
+            display_p99_ms: p99(dgaps),
+            modes,
+            gpu_busy_pct: busy_ms / (WINDOW as f64 / TICKS_PER_MS) * 100.0,
+            gpu_ms,
+            cpu,
+            latency_ms: (!lat.is_empty()).then(|| avg(&lat)),
+        })
+    }
+
+    fn debug_text(&mut self, pid: u32) -> String {
+        let from = self.now - WINDOW;
+        let mut text = String::new();
+        let counts: Vec<String> = self.dxgk_counts.iter().map(|(id, n)| format!("{id}:{n}")).collect();
+        let errs: Vec<String> = self.dxgk_parse_errors.iter().map(|(id, n)| format!("{id}:{n}")).collect();
+        text += &format!(
+            "  [debug] DxgKrnl events by id {} | unparsed {} | contexts {} | presents tracked {}\n",
+            counts.join(" "),
+            if errs.is_empty() { "none".into() } else { errs.join(" ") },
+            self.contexts.len(),
+            self.presents.len()
+        );
+        let fmt = |m: &BTreeMap<(u32, bool), u64>| {
+            m.iter().map(|((v, hit), n)| format!("{v}{}:{n}", if *hit { "" } else { "?" })).collect::<Vec<_>>().join(" ")
+        };
+        let in_window: Vec<&Present> = self.presents.values().filter(|p| p.pid == pid && p.start >= from).collect();
+        text += &format!(
+            "  [debug] MPO flip status {} | MMIO flip flags {} (? = no present matched) | this process, last second: presents {}, linked to a flip {}, on screen {}\n",
+            fmt(&self.mpo_status),
+            fmt(&self.mmio_flags),
+            in_window.len(),
+            in_window.iter().filter(|p| p.seq.is_some()).count(),
+            in_window.iter().filter(|p| p.screen.is_some()).count()
+        );
+        self.mpo_status.clear();
+        self.mmio_flags.clear();
+        self.last_mpo_seqs.clear();
+        self.last_hsync.clear();
+        if let Some(p) = self.procs.get(&pid).filter(|p| !p.markers.is_empty()) {
+            let m: Vec<String> = p.markers.iter().map(|(k, n)| format!("{k}:{n}")).collect();
+            text += &format!(
+                "  [debug] Reflex markers by type {} | latest FrameID per marker 0-5 {:?}\n",
+                m.join(" "),
+                p.last_frame
+            );
+        }
+        text
+    }
+}
+
+impl Collector {
+    /// Total events received since the start, and how many presents the busiest process made in the
+    /// last second (with its pid). For telling "no events at all" from "events, but not for this window".
+    /// Why event processing stopped, if it did (it should run until the collector is dropped).
+    pub fn processing_ended(&self) -> Option<String> {
+        self.state.lock().unwrap().process_end.clone()
+    }
+
+    pub fn health(&self) -> (u64, Option<(u32, usize)>) {
+        let s = self.state.lock().unwrap();
+        let from = s.now - WINDOW;
+        let busiest = s
+            .procs
+            .iter()
+            .map(|(&pid, p)| (pid, p.presents.iter().filter(|&&t| t >= from).count()))
+            .filter(|&(_, n)| n > 0)
+            .max_by_key(|&(_, n)| n);
+        (s.events, busiest)
+    }
+}
+
+impl Collector {
+    /// What Windows reports about this tracing session: buffers, events written and lost. For telling
+    /// "the session collects nothing" from "it collects but nothing is delivered to us".
+    pub fn session_report(&self) -> String {
+        use windows::core::HSTRING;
+        use windows::Win32::System::Diagnostics::Etw::{
+            ControlTraceW, CONTROLTRACE_HANDLE, EVENT_TRACE_CONTROL_QUERY, EVENT_TRACE_PROPERTIES,
+        };
+        let props_size = std::mem::size_of::<EVENT_TRACE_PROPERTIES>();
+        let total = props_size + 2 * 1024 * 2;
+        let mut buf = vec![0u64; total.div_ceil(8)];
+        let props = buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES;
+        unsafe {
+            (*props).Wnode.BufferSize = total as u32;
+            (*props).LoggerNameOffset = props_size as u32;
+            (*props).LogFileNameOffset = (props_size + 2048) as u32;
+            let err = ControlTraceW(CONTROLTRACE_HANDLE { Value: 0 }, &HSTRING::from(self.session.as_str()), props, EVENT_TRACE_CONTROL_QUERY);
+            if err.0 != 0 {
+                return format!("session \"{}\": query error {}", self.session, err.0);
+            }
+            let p = &*props;
+            let (events, _) = self.health();
+            format!(
+                "session \"{}\": events received {events} | buffers {} (free {}) written {} | events lost {} | real-time buffers lost {} | log buffers lost {} | flush timer {} s | mode 0x{:x}",
+                self.session,
+                p.NumberOfBuffers,
+                p.FreeBuffers,
+                p.BuffersWritten,
+                p.EventsLost,
+                p.RealTimeBuffersLost,
+                p.LogBuffersLost,
+                p.FlushTimer,
+                p.LogFileMode
+            )
+        }
+    }
+}
+
+static CTRL_C_SESSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Stops the named ETW session when the console program is ended with Ctrl+C, Ctrl+Break or by
+/// closing its window. Without this the session outlives the process: it keeps the providers on and
+/// drops events, and leftover sessions were found to break event delivery for later runs.
+pub fn stop_session_on_console_exit(session: &str) {
+    use windows::Win32::Foundation::BOOL;
+    use windows::Win32::System::Console::SetConsoleCtrlHandler;
+    unsafe extern "system" fn handler(_ctrl_type: u32) -> BOOL {
+        if let Some(name) = CTRL_C_SESSION.get() {
+            let _ = stop_trace_by_name(name);
+        }
+        std::process::exit(130);
+    }
+    let _ = CTRL_C_SESSION.set(session.to_string());
+    unsafe {
+        let _ = SetConsoleCtrlHandler(Some(handler), true);
+    }
+}
+
+/// Stops a session by name (for a parent process cleaning up after a child it had to terminate).
+pub fn stop_session(session: &str) {
+    let _ = stop_trace_by_name(session);
+}
