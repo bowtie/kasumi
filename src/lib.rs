@@ -1,3 +1,4 @@
-//! Overlay library: frame data collection shared by the overlay and the frametest tool.
+//! Overlay library: frame data collection and hardware readouts, shared by the overlay programs.
 
 pub mod collector;
+pub mod hw;

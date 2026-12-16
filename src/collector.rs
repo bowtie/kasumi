@@ -93,7 +93,9 @@ const PRESENT_END: u32 = 5;
 const TICKS_PER_SEC: i64 = 10_000_000; // event timestamps are in 100 ns units
 const TICKS_PER_MS: f64 = 10_000.0;
 const WINDOW: i64 = TICKS_PER_SEC; // stats over the last second
-const KEEP: i64 = 3 * TICKS_PER_SEC;
+const KEEP: i64 = 11 * TICKS_PER_SEC; // history kept: the 10 s lows window plus a margin
+const LOWS_WINDOW: i64 = 10 * TICKS_PER_SEC;
+const GRAPH_WINDOW: i64 = 3 * TICKS_PER_SEC; // the overlay shows 2 s, trailing real time a little
 const MAX_QUEUED_PACKETS: usize = 1024;
 
 macro_rules! get {
@@ -151,6 +153,7 @@ struct Proc {
     gpu_running: u32,
     gpu_run_start: i64,
     last_runtime_present: i64,
+    runtime: &'static str,      // how this process presents: "DXGI", "D3D9" or "kernel"
     markers: BTreeMap<u32, u64>, // Reflex marker counts by type (diagnostics)
     last_frame: [u64; 6],        // latest FrameID seen per marker 0-5 (diagnostics)
     spans: [VecDeque<(i64, f64)>; 3], // (end timestamp, ms) of simulation, render submit and present spans
@@ -372,7 +375,9 @@ impl State {
                     Some(p) => p,
                     // No runtime present (Vulkan, OpenGL): the flip itself is the present.
                     None if self.procs.get(&pid).is_none_or(|p| ts - p.last_runtime_present > TICKS_PER_SEC) => {
-                        self.new_present(pid, tid, ts)
+                        let id = self.new_present(pid, tid, ts);
+                        self.procs.get_mut(&pid).unwrap().runtime = "kernel";
+                        id
                     }
                     None => return Some(()),
                 };
@@ -659,6 +664,74 @@ pub fn foreground_pid() -> u32 {
     pid
 }
 
+/// Whether the process has a visible, non-minimized top-level window that is still the frontmost window
+/// on its own monitor. Focus on another monitor leaves the game visible there, so this stays true while
+/// another window on a different monitor is active; a window covering the game on its monitor makes it
+/// false. The overlay uses this to stay over a game on monitor 1 while the user works on monitor 2.
+pub fn window_in_front(pid: u32) -> bool {
+    use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GA_ROOT, GetAncestor, GetClassNameW, GetForegroundWindow, GetWindowRect,
+        GetWindowThreadProcessId, IsIconic, IsWindowVisible, WindowFromPoint,
+    };
+    struct Ctx {
+        pid: u32,
+        best: Option<(RECT, i64)>,
+    }
+    unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        unsafe {
+            let ctx = &mut *(lparam.0 as *mut Ctx);
+            let mut wpid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut wpid));
+            if wpid != ctx.pid || !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+                return BOOL(1);
+            }
+            let mut r = RECT::default();
+            if GetWindowRect(hwnd, &mut r).is_err() {
+                return BOOL(1);
+            }
+            let area = (r.right - r.left).max(0) as i64 * (r.bottom - r.top).max(0) as i64;
+            if area > 0 && ctx.best.is_none_or(|(_, a)| area > a) {
+                ctx.best = Some((r, area));
+            }
+        }
+        BOOL(1)
+    }
+    unsafe fn pid_of(hwnd: HWND) -> u32 {
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        pid
+    }
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0 != 0 && pid_of(fg) == pid {
+            return true;
+        }
+        let mut ctx = Ctx { pid, best: None };
+        let _ = EnumWindows(Some(collect), LPARAM(&mut ctx as *mut Ctx as isize));
+        let Some((r, _)) = ctx.best else { return false };
+        let center = POINT {
+            x: r.left + (r.right - r.left) / 2,
+            y: r.top + (r.bottom - r.top) / 2,
+        };
+        // What is actually on top at the game window's centre right now?
+        let hit = WindowFromPoint(center);
+        if hit.0 == 0 {
+            return false;
+        }
+        let root = GetAncestor(hit, GA_ROOT);
+        let at = if root.0 != 0 { root } else { hit };
+        if pid_of(at) == pid {
+            return true;
+        }
+        // The overlay itself is click-through and must not count as covering the game.
+        let mut class = [0u16; 64];
+        let n = GetClassNameW(at, &mut class).max(0) as usize;
+        let class = String::from_utf16_lossy(&class[..n.min(class.len())]);
+        class == "FrameOverlayWindow"
+    }
+}
+
 pub fn process_name(pid: u32) -> Option<String> {
     use windows::core::PWSTR;
     use windows::Win32::Foundation::CloseHandle;
@@ -713,6 +786,17 @@ pub struct Stats {
     pub cpu: Option<CpuStats>,
     /// Simulation start -> present start (pipeline latency), ms.
     pub latency_ms: Option<f64>,
+    /// Times between displayed frames over the last 3 s, oldest first (presented frames if none were
+    /// displayed). For the frame-time graph.
+    pub frame_times_ms: Vec<f64>,
+    /// Timestamp (100 ns units since 1601, UTC: the system clock) of the frame before the first entry of
+    /// `frame_times_ms`; frame i ends at this plus the sum of the first i + 1 frame times.
+    pub frame_times_t0: i64,
+    /// How frames reach Windows: "DXGI", "D3D9" or "kernel" (DxgKrnl flips only: Vulkan or OpenGL).
+    pub runtime: &'static str,
+    /// Frame rate at the 99th / 99.9th percentile frame time over the last 10 s (displayed frames).
+    pub low1_fps: Option<f64>,
+    pub low01_fps: Option<f64>,
 }
 
 impl Stats {
@@ -749,10 +833,12 @@ impl Collector {
     /// `session` names the ETW session; a leftover session with that name is stopped first.
     pub fn start(session: &str) -> Result<(Collector, Option<String>), String> {
         // A session left over from a run that was killed would block the new one.
+        startup_log("collector", "stopping any leftover session");
         let _ = stop_trace_by_name(session);
+        startup_log("collector", "starting the tracing session");
         let state = Arc::new(Mutex::new(State::default()));
 
-        let present = |state: Arc<Mutex<State>>, wanted: &'static [u16]| {
+        let present = |state: Arc<Mutex<State>>, wanted: &'static [u16], runtime: &'static str| {
             move |rec: &EventRecord, _: &SchemaLocator| {
                 if !wanted.contains(&rec.event_id()) {
                     return;
@@ -763,7 +849,9 @@ impl Collector {
                 s.events += 1;
                 let pid = rec.process_id();
                 s.new_present(pid, rec.thread_id(), ts);
-                s.procs.get_mut(&pid).unwrap().last_runtime_present = ts;
+                let proc_ = s.procs.get_mut(&pid).unwrap();
+                proc_.last_runtime_present = ts;
+                proc_.runtime = runtime;
             }
         };
 
@@ -801,10 +889,10 @@ impl Collector {
             .named(session.to_string())
             .enable(
                 Provider::by_guid(DXGI)
-                    .add_callback(present(state.clone(), &[DXGI_PRESENT_START, DXGI_PRESENT_MPO_START]))
+                    .add_callback(present(state.clone(), &[DXGI_PRESENT_START, DXGI_PRESENT_MPO_START], "DXGI"))
                     .build(),
             )
-            .enable(Provider::by_guid(D3D9).add_callback(present(state.clone(), &[D3D9_PRESENT_START])).build())
+            .enable(Provider::by_guid(D3D9).add_callback(present(state.clone(), &[D3D9_PRESENT_START], "D3D9")).build())
             .enable(Provider::by_guid(PCL).add_callback(pcl).build())
             .enable(
                 Provider::by_guid(DXGK)
@@ -825,9 +913,11 @@ impl Collector {
         });
 
         // GPU contexts created before this session started are only reported if we ask for a rundown.
+        startup_log("collector", "tracing session started, providers enabled");
         let warning = request_dxgk_rundown(session)
             .err()
             .map(|e| format!("GPU context rundown failed ({e}); GPU busy only counts contexts created from now on"));
+        startup_log("collector", "GPU context rundown requested");
         Ok((Collector { state, session: session.to_string(), _trace: trace }, warning))
     }
 
@@ -858,6 +948,30 @@ impl State {
         let mut shown: Vec<i64> = p.displayed.iter().copied().filter(|&t| t >= from).collect();
         shown.sort_unstable();
         let dgaps: Vec<f64> = shown.windows(2).map(|w| (w[1] - w[0]) as f64 / TICKS_PER_MS).collect();
+        // Frame times for the graph: displayed frames over the last 2 s, or presents if none were displayed.
+        let graph_from = now - GRAPH_WINDOW;
+        let mut graph_src: Vec<i64> = p.displayed.iter().copied().filter(|&t| t >= graph_from).collect();
+        if graph_src.len() < 2 {
+            graph_src = p.presents.iter().copied().filter(|&t| t >= graph_from).collect();
+        }
+        graph_src.sort_unstable();
+        let frame_times_ms: Vec<f64> = graph_src.windows(2).map(|w| (w[1] - w[0]) as f64 / TICKS_PER_MS).collect();
+        let frame_times_t0 = graph_src.first().copied().unwrap_or(0);
+        // 1% and 0.1% lows: the frame rate at the 99th and 99.9th percentile frame time over the last 10 s.
+        let lows_from = now - LOWS_WINDOW;
+        let mut lows_src: Vec<i64> = p.displayed.iter().copied().filter(|&t| t >= lows_from).collect();
+        if lows_src.len() < 2 {
+            lows_src = p.presents.iter().copied().filter(|&t| t >= lows_from).collect();
+        }
+        lows_src.sort_unstable();
+        let mut long: Vec<f64> = lows_src.windows(2).map(|w| (w[1] - w[0]) as f64 / TICKS_PER_MS).collect();
+        long.sort_by(|a, b| a.total_cmp(b));
+        let pct = |q: f64| long.get(((long.len() as f64 * q) as usize).min(long.len().saturating_sub(1))).copied();
+        let (low1_fps, low01_fps) = if long.len() >= 20 {
+            (pct(0.99).map(|ms| 1000.0 / ms), pct(0.999).map(|ms| 1000.0 / ms))
+        } else {
+            (None, None)
+        };
 
         let mut modes: BTreeMap<Mode, usize> = BTreeMap::new();
         for pr in self.presents.values().filter(|pr| pr.pid == pid && pr.start >= from) {
@@ -931,6 +1045,11 @@ impl State {
             gpu_ms,
             cpu,
             latency_ms: (!lat.is_empty()).then(|| avg(&lat)),
+            frame_times_ms,
+            frame_times_t0,
+            runtime: p.runtime,
+            low1_fps,
+            low01_fps,
         })
     }
 
@@ -1056,4 +1175,13 @@ pub fn stop_session_on_console_exit(session: &str) {
 /// Stops a session by name (for a parent process cleaning up after a child it had to terminate).
 pub fn stop_session(session: &str) {
     let _ = stop_trace_by_name(session);
+}
+
+static STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// Prints "[tag +1.23 s] step" to stderr, timed from the first call in this process. For finding
+/// which startup step is slow.
+pub fn startup_log(tag: &str, step: &str) {
+    let t0 = *STARTED.get_or_init(std::time::Instant::now);
+    eprintln!("[{tag} +{:.2} s] {step}", t0.elapsed().as_secs_f64());
 }
