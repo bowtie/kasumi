@@ -83,8 +83,10 @@ The settings column has two tabs:
 
 - **Widgets**: show in game (the same switch as the show/hide hotkey and the tray menu), then a
   card per widget with its on/off switch. The selected widget's card opens up with its options:
-  for the stats panel its style (Bar is one slim line with the fps and the shown sections, Card is
-  the full panel) and which sections it shows. With the preview hidden, each card also has a spot
+  for the stats panel its style (Bar is one slim line: the frame generation running (DLSS in green, FSR in
+  red, XeSS in blue) left of the fps while it runs, frame time with a small trace, lows, then
+  GPU, CPU, VRAM and RAM, muted; it stays plain until something goes wrong, when a hitch shows its frame time
+  in red and the limiting part gets a tint. Card is the full panel) and which sections it shows. With the preview hidden, each card also has a spot
   picker: a small screen with the nine spots. With the preview showing, drag widgets instead.
   The style changes only the stats panel.
 - **General**: background opacity shared by every widget, the hotkeys (see above), whether

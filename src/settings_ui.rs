@@ -19,39 +19,18 @@ use gpui_component::{
 };
 use gpui_platform::application;
 use crate::config::{
-    BAR_HEIGHT, BAR_PAD, BAR_SEP, BarGroup, Config, HotkeyAction, LATENCY_SIZE, PACING_SIZE, PANEL_RADIUS,
+    BAR_HEIGHT, BAR_PAD, BAR_SEP, BAR_TRACE_W, BarGroup, Config, HotkeyAction, LATENCY_SIZE, PACING_SIZE, PANEL_RADIUS,
     PANEL_WIDTH, PanelStyle,
 };
 
-// Window chrome: Tokyo Night.
-const BG_DEEP: u32 = 0x16161e;
-const BG: u32 = 0x1a1b26;
-const SURFACE: u32 = 0x24283b;
-const LINE: u32 = 0x292e42;
-const LINE_SOFT: u32 = 0x1f2335;
-const TEXT: u32 = 0xc0caf5;
-const TEXT_2: u32 = 0xa9b1d6;
-const MUTED: u32 = 0x737aa2;
-const FAINT: u32 = 0x565f89;
-const ACCENT: u32 = 0x7aa2f7;
-const DANGER: u32 = 0xf7768e;
+/// The colours of the current theme (see `kasumi::theme`).
+fn th() -> &'static crate::theme::Colors {
+    crate::theme::colors()
+}
+
 const CLOSE_HOVER: u32 = 0xe81123;
 const WHITE: u32 = 0xffffff;
 
-// Colours from the overlay panel (src/main.rs).
-const PANEL_BG: u32 = 0x24283b;
-const PANEL_BORDER: u32 = 0x3b4261;
-const PANEL_TEXT: u32 = 0xc0caf5;
-const PANEL_DIM: u32 = 0x9aa5ce;
-const PANEL_MUTED: u32 = 0x737aa2;
-const PANEL_ACCENT: u32 = 0x7aa2f7;
-const PANEL_OK: u32 = 0x9ece6a;
-const PANEL_SECTION: u32 = 0x2f334d;
-const PANEL_TEAL: u32 = 0x73daca;
-const PANEL_YELLOW: u32 = 0xe0af68;
-const PANEL_ORANGE: u32 = 0xff9e64;
-const PANEL_RED: u32 = 0xf7768e;
-const PANEL_MAGENTA: u32 = 0xbb9af7;
 
 const OPACITY_RANGE: (f32, f32) = (0.3, 1.0);
 const PREVIEW_W: f32 = PANEL_WIDTH;
@@ -119,9 +98,9 @@ impl Part {
 
     fn color(self) -> u32 {
         match self {
-            Part::Panel => PANEL_OK,
-            Part::Pacing => PANEL_ACCENT,
-            Part::Latency => PANEL_TEAL,
+            Part::Panel => th().green,
+            Part::Pacing => th().blue,
+            Part::Latency => th().teal,
         }
     }
 
@@ -259,6 +238,7 @@ struct Settings {
 impl Settings {
     fn new(cx: &mut Context<Self>) -> Self {
         let cfg = Config::load();
+        crate::theme::set(&cfg.theme);
         let opacity = cx.new(|_| {
             SliderState::new()
                 .min(OPACITY_RANGE.0)
@@ -321,6 +301,7 @@ impl Settings {
         let compact = self.cfg.compact;
         self.cfg = Config::default();
         self.cfg.compact = compact;
+        crate::theme::set("");
         let o = self.cfg.opacity;
         self.opacity.update(cx, |s, cx| s.set_value(o, window, cx));
         self.save();
@@ -399,11 +380,11 @@ impl Settings {
 /// Green when relaxed, yellow when busy, red when maxed out (same rule as the overlay).
 fn load_color(pct: f32) -> u32 {
     if pct >= 95.0 {
-        PANEL_RED
+        th().red
     } else if pct >= 80.0 {
-        PANEL_YELLOW
+        th().yellow
     } else {
-        PANEL_OK
+        th().green
     }
 }
 
@@ -503,7 +484,7 @@ fn value_unit(right_edge: f32, cy: f32, value: impl Into<SharedString>, unit: &'
             div()
                 .text_size(sp(12.0))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(PANEL_DIM))
+                .text_color(rgb(th().dim))
                 .mt(sp(2.0))
                 .child(unit),
         )
@@ -630,10 +611,10 @@ fn preview_panel(cfg: &Config) -> Div {
 
     // Header: render API and display mode.
     el.push(
-        abs_text(14.0, 24.0, "Direct3D 12", 17.0, semibold, rgb(PANEL_ACCENT), 24.0).into_any_element(),
+        abs_text(14.0, 24.0, "Direct3D 12", 17.0, semibold, rgb(th().blue), 24.0).into_any_element(),
     );
     el.push(
-        abs_right_text(PREVIEW_W - 14.0, 24.0, "Borderless", 17.0, semibold, rgb(PANEL_OK), 24.0)
+        abs_right_text(PREVIEW_W - 14.0, 24.0, "Borderless", 17.0, semibold, rgb(th().green), 24.0)
             .into_any_element(),
     );
     el.push(
@@ -643,7 +624,7 @@ fn preview_panel(cfg: &Config) -> Div {
             .right(sp(14.0))
             .top(sp(44.0))
             .h(sp(1.0))
-            .bg(rgb(PANEL_BORDER))
+            .bg(rgb(th().divider))
             .into_any_element(),
     );
 
@@ -656,7 +637,7 @@ fn preview_panel(cfg: &Config) -> Div {
             .w(sp(PREVIEW_W - 28.0))
             .h(sp(sec_h))
             .rounded(sp(10.0))
-            .bg(rgb(PANEL_SECTION).opacity(0.9))
+            .bg(rgb(th().section).opacity(0.9))
             .into_any_element(),
     );
     el.push(
@@ -671,7 +652,7 @@ fn preview_panel(cfg: &Config) -> Div {
                 div()
                     .text_size(sp(46.0))
                     .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(PANEL_OK))
+                    .text_color(rgb(th().green))
                     .child("142"),
             )
             .child(
@@ -682,14 +663,14 @@ fn preview_panel(cfg: &Config) -> Div {
                         div()
                             .text_size(sp(17.0))
                             .font_weight(semibold)
-                            .text_color(rgb(PANEL_TEXT))
+                            .text_color(rgb(th().fg))
                             .child("7.0"),
                     )
                     .child(
                         div()
                             .text_size(sp(12.0))
                             .font_weight(medium)
-                            .text_color(rgb(PANEL_DIM))
+                            .text_color(rgb(th().dim))
                             .mt(sp(2.0))
                             .child("ms"),
                     ),
@@ -698,7 +679,7 @@ fn preview_panel(cfg: &Config) -> Div {
     );
     if cfg.show_framegen {
         el.push(
-            abs_text(126.0, sec_top + 54.0, "real 71 · FG 2.0×", 12.0, medium, rgb(PANEL_MAGENTA), 20.0)
+            abs_text(126.0, sec_top + 54.0, "real 71 · FG 2.0×", 12.0, medium, rgb(th().magenta), 20.0)
                 .into_any_element(),
         );
     }
@@ -716,7 +697,7 @@ fn preview_panel(cfg: &Config) -> Div {
                         div()
                             .text_size(sp(12.0))
                             .font_weight(medium)
-                            .text_color(rgb(PANEL_DIM))
+                            .text_color(rgb(th().dim))
                             .mt(sp(2.0))
                             .child(label),
                     )
@@ -724,7 +705,7 @@ fn preview_panel(cfg: &Config) -> Div {
                         div()
                             .text_size(sp(17.0))
                             .font_weight(semibold)
-                            .text_color(rgb(PANEL_TEXT))
+                            .text_color(rgb(th().fg))
                             .child(value),
                     )
                     .into_any_element(),
@@ -739,7 +720,7 @@ fn preview_panel(cfg: &Config) -> Div {
             50.0,
             fake_frame_times(),
             15.4,
-            PANEL_ACCENT,
+            th().blue,
         ));
     }
 
@@ -751,7 +732,7 @@ fn preview_panel(cfg: &Config) -> Div {
                 .right(sp(14.0))
                 .top(sp(divider_y))
                 .h(sp(1.0))
-                .bg(rgb(PANEL_BORDER))
+                .bg(rgb(th().divider))
                 .into_any_element(),
         );
     }
@@ -760,11 +741,11 @@ fn preview_panel(cfg: &Config) -> Div {
     let verdict = "CPU bound";
     let mut cy = first_cy;
     if cfg.show_gpu {
-        el.push(row_label("GPU", PANEL_TEAL, cy, false).into_any_element());
+        el.push(row_label("GPU", th().teal, cy, false).into_any_element());
         el.push(value_unit(146.0, cy, "87", "%", rgb(load_color(87.0))).into_any_element());
-        el.push(value_unit(214.0, cy, "5.8", "ms", rgb(PANEL_TEXT)).into_any_element());
-        el.push(value_unit(274.0, cy, "67", "°C", rgb(PANEL_TEXT)).into_any_element());
-        el.push(value_unit(330.0, cy, "248", "W", rgb(PANEL_TEXT)).into_any_element());
+        el.push(value_unit(214.0, cy, "5.8", "ms", rgb(th().fg)).into_any_element());
+        el.push(value_unit(274.0, cy, "67", "°C", rgb(th().fg)).into_any_element());
+        el.push(value_unit(330.0, cy, "248", "W", rgb(th().fg)).into_any_element());
         el.push(area_canvas(
             342.0,
             cy - 11.0,
@@ -772,15 +753,15 @@ fn preview_panel(cfg: &Config) -> Div {
             22.0,
             fake_usage(87.0, 5.0, 0.3),
             100.0,
-            PANEL_TEAL,
+            th().teal,
         ));
         cy += 32.0;
     }
     if cfg.show_cpu {
-        el.push(row_label("CPU", PANEL_ORANGE, cy, verdict == "CPU bound").into_any_element());
+        el.push(row_label("CPU", th().orange, cy, verdict == "CPU bound").into_any_element());
         el.push(value_unit(146.0, cy, "64", "%", rgb(load_color(64.0))).into_any_element());
-        el.push(value_unit(214.0, cy, "6.1", "ms", rgb(PANEL_TEXT)).into_any_element());
-        el.push(value_unit(330.0, cy, "31", "% game", rgb(PANEL_DIM)).into_any_element());
+        el.push(value_unit(214.0, cy, "6.1", "ms", rgb(th().fg)).into_any_element());
+        el.push(value_unit(330.0, cy, "31", "% game", rgb(th().dim)).into_any_element());
         el.push(area_canvas(
             342.0,
             cy - 11.0,
@@ -788,20 +769,20 @@ fn preview_panel(cfg: &Config) -> Div {
             22.0,
             fake_usage(64.0, 8.0, 1.7),
             100.0,
-            PANEL_ORANGE,
+            th().orange,
         ));
         cy += 32.0;
     }
     for (show, label, hex, value, game, frac) in [
-        (cfg.show_vram, "VRAM", PANEL_ACCENT, "8.6 / 12.0", "5.1", 8.6 / 12.0f32),
-        (cfg.show_ram, "RAM", PANEL_MAGENTA, "14.2 / 32.0", "8.4", 14.2 / 32.0f32),
+        (cfg.show_vram, "VRAM", th().blue, "8.6 / 12.0", "5.1", 8.6 / 12.0f32),
+        (cfg.show_ram, "RAM", th().magenta, "14.2 / 32.0", "8.4", 14.2 / 32.0f32),
     ] {
         if !show {
             continue;
         }
         el.push(row_label(label, hex, cy, false).into_any_element());
-        el.push(value_unit(234.0, cy, value, "GB", rgb(PANEL_TEXT)).into_any_element());
-        el.push(value_unit(330.0, cy, game, "GB game", rgb(PANEL_DIM)).into_any_element());
+        el.push(value_unit(234.0, cy, value, "GB", rgb(th().fg)).into_any_element());
+        el.push(value_unit(330.0, cy, game, "GB game", rgb(th().dim)).into_any_element());
         el.push(
             div()
                 .absolute()
@@ -810,7 +791,7 @@ fn preview_panel(cfg: &Config) -> Div {
                 .w(sp(64.0))
                 .h(sp(6.0))
                 .rounded(sp(2.0))
-                .bg(rgb(PANEL_BORDER))
+                .bg(rgb(th().divider))
                 .child(
                     div()
                         .w(sp(64.0 * frac))
@@ -827,13 +808,13 @@ fn preview_panel(cfg: &Config) -> Div {
     if footer_shown {
         if cfg.show_latency {
             el.push(
-                abs_text(14.0, footer_cy, "latency 12.3 ms", 12.0, medium, rgb(PANEL_MUTED), 20.0)
+                abs_text(14.0, footer_cy, "latency 12.3 ms", 12.0, medium, rgb(th().comment), 20.0)
                     .into_any_element(),
             );
         }
         if cfg.show_verdict {
             el.push(
-                abs_right_text(PREVIEW_W - 14.0, footer_cy, verdict, 12.0, medium, rgb(PANEL_ORANGE), 20.0)
+                abs_right_text(PREVIEW_W - 14.0, footer_cy, verdict, 12.0, medium, rgb(th().orange), 20.0)
                     .into_any_element(),
             );
         }
@@ -845,9 +826,9 @@ fn preview_panel(cfg: &Config) -> Div {
         .w(sp(PREVIEW_W))
         .h(sp(panel_h))
         .rounded(sp(PANEL_RADIUS))
-        .bg(rgb(PANEL_BG).opacity(opacity))
+        .bg(rgb(th().panel).opacity(opacity))
         .shadow_lg()
-        .text_color(rgb(PANEL_TEXT))
+        .text_color(rgb(th().fg))
         .font_family("Maple Mono NF")
         .children(el)
 }
@@ -893,13 +874,13 @@ fn widget_shell(cfg: &Config, (w, h): (f32, f32), title: &'static str, right: Op
         .w(sp(w))
         .h(sp(h))
         .rounded(sp(PANEL_RADIUS))
-        .bg(rgb(PANEL_BG).opacity(opacity))
+        .bg(rgb(th().panel).opacity(opacity))
         .shadow_lg()
-        .text_color(rgb(PANEL_TEXT))
+        .text_color(rgb(th().fg))
         .font_family("Maple Mono NF")
-        .when(!title.is_empty(), |d| d.child(abs_text(14.0, 22.0, title, 17.0, FontWeight::SEMIBOLD, rgb(PANEL_ACCENT), 24.0)))
+        .when(!title.is_empty(), |d| d.child(abs_text(14.0, 22.0, title, 17.0, FontWeight::SEMIBOLD, rgb(th().blue), 24.0)))
         .when_some(right, |d, (s, c)| d.child(abs_right(14.0, 22.0, s, 12.0, medium, rgb(c), 20.0)))
-        .child(abs_box(14.0, 40.0, w - 28.0, 1.0, 0.0, rgb(PANEL_BORDER)))
+        .child(abs_box(14.0, 40.0, w - 28.0, 1.0, 0.0, rgb(th().divider)))
         .children(el)
 }
 
@@ -930,13 +911,13 @@ fn preview_pacing(cfg: &Config) -> Div {
     let medium = FontWeight::MEDIUM;
     let s = |t: &str, size: f32, c: u32| (t.to_string(), size, c);
     let mut el: Vec<gpui::AnyElement> = Vec::new();
-    el.push(text_run(14.0, 62.0, 6.0, vec![s("47.3", 17.0, PANEL_TEXT), s("seconds", 12.0, PANEL_DIM)]));
-    el.push(text_run(14.0, 90.0, 6.0, vec![s("141.8", 17.0, PANEL_OK), s("avg fps", 12.0, PANEL_DIM)]));
-    for (label, value, frac, color, cy) in [("1% low", "128.40", 0.905, PANEL_OK, 62.0), ("0.1% low", "97.12", 0.685, PANEL_RED, 90.0)] {
+    el.push(text_run(14.0, 62.0, 6.0, vec![s("47.3", 17.0, th().fg), s("seconds", 12.0, th().dim)]));
+    el.push(text_run(14.0, 90.0, 6.0, vec![s("141.8", 17.0, th().green), s("avg fps", 12.0, th().dim)]));
+    for (label, value, frac, color, cy) in [("1% low", "128.40", 0.905, th().green, 62.0), ("0.1% low", "97.12", 0.685, th().red, 90.0)] {
         let bw = w - 14.0 - bar_l;
-        el.push(abs_box(bar_l, cy - 11.0, bw, 22.0, 5.0, rgb(PANEL_BORDER).opacity(0.8)).into_any_element());
+        el.push(abs_box(bar_l, cy - 11.0, bw, 22.0, 5.0, rgb(th().divider).opacity(0.8)).into_any_element());
         el.push(abs_box(bar_l, cy - 11.0, bw * frac, 22.0, 5.0, rgb(color).opacity(0.55)).into_any_element());
-        el.push(abs_text(bar_l + 8.0, cy, label, 12.0, medium, rgb(PANEL_TEXT), 20.0).into_any_element());
+        el.push(abs_text(bar_l + 8.0, cy, label, 12.0, medium, rgb(th().fg), 20.0).into_any_element());
         el.push(
             h_flex()
                 .absolute()
@@ -946,41 +927,41 @@ fn preview_pacing(cfg: &Config) -> Div {
                 .items_center()
                 .gap(sp(5.0))
                 .child(div().text_size(sp(12.0)).font_weight(medium).child(value))
-                .child(div().text_size(sp(12.0)).font_weight(medium).text_color(rgb(PANEL_DIM)).child("fps"))
+                .child(div().text_size(sp(12.0)).font_weight(medium).text_color(rgb(th().dim)).child("fps"))
                 .into_any_element(),
         );
     }
     el.push(text_run(14.0, 120.0, 6.0, vec![
-        s("avg frame", 12.0, PANEL_DIM),
-        s("7.052", 12.0, PANEL_TEXT),
-        s("ms", 12.0, PANEL_DIM),
-        s(" target 6.944 · cap 144", 12.0, PANEL_MUTED),
+        s("avg frame", 12.0, th().dim),
+        s("7.052", 12.0, th().fg),
+        s("ms", 12.0, th().dim),
+        s(" target 6.944 · cap 144", 12.0, th().comment),
     ]));
     el.push(text_run(14.0, 140.0, 6.0, vec![
-        s("render latency", 12.0, PANEL_DIM),
-        s("13.5", 12.0, PANEL_TEXT),
-        s("ms", 12.0, PANEL_DIM),
-        s(" 8.7 CPU + 4.8 to screen", 12.0, PANEL_MUTED),
+        s("render latency", 12.0, th().dim),
+        s("13.5", 12.0, th().fg),
+        s("ms", 12.0, th().dim),
+        s(" 8.7 CPU + 4.8 to screen", 12.0, th().comment),
     ]));
     let gw = col_l - 14.0 - 14.0;
-    el.push(abs_box(10.0, 151.0, gw + 8.0, 34.0, 5.0, rgb(PANEL_SECTION).opacity(0.7)).into_any_element());
+    el.push(abs_box(10.0, 151.0, gw + 8.0, 34.0, 5.0, rgb(th().section).opacity(0.7)).into_any_element());
     let mut frames = wave(150, 7.05, 0.12, 0.7);
     frames[40] = 10.9;
     frames[112] = 9.2;
-    el.push(lines_canvas(14.0, 154.0, gw, 28.0, vec![(frames, PANEL_OK, 1.0)], 14.1, false));
+    el.push(lines_canvas(14.0, 154.0, gw, 28.0, vec![(frames, th().green, 1.0)], 14.1, false));
     el.push(text_run(14.0, 198.0, 6.0, vec![
-        s("variation", 12.0, PANEL_DIM),
-        s("±0.214", 12.0, PANEL_OK),
-        s("ms", 12.0, PANEL_DIM),
-        s(" 3.0% of a frame", 12.0, PANEL_MUTED),
+        s("variation", 12.0, th().dim),
+        s("±0.214", 12.0, th().green),
+        s("ms", 12.0, th().dim),
+        s(" 3.0% of a frame", 12.0, th().comment),
     ]));
     for (i, (label, value, frac, color, bound)) in
-        [("GPU", "41.1", 0.411, PANEL_TEAL, false), ("CPU", "93.4", 0.934, PANEL_ORANGE, true)].into_iter().enumerate()
+        [("GPU", "41.1", 0.411, th().teal, false), ("CPU", "93.4", 0.934, th().orange, true)].into_iter().enumerate()
     {
         let cx = col_l + 22.0 + i as f32 * 42.0;
-        el.push(abs_box(cx - 10.0, 128.0, 20.0, 56.0, 4.0, rgb(PANEL_BORDER).opacity(0.8)).into_any_element());
+        el.push(abs_box(cx - 10.0, 128.0, 20.0, 56.0, 4.0, rgb(th().divider).opacity(0.8)).into_any_element());
         el.push(abs_box(cx - 10.0, 184.0 - 56.0 * frac, 20.0, 56.0 * frac, 4.0, rgb(color).opacity(if bound { 1.0 } else { 0.6 })).into_any_element());
-        for (text, cy, c) in [(value, 116.0, PANEL_TEXT), (label, 198.0, if bound { color } else { PANEL_DIM })] {
+        for (text, cy, c) in [(value, 116.0, th().fg), (label, 198.0, if bound { color } else { th().dim })] {
             el.push(
                 div()
                     .absolute()
@@ -999,7 +980,7 @@ fn preview_pacing(cfg: &Config) -> Div {
             );
         }
     }
-    widget_shell(cfg, (w, h), "Frame pacing", Some(("Direct3D 12 · Independent flip", PANEL_DIM)), el)
+    widget_shell(cfg, (w, h), "Frame pacing", Some(("Direct3D 12 · Independent flip", th().dim)), el)
 }
 
 /// A name and a value in a coloured chip, as in the latency widget's header.
@@ -1025,32 +1006,32 @@ fn preview_latency(cfg: &Config) -> Div {
             .left(sp(14.0))
             .top(sp(12.0))
             .gap(sp(10.0))
-            .child(preview_chip("RTX 4070 SUPER", "322.6", PANEL_TEAL))
-            .child(preview_chip("AMD Ryzen 7 3700X", "151.5", PANEL_ORANGE))
+            .child(preview_chip("RTX 4070 SUPER", "322.6", th().teal))
+            .child(preview_chip("AMD Ryzen 7 3700X", "151.5", th().orange))
             .into_any_element(),
     );
     let plot = (72.0, 56.0, w - 72.0, 204.0); // left, top, right, bottom
     let top = 8.0;
-    el.push(abs_box(plot.0, plot.1, plot.2 - plot.0, plot.3 - plot.1, 4.0, rgb(PANEL_ORANGE).opacity(0.12)).into_any_element());
+    el.push(abs_box(plot.0, plot.1, plot.2 - plot.0, plot.3 - plot.1, 4.0, rgb(th().orange).opacity(0.12)).into_any_element());
     let y = |v: f32| plot.3 - v / top * (plot.3 - plot.1);
     for frac in [0.25f32, 0.5, 0.75, 1.0] {
         let v = top * frac;
-        el.push(abs_box(plot.0, y(v), plot.2 - plot.0, 1.0, 0.0, rgb(PANEL_BORDER).opacity(0.6)).into_any_element());
+        el.push(abs_box(plot.0, y(v), plot.2 - plot.0, 1.0, 0.0, rgb(th().divider).opacity(0.6)).into_any_element());
         if frac != 0.75 {
-            el.push(abs_right(w - plot.0 + 8.0, y(v), format!("{v:.1} ms"), 12.0, medium, rgb(PANEL_MUTED), 20.0).into_any_element());
+            el.push(abs_right(w - plot.0 + 8.0, y(v), format!("{v:.1} ms"), 12.0, medium, rgb(th().comment), 20.0).into_any_element());
         }
-        el.push(abs_text(plot.2 + 8.0, y(v), format!("{:.0} fps", 1000.0 / v), 12.0, medium, rgb(PANEL_MUTED), 20.0).into_any_element());
+        el.push(abs_text(plot.2 + 8.0, y(v), format!("{:.0} fps", 1000.0 / v), 12.0, medium, rgb(th().comment), 20.0).into_any_element());
     }
     // Bold GPU and CPU busy levels, then the parts.
-    for (v, color) in [(3.1, PANEL_TEAL), (6.6, PANEL_ORANGE)] {
+    for (v, color) in [(3.1, th().teal), (6.6, th().orange)] {
         el.push(abs_box(plot.0, y(v) - 1.5, plot.2 - plot.0, 3.0, 1.5, rgb(color).opacity(0.85)).into_any_element());
     }
     let series = vec![
-        (wave(100, 1.6, 0.15, 1.0), PANEL_ACCENT, 0.9),
-        (wave(100, 0.9, 0.1, 2.0), PANEL_YELLOW, 0.9),
-        (wave(100, 4.8, 0.2, 5.0), PANEL_OK, 0.9),
-        (wave(100, 3.1, 0.35, 4.0), PANEL_TEAL, 0.9),
-        (wave(100, 6.6, 0.3, 3.0), PANEL_ORANGE, 0.9),
+        (wave(100, 1.6, 0.15, 1.0), th().blue, 0.9),
+        (wave(100, 0.9, 0.1, 2.0), th().yellow, 0.9),
+        (wave(100, 4.8, 0.2, 5.0), th().green, 0.9),
+        (wave(100, 3.1, 0.35, 4.0), th().teal, 0.9),
+        (wave(100, 6.6, 0.3, 3.0), th().orange, 0.9),
     ];
     el.push(lines_canvas(plot.0, plot.1, plot.2 - plot.0, plot.3 - plot.1, series, top, false));
     el.push(
@@ -1063,20 +1044,20 @@ fn preview_latency(cfg: &Config) -> Div {
             .flex()
             .items_center()
             .rounded(sp(4.0))
-            .bg(rgb(PANEL_BG))
-            .child(div().absolute().inset_0().rounded(sp(4.0)).bg(rgb(PANEL_ORANGE).opacity(0.3)))
+            .bg(rgb(th().panel))
+            .child(div().absolute().inset_0().rounded(sp(4.0)).bg(rgb(th().orange).opacity(0.3)))
             .text_size(sp(12.0))
             .font_weight(medium)
-            .text_color(rgb(PANEL_ORANGE))
+            .text_color(rgb(th().orange))
             .child("CPU bound")
             .into_any_element(),
     );
     let legend = [
-        ("Simulation", PANEL_ACCENT),
-        ("Render submit", PANEL_YELLOW),
-        ("To screen", PANEL_OK),
-        ("GPU busy", PANEL_TEAL),
-        ("CPU busy", PANEL_ORANGE),
+        ("Simulation", th().blue),
+        ("Render submit", th().yellow),
+        ("To screen", th().green),
+        ("GPU busy", th().teal),
+        ("CPU busy", th().orange),
     ];
     el.push(
         h_flex()
@@ -1091,13 +1072,13 @@ fn preview_latency(cfg: &Config) -> Div {
                     .items_center()
                     .gap(sp(4.0))
                     .child(div().w(sp(8.0)).h(sp(8.0)).rounded(sp(2.0)).bg(rgb(color)))
-                    .child(div().text_size(sp(12.0)).font_weight(medium).text_color(rgb(PANEL_DIM)).child(name))
+                    .child(div().text_size(sp(12.0)).font_weight(medium).text_color(rgb(th().dim)).child(name))
             }))
             .into_any_element(),
     );
-    el.push(abs_box(14.0, 230.0, w - 28.0, 1.0, 0.0, rgb(PANEL_BORDER)).into_any_element());
+    el.push(abs_box(14.0, 230.0, w - 28.0, 1.0, 0.0, rgb(th().divider)).into_any_element());
     let s = |t: &str, c: u32| (t.to_string(), 12.0, c);
-    el.push(text_run(14.0, 246.0, 6.0, vec![s("sim to screen", PANEL_DIM), s("13.50", PANEL_TEXT), s("ms", PANEL_DIM)]));
+    el.push(text_run(14.0, 246.0, 6.0, vec![s("sim to screen", th().dim), s("13.50", th().fg), s("ms", th().dim)]));
     el.push(
         h_flex()
             .absolute()
@@ -1108,12 +1089,12 @@ fn preview_latency(cfg: &Config) -> Div {
             .gap(sp(6.0))
             .text_size(sp(12.0))
             .font_weight(medium)
-            .child(div().text_color(rgb(PANEL_DIM)).child("frame interval"))
+            .child(div().text_color(rgb(th().dim)).child("frame interval"))
             .child(div().child("7.052"))
-            .child(div().text_color(rgb(PANEL_DIM)).child("ms"))
+            .child(div().text_color(rgb(th().dim)).child("ms"))
             .into_any_element(),
     );
-    let parts = [("Sim", PANEL_ACCENT, 1.6), ("Submit", PANEL_YELLOW, 0.9), ("Other CPU", PANEL_MAGENTA, 6.2), ("To screen", PANEL_OK, 4.8)];
+    let parts = [("Sim", th().blue, 1.6), ("Submit", th().yellow, 0.9), ("Other CPU", th().magenta, 6.2), ("To screen", th().green, 4.8)];
     let sum: f32 = parts.iter().map(|p| p.2).sum();
     let bw = w - 28.0;
     let mut bx = 14.0;
@@ -1142,57 +1123,53 @@ fn preview_latency(cfg: &Config) -> Div {
 /// The Bar style as drawn in game (see `draw_bar` in src/main.rs), with sample data.
 fn preview_bar(cfg: &Config) -> Div {
     let opacity = cfg.opacity.clamp(OPACITY_RANGE.0, OPACITY_RANGE.1);
-    // (text, colour, big, space before, tinted)
+    // (text, colour, big, space before, tinted); an empty text is the frame-time trace.
     type P = (&'static str, u32, bool, f32, bool);
     let piece = |t: &'static str, c: u32, gap: f32| -> P { (t, c, false, gap, false) };
-    let groups = cfg.bar_groups();
-    let mut row = h_flex().h(sp(BAR_HEIGHT)).px(sp(BAR_PAD)).items_center();
-    for (i, group) in groups.iter().enumerate() {
-        if i > 0 {
-            row = row.child(div().mx(sp(BAR_SEP)).text_size(sp(12.0)).text_color(rgb(PANEL_MUTED)).child("·"));
-        }
-        let pieces: Vec<P> = match group {
-            BarGroup::Fps => vec![("142", PANEL_OK, true, 0.0, false), piece("fps", PANEL_DIM, 3.0), piece("7.0", PANEL_TEXT, 8.0), piece("ms", PANEL_DIM, 2.0)],
-            BarGroup::Lows => vec![piece("1%", PANEL_DIM, 0.0), piece("98", PANEL_TEXT, 4.0), piece("0.1%", PANEL_DIM, 8.0), piece("61", PANEL_TEXT, 4.0)],
-            BarGroup::FrameGen => vec![piece("FG 2.0×", PANEL_MAGENTA, 0.0)],
-            BarGroup::Gpu => vec![
-                piece("GPU", PANEL_TEAL, 0.0),
-                piece("87", load_color(87.0), 5.0),
-                piece("%", PANEL_DIM, 1.0),
-                piece("67", PANEL_TEXT, 6.0),
-                piece("°C", PANEL_DIM, 1.0),
-            ],
-            BarGroup::Cpu => vec![
-                ("CPU", PANEL_ORANGE, false, 0.0, cfg.show_verdict),
-                piece("64", load_color(64.0), 5.0),
-                piece("%", PANEL_DIM, 1.0),
-            ],
-            BarGroup::Mem => match (cfg.show_vram, cfg.show_ram) {
-                (true, true) => vec![
-                    piece("MEM", PANEL_ACCENT, 0.0),
-                    piece("8.6", PANEL_TEXT, 5.0),
-                    piece("/", PANEL_DIM, 2.0),
-                    piece("14.2", PANEL_TEXT, 2.0),
-                    piece("GB", PANEL_DIM, 2.0),
-                ],
-                (true, false) => vec![piece("VRAM", PANEL_ACCENT, 0.0), piece("8.6", PANEL_TEXT, 5.0), piece("GB", PANEL_DIM, 2.0)],
-                _ => vec![piece("RAM", PANEL_MAGENTA, 0.0), piece("14.2", PANEL_TEXT, 5.0), piece("GB", PANEL_DIM, 2.0)],
-            },
-            BarGroup::Latency => vec![piece("LAT", PANEL_MUTED, 0.0), piece("12.3", PANEL_TEXT, 5.0), piece("ms", PANEL_DIM, 2.0)],
+    let mut row = h_flex().h(sp(BAR_HEIGHT)).px(sp(BAR_PAD)).gap(sp(BAR_SEP)).items_center();
+    for group in cfg.bar_groups() {
+        let mut pieces: Vec<P> = match group {
+            BarGroup::FrameGen => vec![("DLSS FG", th().green, false, 0.0, true)],
+            BarGroup::Fps => vec![("142", th().green, true, 0.0, false), piece("fps", th().comment, 3.0)],
+            BarGroup::Frame => vec![piece("7.0", th().fg, 0.0), piece("ms", th().comment, 2.0)],
+            BarGroup::Lows => vec![piece("low", th().comment, 0.0), piece("98", th().fg, 5.0), piece("/", th().comment, 2.0), piece("61", th().yellow, 2.0)],
+            BarGroup::Gpu => vec![piece("GPU", th().teal, 0.0), piece("87", th().dim, 6.0), piece("%", th().comment, 1.0), piece("67", th().dim, 6.0), piece("°", th().comment, 1.0)],
+            BarGroup::Cpu => vec![("CPU", th().orange, false, 0.0, cfg.show_verdict), piece("64", th().dim, 6.0), piece("%", th().comment, 1.0)],
+            BarGroup::Vram => vec![piece("VRAM", th().blue, 0.0), piece("8.6", th().dim, 5.0), piece("G", th().comment, 1.0)],
+            BarGroup::Ram => vec![piece("RAM", th().magenta, 0.0), piece("14.2", th().dim, 5.0), piece("G", th().comment, 1.0)],
+            BarGroup::Latency => vec![piece("LAT", th().comment, 0.0), piece("12", th().dim, 5.0), piece("ms", th().comment, 2.0)],
         };
-        let mut g = h_flex().min_w(sp(group.estimate(cfg))).items_center();
+        if group == BarGroup::Frame && cfg.show_graph {
+            pieces.push(("", th().blue, false, 8.0, false));
+        }
+        let mut g = h_flex().w(sp(group.estimate(cfg))).flex_none().whitespace_nowrap().items_center();
         for (t, c, big, gap, tint) in pieces {
+            if t.is_empty() {
+                g = g.child(preview_trace().ml(sp(gap)));
+                continue;
+            }
             let text = div()
                 .ml(sp(gap))
                 .text_size(sp(if big { 17.0 } else { 12.0 }))
                 .font_weight(if big { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
                 .text_color(rgb(c))
                 .child(t);
-            g = g.child(if tint { text.px(sp(3.0)).rounded(sp(4.0)).bg(rgb(c).opacity(0.25)) } else { text });
+            g = g.child(if tint { text.px(sp(3.0)).rounded(sp(4.0)).bg(rgb(c).opacity(0.22)) } else { text });
         }
         row = row.child(g);
     }
-    row.rounded(sp(BAR_HEIGHT / 2.0)).bg(rgb(PANEL_BG).opacity(opacity)).shadow_lg().font_family("Maple Mono NF")
+    row.rounded(sp(8.0)).bg(rgb(th().panel).opacity(opacity)).shadow_lg().font_family("Maple Mono NF")
+}
+
+/// A still stand-in for the Bar's frame-time trace: thin columns of a fixed wiggle with one hitch.
+fn preview_trace() -> Div {
+    let mut d = h_flex().w(sp(BAR_TRACE_W)).h(sp(14.0)).items_end();
+    for i in 0..BAR_TRACE_W as usize {
+        let hitch = i == 38;
+        let h = if hitch { 13.0 } else { 5.0 + 1.5 * ((i as f32) * 0.9).sin() + ((i as f32) * 2.3).sin() };
+        d = d.child(div().w(sp(1.0)).h(sp(h)).border_t(sp(1.5)).border_color(rgb(if hitch { th().red } else { th().blue })));
+    }
+    d
 }
 
 /// A faint dot grid for the stage background.
@@ -1201,7 +1178,7 @@ fn dot_grid() -> gpui::AnyElement {
         |_, _, _| (),
         |bounds, _, window, _| {
             const STEP: f32 = 22.0;
-            let color = rgb(LINE);
+            let color = rgb(th().line);
             let (ox, oy) = (bounds.origin.x.as_f32(), bounds.origin.y.as_f32());
             let (w, h) = (bounds.size.width.as_f32(), bounds.size.height.as_f32());
             let mut y = STEP / 2.0;
@@ -1235,10 +1212,10 @@ fn caption_button(id: &'static str, glyph: &'static str, area: WindowControlArea
         .justify_center()
         .font_family("Segoe MDL2 Assets")
         .text_size(px(10.0))
-        .text_color(rgb(MUTED))
+        .text_color(rgb(th().muted))
         .window_control_area(area)
         .when(close, |d| d.hover(|s| s.bg(rgb(CLOSE_HOVER)).text_color(rgb(WHITE))))
-        .when(!close, |d| d.hover(|s| s.bg(rgb(SURFACE)).text_color(rgb(TEXT))))
+        .when(!close, |d| d.hover(|s| s.bg(rgb(th().surface)).text_color(rgb(th().text))))
         .child(glyph)
 }
 
@@ -1258,9 +1235,9 @@ fn title_bar(maximized: bool, extra: impl IntoElement) -> Div {
         .flex_none()
         .w_full()
         .h(px(TITLEBAR_H))
-        .bg(rgb(BG_DEEP))
+        .bg(rgb(th().bg_deep))
         .border_b_1()
-        .border_color(rgb(LINE_SOFT))
+        .border_color(rgb(th().line_soft))
         .child(
             h_flex()
                 .id("title-drag")
@@ -1276,7 +1253,7 @@ fn title_bar(maximized: bool, extra: impl IntoElement) -> Div {
                     div()
                         .text_size(px(12.5))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(TEXT_2))
+                        .text_color(rgb(th().text_2))
                         .child("Kasumi"),
                 ),
         )
@@ -1328,8 +1305,8 @@ impl Settings {
                         .h(px(h * k))
                         .rounded(px(PANEL_RADIUS * k))
                         .border_1()
-                        .border_color(rgb(ACCENT).opacity(0.7))
-                        .bg(rgb(ACCENT).opacity(0.12))
+                        .border_color(rgb(th().accent).opacity(0.7))
+                        .bg(rgb(th().accent).opacity(0.12))
                         .into_any_element(),
                 );
             }
@@ -1365,7 +1342,7 @@ impl Settings {
                             .h(px(h * k + 6.0))
                             .rounded(px(PANEL_RADIUS * k + 3.0))
                             .border_2()
-                            .border_color(if selected { rgb(ACCENT) } else { rgb(ACCENT).opacity(0.0) }),
+                            .border_color(if selected { rgb(th().accent) } else { rgb(th().accent).opacity(0.0) }),
                     )
                     .on_mouse_down(
                         MouseButton::Left,
@@ -1390,7 +1367,7 @@ impl Settings {
             .h_full()
             .relative()
             .overflow_hidden()
-            .bg(rgb(BG))
+            .bg(rgb(th().bg))
             .child(dot_grid())
             .child(
                 div()
@@ -1400,9 +1377,9 @@ impl Settings {
                     .w(px(sw))
                     .h(px(sh))
                     .rounded(px(10.0))
-                    .bg(rgb(BG_DEEP))
+                    .bg(rgb(th().bg_deep))
                     .border_1()
-                    .border_color(rgb(LINE)),
+                    .border_color(rgb(th().line)),
             )
             .children(parts)
             .on_mouse_move(cx.listener(|this: &mut Settings, ev: &MouseMoveEvent, _, cx| {
@@ -1423,7 +1400,7 @@ impl Settings {
                     .items_center()
                     .gap(px(8.0))
                     .text_size(px(12.0))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(th().muted))
                     .child("Click a widget to edit it, drag to move it")
                     .child(div().flex_1())
                     .child(
@@ -1432,10 +1409,10 @@ impl Settings {
                             .py(px(1.0))
                             .rounded(px(4.0))
                             .border_1()
-                            .border_color(rgb(LINE))
+                            .border_color(rgb(th().line))
                             .font_family("Maple Mono NF")
                             .text_size(px(11.0))
-                            .text_color(rgb(TEXT_2))
+                            .text_color(rgb(th().text_2))
                             .child(if cfg.hotkeys.toggle.is_empty() { "no key".to_string() } else { cfg.hotkeys.toggle.clone() }),
                     )
                     .child("shows or hides the overlay"),
@@ -1464,10 +1441,10 @@ fn switch(on: bool) -> Div {
         .h(px(18.0))
         .p(px(2.0))
         .rounded(px(9.0))
-        .bg(rgb(if on { ACCENT } else { LINE }))
+        .bg(rgb(if on { th().accent } else { th().line }))
         .flex()
         .when(on, |d| d.justify_end())
-        .child(div().w(px(14.0)).h(px(14.0)).rounded(px(7.0)).bg(rgb(if on { BG_DEEP } else { MUTED })))
+        .child(div().w(px(14.0)).h(px(14.0)).rounded(px(7.0)).bg(rgb(if on { th().bg_deep } else { th().muted })))
 }
 
 /// A group of settings with a plain heading.
@@ -1478,7 +1455,7 @@ fn group(title: &'static str, content: impl IntoElement) -> Div {
             div()
                 .text_size(px(12.0))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(MUTED))
+                .text_color(rgb(th().muted))
                 .child(title),
         )
         .child(content)
@@ -1560,8 +1537,8 @@ impl Render for Settings {
                 .rounded(px(6.0))
                 .cursor_pointer()
                 .text_size(px(12.5))
-                .when(active, |d| d.bg(rgb(ACCENT)).text_color(rgb(BG_DEEP)).font_weight(FontWeight::SEMIBOLD))
-                .when(!active, |d| d.bg(rgb(SURFACE)).text_color(rgb(TEXT_2)).hover(|s| s.bg(rgb(LINE))))
+                .when(active, |d| d.bg(rgb(th().accent)).text_color(rgb(th().bg_deep)).font_weight(FontWeight::SEMIBOLD))
+                .when(!active, |d| d.bg(rgb(th().surface)).text_color(rgb(th().text_2)).hover(|s| s.bg(rgb(th().line))))
                 .child(style.name())
                 .on_click(cx.listener(move |this: &mut Settings, _: &ClickEvent, _, cx| {
                     this.cfg.style = style;
@@ -1577,17 +1554,17 @@ impl Render for Settings {
         let presets = v_flex()
             .gap(px(6.0))
             .child(preset_buttons)
-            .child(div().text_size(px(12.0)).text_color(rgb(MUTED)).child(preset_note));
+            .child(div().text_size(px(12.0)).text_color(rgb(th().muted)).child(preset_note));
 
         // Look: opacity, shared by every widget.
         let opacity_row = h_flex()
             .h(px(32.0))
             .items_center()
             .gap(px(10.0))
-            .child(div().w(px(64.0)).flex_none().text_color(rgb(TEXT_2)).child("Opacity"))
+            .child(div().w(px(64.0)).flex_none().text_color(rgb(th().text_2)).child("Opacity"))
             .child(
                 div().flex_1().min_w(px(0.0)).child(
-                    Slider::new(&self.opacity).bg(rgb(ACCENT)).text_color(rgb(TEXT)).accessibility_label("Opacity"),
+                    Slider::new(&self.opacity).bg(rgb(th().accent)).text_color(rgb(th().text)).accessibility_label("Opacity"),
                 ),
             )
             .child(
@@ -1613,8 +1590,8 @@ impl Render for Settings {
                     .h(px(14.0))
                     .rounded(px(3.0))
                     .cursor_pointer()
-                    .bg(rgb(if here { ACCENT } else { LINE }))
-                    .when(!here, |d| d.hover(|s| s.bg(rgb(FAINT))))
+                    .bg(rgb(if here { th().accent } else { th().line }))
+                    .when(!here, |d| d.hover(|s| s.bg(rgb(th().faint))))
                     .on_click(cx.listener(move |this: &mut Settings, _: &ClickEvent, _, cx| {
                         this.selected.set_spot(&mut this.cfg, (x, y));
                         this.save();
@@ -1632,9 +1609,9 @@ impl Render for Settings {
             .p(px(5.0))
             .justify_between()
             .rounded(px(6.0))
-            .bg(rgb(BG_DEEP))
+            .bg(rgb(th().bg_deep))
             .border_1()
-            .border_color(rgb(LINE))
+            .border_color(rgb(th().line))
             .children((0..3).map(|_| h_flex().w_full().justify_between().children(cells.by_ref().take(3))));
 
         // Hotkeys: click a key, then press the new combination.
@@ -1648,7 +1625,7 @@ impl Render for Settings {
                     .h(px(30.0))
                     .gap(px(10.0))
                     .items_center()
-                    .child(div().flex_1().min_w(px(0.0)).text_color(rgb(TEXT_2)).child(action.name()))
+                    .child(div().flex_1().min_w(px(0.0)).text_color(rgb(th().text_2)).child(action.name()))
                     .child(
                         div()
                             .id(("hotkey", i))
@@ -1664,12 +1641,12 @@ impl Render for Settings {
                             .cursor_pointer()
                             .font_family("Maple Mono NF")
                             .text_size(px(11.0))
-                            .when(active, |d| d.border_color(rgb(ACCENT)).bg(rgb(ACCENT).opacity(0.15)).text_color(rgb(ACCENT)))
+                            .when(active, |d| d.border_color(rgb(th().accent)).bg(rgb(th().accent).opacity(0.15)).text_color(rgb(th().accent)))
                             .when(!active, |d| {
-                                d.border_color(rgb(LINE))
-                                    .bg(rgb(BG_DEEP))
-                                    .text_color(rgb(if key.is_empty() { FAINT } else { TEXT_2 }))
-                                    .hover(|s| s.border_color(rgb(FAINT)))
+                                d.border_color(rgb(th().line))
+                                    .bg(rgb(th().bg_deep))
+                                    .text_color(rgb(if key.is_empty() { th().faint } else { th().text_2 }))
+                                    .hover(|s| s.border_color(rgb(th().faint)))
                             })
                             .child(if active {
                                 "Press keys…".to_string()
@@ -1685,7 +1662,7 @@ impl Render for Settings {
                             })),
                     )
             }))
-            .child(div().pt(px(4.0)).text_size(px(12.0)).text_color(rgb(MUTED)).child(if recording.is_some() {
+            .child(div().pt(px(4.0)).text_size(px(12.0)).text_color(rgb(th().muted)).child(if recording.is_some() {
                 "Esc cancels, Backspace clears the key"
             } else {
                 "Click a key to change it"
@@ -1703,9 +1680,9 @@ impl Render for Settings {
             .justify_center()
             .font_family("Segoe MDL2 Assets")
             .text_size(px(12.0))
-            .text_color(rgb(MUTED))
+            .text_color(rgb(th().muted))
             .cursor_pointer()
-            .hover(|s| s.bg(rgb(SURFACE)).text_color(rgb(TEXT)))
+            .hover(|s| s.bg(rgb(th().surface)).text_color(rgb(th().text)))
             // OpenPane / ClosePane
             .child(if compact { "\u{E8A0}" } else { "\u{E89F}" })
             .on_click(cx.listener(move |this: &mut Settings, _: &ClickEvent, window, cx| {
@@ -1720,7 +1697,7 @@ impl Render for Settings {
             .px(px(12.0))
             .gap(px(18.0))
             .border_b_1()
-            .border_color(rgb(LINE_SOFT))
+            .border_color(rgb(th().line_soft))
             .children(Page::ALL.into_iter().enumerate().map(|(i, p)| {
                 let active = p == page;
                 div()
@@ -1731,10 +1708,10 @@ impl Render for Settings {
                     .items_center()
                     .cursor_pointer()
                     .border_b_2()
-                    .border_color(if active { rgb(ACCENT) } else { rgb(ACCENT).opacity(0.0) })
+                    .border_color(if active { rgb(th().accent) } else { rgb(th().accent).opacity(0.0) })
                     .text_size(px(13.0))
-                    .when(active, |d| d.text_color(rgb(TEXT)).font_weight(FontWeight::SEMIBOLD))
-                    .when(!active, |d| d.text_color(rgb(MUTED)).hover(|s| s.text_color(rgb(TEXT_2))))
+                    .when(active, |d| d.text_color(rgb(th().text)).font_weight(FontWeight::SEMIBOLD))
+                    .when(!active, |d| d.text_color(rgb(th().muted)).hover(|s| s.text_color(rgb(th().text_2))))
                     .child(p.tab())
                     .on_click(cx.listener(move |this: &mut Settings, _: &ClickEvent, _, cx| {
                         this.page = p;
@@ -1759,13 +1736,13 @@ impl Render for Settings {
                 .gap(px(12.0))
                 .items_center()
                 .cursor_pointer()
-                .child(div().w(px(3.0)).h(px(28.0)).rounded(px(2.0)).bg(rgb(if on { part.color() } else { LINE })))
+                .child(div().w(px(3.0)).h(px(28.0)).rounded(px(2.0)).bg(rgb(if on { part.color() } else { th().line })))
                 .child(
                     v_flex()
                         .flex_1()
                         .min_w(px(0.0))
-                        .child(div().font_weight(FontWeight::MEDIUM).text_color(rgb(if on { TEXT } else { MUTED })).child(part.name()))
-                        .child(div().text_size(px(12.0)).text_color(rgb(MUTED)).child(part.about())),
+                        .child(div().font_weight(FontWeight::MEDIUM).text_color(rgb(if on { th().text } else { th().muted })).child(part.name()))
+                        .child(div().text_size(px(12.0)).text_color(rgb(th().muted)).child(part.about())),
                 )
                 .child(
                     div()
@@ -1785,12 +1762,12 @@ impl Render for Settings {
                 }));
             let mut card = v_flex()
                 .rounded(px(8.0))
-                .bg(rgb(SURFACE).opacity(if open { 0.9 } else { 0.5 }))
-                .when(open, |d| d.border_1().border_color(rgb(LINE)))
+                .bg(rgb(th().surface).opacity(if open { 0.9 } else { 0.5 }))
+                .when(open, |d| d.border_1().border_color(rgb(th().line)))
                 .child(header);
             if open {
                 let (presets, position_row) = options.take().expect("one card is open");
-                let mut body = v_flex().px(px(12.0)).pt(px(4.0)).pb(px(12.0)).gap(px(14.0)).border_t_1().border_color(rgb(LINE_SOFT));
+                let mut body = v_flex().px(px(12.0)).pt(px(4.0)).pb(px(12.0)).gap(px(14.0)).border_t_1().border_color(rgb(th().line_soft));
                 if part == Part::Panel {
                     body = body.child(group("Style", presets));
                 }
@@ -1808,7 +1785,7 @@ impl Render for Settings {
         let reset_row = h_flex()
             .gap(px(12.0))
             .items_center()
-            .child(div().flex_1().min_w(px(0.0)).text_size(px(12.0)).text_color(rgb(MUTED)).child("Restore every setting and hotkey to its default"))
+            .child(div().flex_1().min_w(px(0.0)).text_size(px(12.0)).text_color(rgb(th().muted)).child("Restore every setting and hotkey to its default"))
             .child(
                 div()
                     .id("reset")
@@ -1818,19 +1795,72 @@ impl Render for Settings {
                     .flex()
                     .items_center()
                     .rounded(px(6.0))
-                    .bg(rgb(SURFACE))
+                    .bg(rgb(th().surface))
                     .text_size(px(12.5))
-                    .text_color(rgb(TEXT_2))
+                    .text_color(rgb(th().text_2))
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgb(LINE)).text_color(rgb(TEXT)))
+                    .hover(|s| s.bg(rgb(th().line)).text_color(rgb(th().text)))
                     .child("Reset")
                     .on_click(cx.listener(|this: &mut Settings, _: &ClickEvent, window, cx| this.reset(window, cx))),
             );
+        // Theme: Kasumi's own colours, then the opencode themes. Each row shows the theme's panel
+        // colours as a swatch; click to switch (the overlay picks it up from the config file).
+        let current_theme = cfg.theme.clone();
+        let theme_list = v_flex()
+            .id("themes")
+            .max_h(px(236.0))
+            .overflow_y_scroll()
+            .gap(px(2.0))
+            .children(crate::theme::list().iter().enumerate().map(|(i, &(id, name, c))| {
+                let active = current_theme == id;
+                h_flex()
+                    .id(("theme", i))
+                    .h(px(30.0))
+                    .px(px(8.0))
+                    .gap(px(10.0))
+                    .flex_none()
+                    .items_center()
+                    .rounded(px(6.0))
+                    .cursor_pointer()
+                    .border_1()
+                    .when(active, |d| d.border_color(rgb(th().accent)).bg(rgb(th().accent).opacity(0.12)))
+                    .when(!active, |d| d.border_color(rgb(th().accent).opacity(0.0)).hover(|s| s.bg(rgb(th().surface))))
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .w(px(62.0))
+                            .h(px(18.0))
+                            .px(px(5.0))
+                            .gap(px(4.0))
+                            .items_center()
+                            .rounded(px(4.0))
+                            .bg(rgb(c.panel))
+                            .border_1()
+                            .border_color(rgb(c.divider))
+                            .children([c.blue, c.green, c.yellow, c.red, c.magenta].map(|dot| div().size(px(7.0)).rounded_full().bg(rgb(dot)))),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_color(rgb(if active { th().text } else { th().text_2 }))
+                            .when(active, |d| d.font_weight(FontWeight::SEMIBOLD))
+                            .child(name),
+                    )
+                    .on_click(cx.listener(move |this: &mut Settings, _: &ClickEvent, _, cx| {
+                        this.cfg.theme = id.to_string();
+                        crate::theme::set(id);
+                        this.save();
+                        cx.notify();
+                    }))
+            }));
+
         let body = match page {
             Page::Widgets => v_flex().gap(px(8.0)).child(shown_row).children(cards),
             Page::General => v_flex()
                 .gap(px(22.0))
                 .child(group("Look", opacity_row))
+                .child(group("Theme", theme_list))
                 .child(group("Hotkeys", hotkey_rows))
                 .child(group("App", close_row))
                 .child(group("Reset", reset_row)),
@@ -1847,23 +1877,23 @@ impl Render for Settings {
                     .px(px(18.0))
                     .py(px(8.0))
                     .border_t_1()
-                    .border_color(rgb(LINE_SOFT))
+                    .border_color(rgb(th().line_soft))
                     .text_size(px(12.0))
-                    .text_color(rgb(DANGER))
+                    .text_color(rgb(th().danger))
                     .child(e)
             }));
 
         let inspector = v_flex()
-            .when(show_stage, |d| d.w(px(INSPECTOR_W)).flex_none().border_l_1().border_color(rgb(LINE_SOFT)))
+            .when(show_stage, |d| d.w(px(INSPECTOR_W)).flex_none().border_l_1().border_color(rgb(th().line_soft)))
             .when(!show_stage, |d| d.flex_1().min_w(px(0.0)))
             .h_full()
-            .bg(rgb(BG))
+            .bg(rgb(th().bg))
             .child(page_view);
 
         v_flex()
             .size_full()
-            .bg(rgb(BG_DEEP))
-            .text_color(rgb(TEXT))
+            .bg(rgb(th().bg_deep))
+            .text_color(rgb(th().text))
             .text_size(px(13.0))
             .font_family("Segoe UI")
             .track_focus(&self.focus)
@@ -1881,22 +1911,18 @@ const SECTION_W: f32 = (INSPECTOR_W - 2.0 * 16.0 - 2.0 * 12.0 - 6.0) / 2.0;
 fn section_toggles(cfg: &Config, cx: &mut Context<Settings>) -> Div {
     type Toggle = fn(&mut Config);
     let sections: [(&str, u32, bool, Toggle); 9] = [
-        ("Graph", PANEL_ACCENT, cfg.show_graph, |c| c.show_graph = !c.show_graph),
-        ("Lows", PANEL_DIM, cfg.show_lows, |c| c.show_lows = !c.show_lows),
-        ("Frame gen", PANEL_MAGENTA, cfg.show_framegen, |c| c.show_framegen = !c.show_framegen),
-        ("GPU", PANEL_TEAL, cfg.show_gpu, |c| c.show_gpu = !c.show_gpu),
-        ("CPU", PANEL_ORANGE, cfg.show_cpu, |c| c.show_cpu = !c.show_cpu),
-        ("VRAM", PANEL_ACCENT, cfg.show_vram, |c| c.show_vram = !c.show_vram),
-        ("RAM", PANEL_MAGENTA, cfg.show_ram, |c| c.show_ram = !c.show_ram),
-        ("Latency", PANEL_MUTED, cfg.show_latency, |c| c.show_latency = !c.show_latency),
-        ("Verdict", PANEL_ORANGE, cfg.show_verdict, |c| c.show_verdict = !c.show_verdict),
+        ("Graph", th().blue, cfg.show_graph, |c| c.show_graph = !c.show_graph),
+        ("Lows", th().dim, cfg.show_lows, |c| c.show_lows = !c.show_lows),
+        ("Frame gen", th().magenta, cfg.show_framegen, |c| c.show_framegen = !c.show_framegen),
+        ("GPU", th().teal, cfg.show_gpu, |c| c.show_gpu = !c.show_gpu),
+        ("CPU", th().orange, cfg.show_cpu, |c| c.show_cpu = !c.show_cpu),
+        ("VRAM", th().blue, cfg.show_vram, |c| c.show_vram = !c.show_vram),
+        ("RAM", th().magenta, cfg.show_ram, |c| c.show_ram = !c.show_ram),
+        ("Latency", th().comment, cfg.show_latency, |c| c.show_latency = !c.show_latency),
+        ("Verdict", th().orange, cfg.show_verdict, |c| c.show_verdict = !c.show_verdict),
     ];
     let mut items: Vec<gpui::AnyElement> = Vec::new();
     for (i, (name, hex, on, toggle)) in sections.into_iter().enumerate() {
-        // The Bar has no frame graph.
-        if name == "Graph" && cfg.style == PanelStyle::Bar {
-            continue;
-        }
         items.push(
             h_flex()
                 .id(("section", i))
@@ -1908,9 +1934,9 @@ fn section_toggles(cfg: &Config, cx: &mut Context<Settings>) -> Div {
                 .items_center()
                 .rounded(px(6.0))
                 .cursor_pointer()
-                .hover(|s| s.bg(rgb(SURFACE)))
-                .child(div().w(px(3.0)).h(px(14.0)).rounded(px(2.0)).bg(rgb(if on { hex } else { LINE })))
-                .child(div().flex_1().min_w(px(0.0)).text_size(px(12.5)).text_color(rgb(if on { TEXT_2 } else { FAINT })).child(name))
+                .hover(|s| s.bg(rgb(th().surface)))
+                .child(div().w(px(3.0)).h(px(14.0)).rounded(px(2.0)).bg(rgb(if on { hex } else { th().line })))
+                .child(div().flex_1().min_w(px(0.0)).text_size(px(12.5)).text_color(rgb(if on { th().text_2 } else { th().faint })).child(name))
                 .child(switch(on))
                 .on_click(cx.listener(move |this: &mut Settings, _: &ClickEvent, _, cx| {
                     toggle(&mut this.cfg);
@@ -1984,15 +2010,15 @@ fn card_row(id: impl Into<gpui::ElementId>, title: &'static str, note: &'static 
         .gap(px(12.0))
         .items_center()
         .rounded(px(8.0))
-        .bg(rgb(SURFACE).opacity(0.6))
+        .bg(rgb(th().surface).opacity(0.6))
         .cursor_pointer()
-        .hover(|s| s.bg(rgb(SURFACE)))
+        .hover(|s| s.bg(rgb(th().surface)))
         .child(
             v_flex()
                 .flex_1()
                 .min_w(px(0.0))
                 .child(div().font_weight(FontWeight::MEDIUM).child(title))
-                .child(div().text_size(px(12.0)).text_color(rgb(MUTED)).child(note)),
+                .child(div().text_size(px(12.0)).text_color(rgb(th().muted)).child(note)),
         )
         .child(control)
 }

@@ -73,12 +73,14 @@ impl PanelStyle {
 }
 
 /// Width of the overlay's panel window: the widest style, a bar with every section.
-pub const PANEL_WINDOW_WIDTH: f32 = 900.0;
+pub const PANEL_WINDOW_WIDTH: f32 = 1200.0;
 /// Height of the Bar strip and its padding at each end (96-dpi units).
-pub const BAR_HEIGHT: f32 = 32.0;
+pub const BAR_HEIGHT: f32 = 34.0;
 pub const BAR_PAD: f32 = 14.0;
-/// Space on each side of the dot between two Bar groups.
-pub const BAR_SEP: f32 = 9.0;
+/// Space between two Bar groups; spacing alone sets them apart.
+pub const BAR_SEP: f32 = 18.0;
+/// Width of the Bar's frame-time trace.
+pub const BAR_TRACE_W: f32 = 48.0;
 /// Advance of one character of the Bar's monospace fonts (Maple Mono, 0.6 em): the big fps
 /// number (17 px) and everything else (12 px). Used to size the Bar before it is drawn.
 pub const BAR_CH_BIG: f32 = 10.2;
@@ -88,18 +90,22 @@ pub const BAR_CH: f32 = 7.2;
 /// Bar keeps one width while the numbers change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BarGroup {
-    /// fps and frame time: always shown.
+    /// The frame generation running ("DLSS"), left of the fps; only while it runs.
+    FrameGen,
+    /// The fps: always shown.
     Fps,
+    /// Frame time, and the frame-time trace when the graph section is on: always shown.
+    Frame,
     /// 1% and 0.1% lows.
     Lows,
-    /// Frame generation ratio.
-    FrameGen,
     /// GPU load and temperature.
     Gpu,
     /// CPU load.
     Cpu,
-    /// VRAM and/or RAM in use.
-    Mem,
+    /// VRAM in use.
+    Vram,
+    /// RAM in use.
+    Ram,
     /// Latency (sim to screen).
     Latency,
 }
@@ -108,21 +114,22 @@ pub enum BarGroup {
 /// before it.
 pub type BarToken = (&'static str, bool, f32);
 
+
 impl BarGroup {
-    /// The group's widest usual text, piece by piece. Mem depends on which of VRAM and RAM show.
+    /// The group's widest usual text, piece by piece.
+    /// The frame group depends on the graph.
     pub fn template(self, cfg: &Config) -> &'static [BarToken] {
         match self {
-            BarGroup::Fps => &[("000", true, 0.0), ("fps", false, 3.0), ("00.0", false, 8.0), ("ms", false, 2.0)],
-            BarGroup::Lows => &[("1%", false, 0.0), ("000", false, 4.0), ("0.1%", false, 8.0), ("000", false, 4.0)],
-            BarGroup::FrameGen => &[("FG 0.0×", false, 0.0)],
-            BarGroup::Gpu => &[("GPU", false, 0.0), ("00", false, 5.0), ("%", false, 1.0), ("00", false, 6.0), ("°C", false, 1.0)],
-            BarGroup::Cpu => &[("CPU", false, 0.0), ("00", false, 5.0), ("%", false, 1.0)],
-            BarGroup::Mem if cfg.show_vram && cfg.show_ram => {
-                &[("MEM", false, 0.0), ("00.0", false, 5.0), ("/", false, 2.0), ("00.0", false, 2.0), ("GB", false, 2.0)]
-            }
-            BarGroup::Mem if cfg.show_vram => &[("VRAM", false, 0.0), ("00.0", false, 5.0), ("GB", false, 2.0)],
-            BarGroup::Mem => &[("RAM", false, 0.0), ("00.0", false, 5.0), ("GB", false, 2.0)],
-            BarGroup::Latency => &[("LAT", false, 0.0), ("00.0", false, 5.0), ("ms", false, 2.0)],
+            BarGroup::FrameGen => &[("DLSS 4×", false, 0.0)],
+            BarGroup::Fps => &[("000", true, 0.0), ("fps", false, 3.0)],
+            BarGroup::Frame if cfg.show_graph => &[("00.0", false, 0.0), ("ms", false, 2.0), ("", false, 8.0 + BAR_TRACE_W)],
+            BarGroup::Frame => &[("00.0", false, 0.0), ("ms", false, 2.0)],
+            BarGroup::Lows => &[("low", false, 0.0), ("000", false, 5.0), ("/", false, 2.0), ("000", false, 2.0)],
+            BarGroup::Gpu => &[("GPU", false, 0.0), ("00", false, 6.0), ("%", false, 1.0), ("00", false, 6.0), ("°", false, 1.0)],
+            BarGroup::Cpu => &[("CPU", false, 0.0), ("00", false, 6.0), ("%", false, 1.0)],
+            BarGroup::Vram => &[("VRAM", false, 0.0), ("00.0", false, 5.0), ("G", false, 1.0)],
+            BarGroup::Ram => &[("RAM", false, 0.0), ("00.0", false, 5.0), ("G", false, 1.0)],
+            BarGroup::Latency => &[("LAT", false, 0.0), ("00", false, 5.0), ("ms", false, 2.0)],
         }
     }
 
@@ -335,6 +342,8 @@ pub struct Config {
     /// Whether closing the settings window quits Kasumi (the overlay too) instead of leaving it in
     /// the tray. Debug builds always quit; see `quits_on_close`.
     pub close_quits: bool,
+    /// The colour theme: the id of an opencode theme (see `kasumi::theme`), or "" for Kasumi's own.
+    pub theme: String,
 }
 
 impl Default for Config {
@@ -360,6 +369,7 @@ impl Default for Config {
             hotkeys: Hotkeys::default(),
             compact: false,
             close_quits: false,
+            theme: String::new(),
         }
     }
 }
@@ -406,6 +416,9 @@ impl Config {
         self.pos_y = self.pos_y.clamp(0.0, 1.0);
         self.pacing.sanitize();
         self.latency.sanitize();
+        if !crate::theme::exists(&self.theme) {
+            self.theme.clear();
+        }
     }
 
     /// Top-left of the panel in physical pixels for a work area `(left, top, right, bottom)`.
@@ -424,12 +437,14 @@ impl Config {
     /// and is left out; the verdict tints the GPU or CPU label instead of a group of its own.
     pub fn bar_groups(&self) -> Vec<BarGroup> {
         [
-            (BarGroup::Fps, true),
-            (BarGroup::Lows, self.show_lows),
             (BarGroup::FrameGen, self.show_framegen),
+            (BarGroup::Fps, true),
+            (BarGroup::Frame, true),
+            (BarGroup::Lows, self.show_lows),
             (BarGroup::Gpu, self.show_gpu),
             (BarGroup::Cpu, self.show_cpu),
-            (BarGroup::Mem, self.show_vram || self.show_ram),
+            (BarGroup::Vram, self.show_vram),
+            (BarGroup::Ram, self.show_ram),
             (BarGroup::Latency, self.show_latency),
         ]
         .into_iter()
@@ -441,7 +456,7 @@ impl Config {
     pub fn bar_width(&self) -> f32 {
         let groups = self.bar_groups();
         let text: f32 = groups.iter().map(|g| g.estimate(self)).sum();
-        text + (groups.len() as f32 - 1.0) * (2.0 * BAR_SEP + BAR_CH) + 2.0 * BAR_PAD
+        text + (groups.len() as f32 - 1.0) * BAR_SEP + 2.0 * BAR_PAD
     }
 
     /// Size of the stats panel in its style, in 96-dpi units.
@@ -579,15 +594,14 @@ mod tests {
 
         c.style = PanelStyle::Bar;
         let all = c.panel_size().0;
-        assert!(all > 600.0 && all < PANEL_WINDOW_WIDTH, "every section fits the window: {all}");
+        assert!(all > 500.0 && all < PANEL_WINDOW_WIDTH, "every section fits the window: {all}");
+        let gpu = BarGroup::Gpu.estimate(&c) + BAR_SEP;
         c.show_gpu = false;
-        let gpu = BarGroup::Gpu.estimate(&c) + 2.0 * BAR_SEP + BAR_CH;
         assert!((c.panel_size().0 - (all - gpu)).abs() < 0.01, "a switched-off section leaves the bar");
         assert_eq!(c.panel_size().1, BAR_HEIGHT);
         c.show_graph = false;
-        assert_eq!(c.bar_groups()[0], BarGroup::Fps, "fps always shows");
-        c.show_vram = false;
-        assert_eq!(BarGroup::Mem.template(&c)[0].0, "RAM", "one memory value keeps its own name");
+        assert!(c.bar_groups().contains(&BarGroup::Fps), "fps always shows");
+        assert_eq!(BarGroup::Frame.template(&c).len(), 2, "no trace without the graph");
 
         // The style is saved by name.
         let text = serde_json::to_string(&c).unwrap();

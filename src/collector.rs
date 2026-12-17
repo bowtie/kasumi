@@ -21,7 +21,8 @@
 //! service (see `crate::service`).
 
 use ferrisetw::parser::Parser;
-use ferrisetw::provider::{EventFilter, Provider};
+use ferrisetw::native::ExtendedDataItem;
+use ferrisetw::provider::{EventFilter, Provider, TraceFlags};
 use ferrisetw::schema_locator::SchemaLocator;
 use ferrisetw::trace::{stop_trace_by_name, TraceTrait, UserTrace};
 use ferrisetw::EventRecord;
@@ -165,6 +166,8 @@ struct Proc {
     // CPU busy without Reflex, as PresentMon measures it: the time from one present call returning
     // to the next present call starting.
     cpu_busy: VecDeque<(i64, f64)>, // (present start, ms)
+    present_tids: VecDeque<(i64, u32)>, // (present start, thread) of runtime presents
+    present_stacks: VecDeque<(i64, Vec<u64>)>, // (present start, user-mode return addresses), newest last
     last_present_stop: Option<i64>,
 }
 
@@ -216,6 +219,28 @@ fn trim_pairs<T>(q: &mut VecDeque<(i64, T)>, now: i64) {
     while q.front().is_some_and(|(t, _)| *t < now - KEEP) {
         q.pop_front();
     }
+}
+
+/// The user-mode return addresses of a present event's call stack, innermost first, if ETW sent one.
+fn present_stack(rec: &EventRecord) -> Option<Vec<u64>> {
+    rec.extended_data().iter().find_map(|e| match e.to_extended_data_item() {
+        ExtendedDataItem::StackTrace64(s) => {
+            let user: Vec<u64> = s.addresses().iter().copied().filter(|&a| a != 0 && a < 0x8000_0000_0000).collect();
+            (!user.is_empty()).then_some(user)
+        }
+        _ => None,
+    })
+}
+
+/// Threads that called present in the second before `now`, most calls first.
+fn present_threads(q: &VecDeque<(i64, u32)>, now: i64) -> Vec<u32> {
+    let mut counts: HashMap<u32, usize> = HashMap::new();
+    for &(_, tid) in q.iter().filter(|(t, _)| *t > now - TICKS_PER_SEC) {
+        *counts.entry(tid).or_default() += 1;
+    }
+    let mut v: Vec<(u32, usize)> = counts.into_iter().collect();
+    v.sort_by(|a, b| b.1.cmp(&a.1));
+    v.into_iter().map(|(t, _)| t).collect()
 }
 
 fn usable_pid(pid: u32) -> Option<u32> {
@@ -952,6 +977,12 @@ pub struct Stats {
     /// Frame rate at the 99th / 99.9th percentile frame time over the last 10 s (displayed frames).
     pub low1_fps: Option<f64>,
     pub low01_fps: Option<f64>,
+    /// Threads that called present in the last second, most calls first.
+    #[serde(default)]
+    pub present_threads: Vec<u32>,
+    /// User-mode call stacks of recent presents (innermost first), up to 16.
+    #[serde(default)]
+    pub present_stacks: Vec<Vec<u64>>,
 }
 
 impl Stats {
@@ -1035,6 +1066,16 @@ impl Collector {
                 }
                 s.new_present(pid, rec.thread_id(), ts);
                 s.runtime_present(pid, ts, runtime);
+                let p = s.procs.entry(pid).or_default();
+                p.present_tids.push_back((ts, rec.thread_id()));
+                trim_pairs(&mut p.present_tids, ts);
+                if let Some(stack) = present_stack(rec) {
+                    p.present_stacks.push_back((ts, stack));
+                    trim_pairs(&mut p.present_stacks, ts);
+                    while p.present_stacks.len() > 32 {
+                        p.present_stacks.pop_front();
+                    }
+                }
             }
         };
 
@@ -1072,6 +1113,8 @@ impl Collector {
             .named(session.to_string())
             .enable(
                 Provider::by_guid(DXGI)
+                    // Call stacks show which frame generation library presents (see `present_stack`).
+                    .trace_flags(TraceFlags::EVENT_ENABLE_PROPERTY_STACK_TRACE)
                     .add_callback(present(state.clone(), &[DXGI_PRESENT_START, DXGI_PRESENT_MPO_START], &[DXGI_PRESENT_STOP, DXGI_PRESENT_MPO_STOP], "DXGI"))
                     .build(),
             )
@@ -1254,6 +1297,8 @@ impl State {
             frame_times_ms,
             frame_times_t0,
             runtime: p.runtime.to_string(),
+            present_threads: present_threads(&p.present_tids, now),
+            present_stacks: p.present_stacks.iter().rev().filter(|(t, _)| *t > now - TICKS_PER_SEC).take(16).map(|(_, s)| s.clone()).collect(),
             low1_fps,
             low01_fps,
         })
@@ -1453,6 +1498,8 @@ mod tests {
             frame_times_ms: vec![],
             frame_times_t0: 0,
             runtime: String::from("DXGI"),
+            present_threads: Vec::new(),
+            present_stacks: Vec::new(),
             low1_fps: None,
             low01_fps: None,
         }

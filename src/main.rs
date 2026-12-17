@@ -55,7 +55,7 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_NOREPEAT};
-use kasumi::config::{BarGroup, HotkeyAction, Hotkeys, PanelStyle, BAR_HEIGHT, BAR_PAD, BAR_SEP};
+use kasumi::config::{BarGroup, HotkeyAction, Hotkeys, PanelStyle, BAR_HEIGHT, BAR_PAD, BAR_SEP, BAR_TRACE_W};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, PeekMessageW, PostQuitMessage, RegisterClassW,
     RegisterWindowMessageW, SendMessageW, SetLayeredWindowAttributes, SetWindowPos, ShowWindow, TranslateMessage,
@@ -230,6 +230,8 @@ fn run_demo(text: &Mutex<String>) {
         let n = times.len().max(1) as f32;
         let avg = times.iter().sum::<f32>() / n;
         let sd = (times.iter().map(|t| (t - avg).powi(2)).sum::<f32>() / n).sqrt();
+        // Frame generation on for 10 s, off for 10 s, so the overlay shows both.
+        let fg: f32 = if (now / 100_000_000) % 2 == 0 { 2.0 } else { 1.0 };
         let wobble = |base: f32, amp: f32, phase: f32| base + amp * ((now as f64 / 1.0e7) as f32 * 0.9 + phase).sin();
         let t0 = frames.front().map_or(now, |f| f.0 - (f.1 as f64 * TICKS_PER_MS) as i64);
         let ft: Vec<String> = times.iter().map(|t| format!("{t:.3}")).collect();
@@ -240,8 +242,9 @@ fn run_demo(text: &Mutex<String>) {
             ("mode_ok", "1".into()),
             ("fps", format!("{:.0}", 1000.0 / avg)),
             ("shown", format!("{:.0}", 1000.0 / avg)),
-            ("real", format!("{:.0}", 1000.0 / avg)),
-            ("ratio", "1.00".into()),
+            ("real", format!("{:.0}", 1000.0 / avg / fg)),
+            ("ratio", format!("{fg:.2}")),
+            ("fg_kind", "DLSS".into()),
             ("ms", format!("{avg:.3}")),
             ("low1", "128.40".into()),
             ("low01", "61.25".into()),
@@ -440,6 +443,7 @@ unsafe fn run(text: &Mutex<String>, settings: &mut Option<SettingsProcess>) -> R
     kasumi::collector::startup_log("overlay", "widgets ready");
 
     let mut cfg = Config::load();
+    kasumi::theme::set(&cfg.theme);
     let glass = if FROSTED_GLASS && glass_supported() { GlassHost::create() } else { None };
     if FROSTED_GLASS && glass.is_none() {
         kasumi::collector::startup_log("overlay", "frosted glass unavailable, using the translucent panel");
@@ -506,6 +510,7 @@ unsafe fn run(text: &Mutex<String>, settings: &mut Option<SettingsProcess>) -> R
             let fresh = Config::load();
             if fresh != cfg {
                 cfg = fresh;
+                kasumi::theme::set(&cfg.theme);
                 hotkeys.apply(&cfg.hotkeys, settings_in_front());
                 for s in [&mut panel, &mut pacing, &mut latency] {
                     s.last_pos = None;
@@ -567,7 +572,7 @@ unsafe fn run(text: &Mutex<String>, settings: &mut Option<SettingsProcess>) -> R
             // Redraw every tick, not only on new records, so the frame graph scrolls with the clock.
             match cfg.style {
                 PanelStyle::Card => draw(&panel.gfx, &lines, &mut hist, pw, ph, &cfg, glass_on)?,
-                PanelStyle::Bar => bar_w = draw_bar(&panel.gfx, &lines, &cfg)?,
+                PanelStyle::Bar => bar_w = draw_bar(&panel.gfx, &lines, &mut hist, &cfg)?,
             }
         }
 
@@ -966,20 +971,10 @@ unsafe fn create_graphics(hwnd: HWND, w: u32, h: u32, scale: f32) -> Result<Gfx>
     })
 }
 
-// Tokyo Night (Storm) colours, as in the user's Kasumi overlay.
-const PANEL: u32 = 0x24283b;
-const SECTION: u32 = 0x2f334d;
-const DIVIDER: u32 = 0x3b4261;
-const FG: u32 = 0xc0caf5;
-const DIM: u32 = 0x9aa5ce;
-const COMMENT: u32 = 0x737aa2;
-const BLUE: u32 = 0x7aa2f7;
-const TEAL: u32 = 0x73daca;
-const GREEN: u32 = 0x9ece6a;
-const YELLOW: u32 = 0xe0af68;
-const ORANGE: u32 = 0xff9e64;
-const RED: u32 = 0xf7768e;
-const MAGENTA: u32 = 0xbb9af7;
+/// The colours of the current theme (see `kasumi::theme`).
+fn th() -> &'static kasumi::theme::Colors {
+    kasumi::theme::colors()
+}
 
 fn rgb(hex: u32, a: f32) -> D2D1_COLOR_F {
     let c = |shift: u32| ((hex >> shift) & 0xff) as f32 / 255.0;
@@ -997,22 +992,22 @@ fn pt(x: f32, y: f32) -> Vector2 {
 /// Green when relaxed, yellow when busy, red when maxed out.
 fn load_color(pct: f32) -> u32 {
     if pct >= 95.0 {
-        RED
+        th().red
     } else if pct >= 80.0 {
-        YELLOW
+        th().yellow
     } else {
-        GREEN
+        th().green
     }
 }
 
 /// Red at 85 °C and up, yellow from 75 °C, else the plain text colour.
 fn temp_color(c: f32) -> u32 {
     if c >= 85.0 {
-        RED
+        th().red
     } else if c >= 75.0 {
-        YELLOW
+        th().yellow
     } else {
-        FG
+        th().fg
     }
 }
 
@@ -1022,11 +1017,11 @@ fn lows_color(low: f32, avg: f32, strict: bool) -> u32 {
     let frac = if avg > 0.0 { low / avg } else { 1.0 };
     let (ok, warn) = if strict { (0.75, 0.5) } else { (0.5, 0.3) };
     if frac >= ok {
-        FG
+        th().fg
     } else if frac >= warn {
-        YELLOW
+        th().yellow
     } else {
-        RED
+        th().red
     }
 }
 
@@ -1066,6 +1061,10 @@ struct History {
     spans: VecDeque<Spans>,
     /// The latency graph's scale, eased.
     spans_top: f32,
+    /// Hitches seen in the last minute: (frame end, frame time ms), oldest first, for the Bar.
+    hitches: VecDeque<(i64, f32)>,
+    /// End time of the newest frame already checked for a hitch.
+    hitch_seen: i64,
 }
 
 /// All frames since the game appeared: count, total time and a histogram of frame times, so the
@@ -1277,7 +1276,7 @@ impl Painter<'_> {
         let x = right - uw - gap - vw;
         self.text(value, &g.f_val, x, cy, hex)?;
         // The unit sits on the value's baseline: nudge it down by the difference in font size.
-        self.text(unit, &g.f_unit, x + vw + gap, cy + 2.5, DIM)?;
+        self.text(unit, &g.f_unit, x + vw + gap, cy + 2.5, th().dim)?;
         Ok(())
     }
     unsafe fn rounded(&self, r: D2D_RECT_F, radius: f32, hex: u32, a: f32) -> Result<()> {
@@ -1285,7 +1284,7 @@ impl Painter<'_> {
         Ok(())
     }
     unsafe fn divider(&self, x0: f32, x1: f32, y: f32) -> Result<()> {
-        self.gfx.dc.DrawLine(pt(x0, y), pt(x1, y), &self.brush(DIVIDER, 1.0)?, 1.0, None);
+        self.gfx.dc.DrawLine(pt(x0, y), pt(x1, y), &self.brush(th().divider, 1.0)?, 1.0, None);
         Ok(())
     }
     /// An area graph of `values` (oldest first, evenly spaced) in `r`, scaled to `top`.
@@ -1374,7 +1373,7 @@ impl Painter<'_> {
     }
     /// A horizontal fill bar for used / total.
     unsafe fn bar(&self, r: D2D_RECT_F, frac: f32, hex: u32) -> Result<()> {
-        self.rounded(r, 2.0, DIVIDER, 1.0)?;
+        self.rounded(r, 2.0, th().divider, 1.0)?;
         let fill = rect(r.left, r.top, r.left + frac.clamp(0.0, 1.0) * (r.right - r.left), r.bottom);
         self.rounded(fill, 2.0, hex, 1.0)
     }
@@ -1414,38 +1413,41 @@ unsafe fn draw(gfx: &Gfx, line: &str, hist: &mut History, w: f32, _h: f32, cfg: 
     } else {
         (PANEL_RADIUS, cfg.opacity)
     };
-    p.rounded(rect(0.0, 0.0, w, panel_h), radius, PANEL, panel_alpha)?;
+    p.rounded(rect(0.0, 0.0, w, panel_h), radius, th().panel, panel_alpha)?;
 
     // Header: render API and display mode.
     let api = rec.s("api").unwrap_or("Kasumi");
-    p.text(api, &g.f_head, PAD, 24.0, BLUE)?;
+    p.text(api, &g.f_head, PAD, 24.0, th().blue)?;
     if let Some(mode) = rec.s("mode") {
         let ok = rec.s("mode_ok") == Some("1");
         let mw = p.width(mode, &g.f_head)?;
-        p.text(mode, &g.f_head, w - PAD - mw, 24.0, if ok { GREEN } else { ORANGE })?;
+        p.text(mode, &g.f_head, w - PAD - mw, 24.0, if ok { th().green } else { th().orange })?;
     }
     p.divider(PAD, w - PAD, 44.0)?;
 
     // Frame section: displayed fps, frame time, lows, real fps / frame generation, frame-time graph.
     let sec = rect(PAD, sec_top, w - PAD, sec_top + sec_h);
-    p.rounded(sec, 10.0, SECTION, 0.9)?;
+    p.rounded(sec, 10.0, th().section, 0.9)?;
     match rec.s("status") {
         Some(status) => {
-            p.text(status, &g.f_val, sec.left + 14.0, sec_top + sec_h / 2.0, DIM)?;
+            p.text(status, &g.f_val, sec.left + 14.0, sec_top + sec_h / 2.0, th().dim)?;
         }
         None => {
             let fps = rec.s("shown").or(rec.s("fps")).unwrap_or("0");
-            let right = p.text(fps, &g.f_big, sec.left + 12.0, sec_top + 30.0, GREEN)?;
+            let right = p.text(fps, &g.f_big, sec.left + 12.0, sec_top + 30.0, th().green)?;
             if let Some(ms) = rec.f("ms").map(|v| format!("{v:.1}")) {
                 let ms = ms.as_str();
                 let vw = p.width(ms, &g.f_val)?;
-                p.value_unit(ms, "ms", right + 16.0 + vw + 4.0 + p.width("ms", &g.f_unit)?, sec_top + 35.0, FG)?;
+                p.value_unit(ms, "ms", right + 16.0 + vw + 4.0 + p.width("ms", &g.f_unit)?, sec_top + 35.0, th().fg)?;
             }
             // Real frames and frame generation, under the frame time.
             if cfg.show_framegen {
                 let fg_line = match (rec.s("real"), rec.f("ratio")) {
-                    (Some(real), Some(r)) if r > 1.05 => Some((format!("real {real} · FG {r:.1}×"), MAGENTA)),
-                    (Some(real), Some(_)) => Some((format!("real {real} · no FG"), COMMENT)),
+                    (Some(real), Some(r)) if r > 1.05 => {
+                        let kind = rec.s("fg_kind").unwrap_or("FG");
+                        Some((format!("real {real} · {kind} {r:.1}×"), frame_gen_color(&rec)))
+                    }
+                    (Some(real), Some(_)) => Some((format!("real {real} · no FG"), th().comment)),
                     _ => None,
                 };
                 if let Some((s, color)) = fg_line {
@@ -1462,7 +1464,7 @@ unsafe fn draw(gfx: &Gfx, line: &str, hist: &mut History, w: f32, _h: f32, cfg: 
                         let vw = p.width(v, &g.f_val)?;
                         p.text(v, &g.f_val, sec.right - 12.0 - vw, sec_top + dy, lows_color(low, avg, strict))?;
                         let lw = p.width(label, &g.f_unit)?;
-                        p.text(label, &g.f_unit, sec.right - 12.0 - vw - 6.0 - lw, sec_top + dy + 2.5, DIM)?;
+                        p.text(label, &g.f_unit, sec.right - 12.0 - vw - 6.0 - lw, sec_top + dy + 2.5, th().dim)?;
                     }
                 }
             }
@@ -1491,43 +1493,43 @@ unsafe fn draw(gfx: &Gfx, line: &str, hist: &mut History, w: f32, _h: f32, cfg: 
 
     // GPU: usage, busy time per frame, temperature, power, usage graph.
     if cfg.show_gpu {
-        row("GPU", TEAL, cy, verdict == Some("GPU bound"))?;
+        row("GPU", th().teal, cy, verdict == Some("GPU bound"))?;
         if let Some(u) = rec.f("gpu_util") {
             p.value_unit(&format!("{u:.0}"), "%", COLS[0], cy, load_color(u))?;
         }
         if let Some(ms) = rec.f("gpu_ms").filter(|&v| v > 0.0) {
-            p.value_unit(&format!("{ms:.1}"), "ms", COLS[1], cy, FG)?;
+            p.value_unit(&format!("{ms:.1}"), "ms", COLS[1], cy, th().fg)?;
         }
         if let Some(t) = rec.s("gpu_temp") {
-            p.value_unit(t, "°C", COLS[2], cy, t.parse().map_or(FG, temp_color))?;
+            p.value_unit(t, "°C", COLS[2], cy, t.parse().map_or(th().fg, temp_color))?;
         }
         if let Some(pw) = rec.s("gpu_power") {
-            p.value_unit(pw, "W", COLS[3], cy, FG)?;
+            p.value_unit(pw, "W", COLS[3], cy, th().fg)?;
         }
-        p.area(spark(cy), &hist.gpu.iter().copied().collect::<Vec<_>>(), 100.0, TEAL)?;
+        p.area(spark(cy), &hist.gpu.iter().copied().collect::<Vec<_>>(), 100.0, th().teal)?;
         cy += 32.0;
     }
 
     // CPU: usage, busy time per frame (Reflex), the game's share, usage graph.
     if cfg.show_cpu {
-        row("CPU", ORANGE, cy, verdict == Some("CPU bound"))?;
+        row("CPU", th().orange, cy, verdict == Some("CPU bound"))?;
         if let Some(u) = rec.f("cpu_pct") {
             p.value_unit(&format!("{u:.0}"), "%", COLS[0], cy, load_color(u))?;
         }
         if let Some(ms) = rec.f("cpu_ms") {
-            p.value_unit(&format!("{ms:.1}"), "ms", COLS[1], cy, FG)?;
+            p.value_unit(&format!("{ms:.1}"), "ms", COLS[1], cy, th().fg)?;
         }
         if let Some(gp) = rec.s("cpu_game") {
-            p.value_unit(gp, "% game", COLS[3], cy, DIM)?;
+            p.value_unit(gp, "% game", COLS[3], cy, th().dim)?;
         }
-        p.area(spark(cy), &hist.cpu.iter().copied().collect::<Vec<_>>(), 100.0, ORANGE)?;
+        p.area(spark(cy), &hist.cpu.iter().copied().collect::<Vec<_>>(), 100.0, th().orange)?;
         cy += 32.0;
     }
 
     // VRAM and RAM: used / total, the game's share where known, fill bar.
     for (show, label, color, prefix) in [
-        (cfg.show_vram, "VRAM", BLUE, "vram"),
-        (cfg.show_ram, "RAM", MAGENTA, "ram"),
+        (cfg.show_vram, "VRAM", th().blue, "vram"),
+        (cfg.show_ram, "RAM", th().magenta, "ram"),
     ] {
         if !show {
             continue;
@@ -1535,11 +1537,11 @@ unsafe fn draw(gfx: &Gfx, line: &str, hist: &mut History, w: f32, _h: f32, cfg: 
         row(label, color, cy, false)?;
         let (used, total) = (rec.f(&format!("{prefix}_used")), rec.f(&format!("{prefix}_total")));
         if let (Some(used), Some(total)) = (used, total) {
-            p.value_unit(&format!("{used:.1} / {total:.1}"), "GB", COLS[1] + 20.0, cy, FG)?;
+            p.value_unit(&format!("{used:.1} / {total:.1}"), "GB", COLS[1] + 20.0, cy, th().fg)?;
             p.bar(rect(SPARK.0, cy - 3.0, SPARK.1, cy + 3.0), used / total, color)?;
         }
         if let Some(game) = rec.s(&format!("{prefix}_game")) {
-            p.value_unit(game, "GB game", COLS[3], cy, DIM)?;
+            p.value_unit(game, "GB game", COLS[3], cy, th().dim)?;
         }
         cy += 32.0;
     }
@@ -1550,13 +1552,13 @@ unsafe fn draw(gfx: &Gfx, line: &str, hist: &mut History, w: f32, _h: f32, cfg: 
             // Frame start -> on screen: the CPU part, then present -> scanout when it is known.
             if let Some(lat) = rec.f("lat") {
                 let total = lat + rec.f("to_screen").unwrap_or(0.0);
-                p.text(&format!("latency {total:.1} ms"), &g.f_small, PAD, footer_cy, COMMENT)?;
+                p.text(&format!("latency {total:.1} ms"), &g.f_small, PAD, footer_cy, th().comment)?;
             }
         }
         if cfg.show_verdict {
             if let Some(v) = verdict {
                 let vw = p.width(v, &g.f_small)?;
-                let color = if matches!(v, "balanced" | "frame cap") { GREEN } else { ORANGE };
+                let color = if matches!(v, "balanced" | "frame cap") { th().green } else { th().orange };
                 p.text(v, &g.f_small, w - PAD - vw, footer_cy, color)?;
             }
         }
@@ -1566,10 +1568,70 @@ unsafe fn draw(gfx: &Gfx, line: &str, hist: &mut History, w: f32, _h: f32, cfg: 
     gfx.swapchain.Present(1, DXGI_PRESENT(0)).ok()
 }
 
-/// The Bar style: one slim pill. The fps and frame time come first, then a group per shown
-/// section, split by dots. Each group takes the room of its template (`BarGroup::template`), so the
-/// width holds while the numbers change. Returns the drawn width, for placing the bar.
-unsafe fn draw_bar(gfx: &Gfx, line: &str, cfg: &Config) -> Result<f32> {
+/// How long the Bar shows a hitch's frame time in red after it happens.
+const HITCH_SHOW: f64 = 3_000.0 * TICKS_PER_MS;
+
+impl History {
+    /// Records frames newer than the last check that took over twice the typical frame time, and
+    /// forgets hitches older than a minute.
+    fn note_hitches(&mut self) {
+        let mut recent: Vec<f32> = self.frames.iter().rev().take(240).map(|f| f.1).collect();
+        if recent.len() < 30 {
+            return;
+        }
+        recent.sort_by(f32::total_cmp);
+        let median = recent[recent.len() / 2];
+        let seen = self.hitch_seen;
+        for &(t, ms) in self.frames.iter().filter(|f| f.0 > seen) {
+            if ms > median * 2.0 {
+                self.hitches.push_back((t, ms));
+            }
+        }
+        self.hitch_seen = self.frames.back().map_or(seen, |f| f.0);
+        let cut = self.hitch_seen - (60_000.0 * TICKS_PER_MS) as i64;
+        while self.hitches.front().is_some_and(|h| h.0 < cut) {
+            self.hitches.pop_front();
+        }
+    }
+
+    /// The frame time of a hitch that happened in the last few seconds, if any.
+    fn fresh_hitch(&self) -> Option<f32> {
+        let now = now_ticks() as f64 - self.lag;
+        self.hitches.iter().rev().find(|h| now - (h.0 as f64) < HITCH_SHOW).map(|h| h.1)
+    }
+}
+
+/// What frame generation is running, as a short label ("DLSS", "DLSS 4×" for multi-frame, "FSR", "XeSS", or
+/// "FG" when the game loads no known library, as with driver-level generation), or None while
+/// no generated frames show up.
+fn frame_gen_label(rec: &Record) -> Option<String> {
+    let ratio = rec.f("ratio").filter(|r| *r > 1.05)?;
+    rec.s("real")?;
+    Some(match rec.s("fg_kind") {
+        Some("DLSS") if ratio >= 2.5 => format!("DLSS {:.0}×", ratio.round()),
+        Some(kind) => kind.into(),
+        None => "FG".into(),
+    })
+}
+
+/// The colour of the frame generation label, after its maker: DLSS in NVIDIA green, FSR in AMD red,
+/// XeSS in Intel blue, and magenta when the kind is unknown.
+fn frame_gen_color(rec: &Record) -> u32 {
+    match rec.s("fg_kind") {
+        Some("DLSS") => th().green,
+        Some("FSR") => th().red,
+        Some("XeSS") => th().blue,
+        _ => th().magenta,
+    }
+}
+
+/// The Bar style: one slim strip, its groups set apart by spacing. Three tiers: the fps is big;
+/// frame time, its trace and the lows are bright; the GPU, CPU and memory are muted, so a warning colour
+/// stands out on them. Frame generation shows left of the fps only while it runs. A hitch shows
+/// its frame time in red for a few seconds, and the part that limits the frame rate gets a tint on
+/// its label. Each group takes the room of its template (`BarGroup::template`), so the width holds
+/// while the numbers change. Returns the drawn width.
+unsafe fn draw_bar(gfx: &Gfx, line: &str, hist: &mut History, cfg: &Config) -> Result<f32> {
     let rec = Record::parse(line);
     let p = Painter { gfx, shadow: gfx.dc.CreateSolidColorBrush(&rgb(0x000000, 0.55), None)? };
     let g = gfx;
@@ -1577,135 +1639,172 @@ unsafe fn draw_bar(gfx: &Gfx, line: &str, cfg: &Config) -> Result<f32> {
     let cy = h / 2.0;
     let waiting = rec.s("status");
     let verdict = if cfg.show_verdict { rec.s("verdict") } else { None };
+    hist.note_hitches();
 
-    // A piece of text: its font (big or not), colour, the space before it, and a tint behind it.
+    // A piece of a group: text in the big or small font (with a tint behind it), or the trace.
+    enum Kind {
+        Text { big: bool, tint: bool },
+        Trace,
+    }
     struct Piece {
         text: String,
-        big: bool,
+        kind: Kind,
         color: u32,
         gap: f32,
-        tint: bool,
     }
-    let piece = |text: &str, color: u32, gap: f32| Piece { text: text.into(), big: false, color, gap, tint: false };
-    let label = |text: &str, color: u32, limit: bool| Piece { text: text.into(), big: false, color, gap: 0.0, tint: limit };
+    let piece = |text: &str, color: u32, gap: f32| Piece { text: text.into(), kind: Kind::Text { big: false, tint: false }, color, gap };
+    let tinted = |text: &str, color: u32, gap: f32, tint: bool| Piece { text: text.into(), kind: Kind::Text { big: false, tint }, color, gap };
     let num = |v: Option<f32>, digits: usize| v.map_or(String::from("–"), |v| format!("{v:.digits$}"));
+    let font = |big: bool| if big { &g.f_head } else { &g.f_small };
+    // Hardware values are muted unless they need attention.
+    let load = |pct: f32| if pct >= 95.0 { th().red } else { th().dim };
+    let temp = |c: f32| match temp_color(c) {
+        c if c == th().fg => th().dim,
+        c => c,
+    };
 
     let mut groups: Vec<(f32, Vec<Piece>)> = Vec::new();
-    let template_w = |group: BarGroup| -> Result<f32> {
-        let mut w = 0.0;
-        for (t, big, gap) in group.template(cfg) {
-            w += gap + p.width(t, if *big { &g.f_head } else { &g.f_small })?;
-        }
-        Ok(w)
-    };
     if let Some(status) = waiting {
-        groups.push((0.0, vec![Piece { text: "–".into(), big: true, color: COMMENT, gap: 0.0, tint: false }, piece("fps", DIM, 3.0)]));
-        groups.push((0.0, vec![piece(status, COMMENT, 0.0)]));
+        groups.push((0.0, vec![Piece { text: "–".into(), kind: Kind::Text { big: true, tint: false }, color: th().comment, gap: 0.0 }, piece("fps", th().comment, 3.0)]));
+        groups.push((0.0, vec![piece(status, th().comment, 0.0)]));
     } else {
+        let fps_avg = rec.f("fps").unwrap_or(0.0);
         for group in cfg.bar_groups() {
             let pieces = match group {
+                BarGroup::FrameGen => match frame_gen_label(&rec) {
+                    Some(label) => vec![tinted(&label, frame_gen_color(&rec), 0.0, true)],
+                    None => continue,
+                },
                 BarGroup::Fps => {
                     let fps = rec.s("shown").or(rec.s("fps")).unwrap_or("0");
-                    vec![
-                        Piece { text: fps.into(), big: true, color: GREEN, gap: 0.0, tint: false },
-                        piece("fps", DIM, 3.0),
-                        piece(&num(rec.f("ms"), 1), FG, 8.0),
-                        piece("ms", DIM, 2.0),
-                    ]
+                    vec![Piece { text: fps.into(), kind: Kind::Text { big: true, tint: false }, color: th().green, gap: 0.0 }, piece("fps", th().comment, 3.0)]
+                }
+                BarGroup::Frame => {
+                    let mut v = match hist.fresh_hitch() {
+                        Some(ms) => vec![tinted(&format!("{ms:.1}"), th().red, 0.0, true), piece("ms", th().red, 2.0)],
+                        None => vec![piece(&num(rec.f("ms"), 1), th().fg, 0.0), piece("ms", th().comment, 2.0)],
+                    };
+                    if cfg.show_graph {
+                        v.push(Piece { text: String::new(), kind: Kind::Trace, color: th().blue, gap: 8.0 });
+                    }
+                    v
                 }
                 BarGroup::Lows => vec![
-                    piece("1%", DIM, 0.0),
-                    piece(&num(rec.f("low1"), 0), rec.f("low1").map_or(FG, |l| lows_color(l, rec.f("fps").unwrap_or(0.0), true)), 4.0),
-                    piece("0.1%", DIM, 8.0),
-                    piece(&num(rec.f("low01"), 0), rec.f("low01").map_or(FG, |l| lows_color(l, rec.f("fps").unwrap_or(0.0), false)), 4.0),
+                    piece("low", th().comment, 0.0),
+                    piece(&num(rec.f("low1"), 0), rec.f("low1").map_or(th().fg, |l| lows_color(l, fps_avg, true)), 5.0),
+                    piece("/", th().comment, 2.0),
+                    piece(&num(rec.f("low01"), 0), rec.f("low01").map_or(th().fg, |l| lows_color(l, fps_avg, false)), 2.0),
                 ],
-                BarGroup::FrameGen => match (rec.s("real"), rec.f("ratio")) {
-                    (Some(_), Some(r)) if r > 1.05 => vec![piece(&format!("FG {r:.1}×"), MAGENTA, 0.0)],
-                    _ => vec![piece("no FG", COMMENT, 0.0)],
-                },
                 BarGroup::Gpu => {
-                    let mut v = vec![label("GPU", TEAL, verdict == Some("GPU bound"))];
+                    let mut v = vec![tinted("GPU", th().teal, 0.0, verdict == Some("GPU bound"))];
                     let u = rec.f("gpu_util");
-                    v.push(piece(&num(u, 0), u.map_or(COMMENT, load_color), 5.0));
-                    v.push(piece("%", DIM, 1.0));
-                    if let Some(t) = rec.s("gpu_temp") {
-                        v.push(piece(t, t.parse().map_or(FG, temp_color), 6.0));
-                        v.push(piece("°C", DIM, 1.0));
+                    v.push(piece(&num(u, 0), u.map_or(th().comment, load), 6.0));
+                    v.push(piece("%", th().comment, 1.0));
+                    if let Some(t) = rec.f("gpu_temp") {
+                        v.push(piece(&format!("{t:.0}"), temp(t), 6.0));
+                        v.push(piece("°", th().comment, 1.0));
                     }
                     v
                 }
                 BarGroup::Cpu => {
                     let u = rec.f("cpu_pct");
                     vec![
-                        label("CPU", ORANGE, verdict == Some("CPU bound")),
-                        piece(&num(u, 0), u.map_or(COMMENT, load_color), 5.0),
-                        piece("%", DIM, 1.0),
+                        tinted("CPU", th().orange, 0.0, verdict == Some("CPU bound")),
+                        piece(&num(u, 0), u.map_or(th().comment, load), 6.0),
+                        piece("%", th().comment, 1.0),
                     ]
                 }
-                BarGroup::Mem => {
-                    let (vram, ram) = (rec.f("vram_used"), rec.f("ram_used"));
-                    match (cfg.show_vram, cfg.show_ram) {
-                        (true, true) => vec![
-                            label("MEM", BLUE, false),
-                            piece(&num(vram, 1), FG, 5.0),
-                            piece("/", DIM, 2.0),
-                            piece(&num(ram, 1), FG, 2.0),
-                            piece("GB", DIM, 2.0),
-                        ],
-                        (true, false) => vec![label("VRAM", BLUE, false), piece(&num(vram, 1), FG, 5.0), piece("GB", DIM, 2.0)],
-                        _ => vec![label("RAM", MAGENTA, false), piece(&num(ram, 1), FG, 5.0), piece("GB", DIM, 2.0)],
-                    }
-                }
+                BarGroup::Vram => vec![piece("VRAM", th().blue, 0.0), piece(&num(rec.f("vram_used"), 1), th().dim, 5.0), piece("G", th().comment, 1.0)],
+                BarGroup::Ram => vec![piece("RAM", th().magenta, 0.0), piece(&num(rec.f("ram_used"), 1), th().dim, 5.0), piece("G", th().comment, 1.0)],
                 BarGroup::Latency => {
                     let total = match (rec.f("lat"), rec.f("to_screen")) {
                         (Some(l), ts) => Some(l + ts.unwrap_or(0.0)),
                         (None, ts) => ts,
                     };
-                    vec![label("LAT", COMMENT, false), piece(&num(total, 1), FG, 5.0), piece("ms", DIM, 2.0)]
+                    vec![piece("LAT", th().comment, 0.0), piece(&num(total, 0), th().dim, 5.0), piece("ms", th().comment, 2.0)]
                 }
             };
-            groups.push((template_w(group)?, pieces));
+            // Frame generation comes and goes, so it takes only the room it needs.
+            let mut template = 0.0;
+            if group != BarGroup::FrameGen {
+                for (t, big, gap) in group.template(cfg) {
+                    template += gap + if t.is_empty() { 0.0 } else { p.width(t, font(*big))? };
+                }
+            }
+            groups.push((template, pieces));
         }
     }
 
     // Measure: each group is as wide as its text or its template, whichever is wider.
-    let font = |big: bool| if big { &g.f_head } else { &g.f_small };
-    let dot_w = p.width("·", &g.f_small)?;
+    let piece_w = |pc: &Piece| -> Result<f32> {
+        Ok(match pc.kind {
+            Kind::Text { big, .. } => p.width(&pc.text, font(big))?,
+            Kind::Trace => BAR_TRACE_W,
+        })
+    };
     let mut widths = Vec::with_capacity(groups.len());
     for (template, pieces) in &groups {
         let mut w = 0.0;
         for pc in pieces {
-            w += pc.gap + p.width(&pc.text, font(pc.big))?;
+            w += pc.gap + piece_w(pc)?;
         }
         widths.push(w.max(*template));
     }
-    let w = widths.iter().sum::<f32>() + (groups.len() as f32 - 1.0) * (2.0 * BAR_SEP + dot_w) + 2.0 * BAR_PAD;
+    let w = widths.iter().sum::<f32>() + (groups.len() as f32 - 1.0) * BAR_SEP + 2.0 * BAR_PAD;
 
     gfx.dc.BeginDraw();
     gfx.dc.Clear(Some(&rgb(0, 0.0)));
-    p.rounded(rect(0.0, 0.0, w, h), h / 2.0, PANEL, cfg.opacity)?;
+    p.rounded(rect(0.0, 0.0, w, h), 8.0, th().panel, cfg.opacity)?;
     let mut x = BAR_PAD;
-    for (i, ((_, pieces), gw)) in groups.iter().zip(&widths).enumerate() {
-        if i > 0 {
-            p.text("·", &g.f_small, x + BAR_SEP, cy, COMMENT)?;
-            x += 2.0 * BAR_SEP + dot_w;
-        }
+    for ((_, pieces), gw) in groups.iter().zip(&widths) {
         let mut px = x;
         for pc in pieces {
             px += pc.gap;
-            if pc.tint {
-                let lw = p.width(&pc.text, font(pc.big))?;
-                p.rounded(rect(px - 4.0, cy - 9.0, px + lw + 4.0, cy + 9.0), 4.0, pc.color, 0.25)?;
+            match pc.kind {
+                Kind::Text { big, tint } => {
+                    if tint {
+                        let lw = p.width(&pc.text, font(big))?;
+                        p.rounded(rect(px - 4.0, cy - 9.0, px + lw + 4.0, cy + 9.0), 4.0, pc.color, 0.22)?;
+                    }
+                    // The big number sits a touch higher so its baseline lines up with the small text.
+                    let y = if big { cy - 1.0 } else { cy };
+                    px = p.text(&pc.text, font(big), px, y, pc.color)?;
+                }
+                Kind::Trace => {
+                    bar_trace(&p, rect(px, cy - 7.0, px + BAR_TRACE_W, cy + 7.0), hist)?;
+                    px += BAR_TRACE_W;
+                }
             }
-            // The big number sits a touch higher so its baseline lines up with the small text.
-            let y = if pc.big { cy - 1.0 } else { cy };
-            px = p.text(&pc.text, font(pc.big), px, y, pc.color)?;
         }
-        x += gw;
+        x += gw + BAR_SEP;
     }
     gfx.dc.EndDraw(None, None)?;
     gfx.swapchain.Present(1, DXGI_PRESENT(0)).ok()?;
     Ok(w)
+}
+
+/// The Bar's frame-time trace: the newest frames, one per pixel, scaled to twice the typical frame
+/// time, with a red dot on each hitch.
+unsafe fn bar_trace(p: &Painter, r: D2D_RECT_F, hist: &History) -> Result<()> {
+    let n = (r.right - r.left) as usize;
+    let recent: Vec<f32> = hist.frames.iter().rev().take(n).map(|f| f.1).collect::<Vec<_>>().into_iter().rev().collect();
+    if recent.len() < 2 {
+        return Ok(());
+    }
+    let mut sorted = recent.clone();
+    sorted.sort_by(f32::total_cmp);
+    let median = sorted[sorted.len() / 2].max(0.1);
+    let top = median * 2.2;
+    let y = |v: f32| r.bottom - (v / top).clamp(0.0, 1.0) * (r.bottom - r.top);
+    let x0 = r.right - recent.len() as f32;
+    let pts: Vec<Vector2> = recent.iter().enumerate().map(|(i, v)| pt(x0 + i as f32, y(*v))).collect();
+    p.polyline(&pts, th().blue, 0.9, 1.2)?;
+    for (pt, v) in pts.iter().zip(&recent) {
+        if *v > median * 2.0 {
+            p.rounded(rect(pt.X - 2.0, pt.Y - 2.0 + 1.0, pt.X + 2.0, pt.Y + 2.0 + 1.0), 2.0, th().red, 1.0)?;
+        }
+    }
+    Ok(())
 }
 
 /// The last 2 s of displayed frames as a smooth area graph that scrolls with the clock.
@@ -1750,14 +1849,14 @@ unsafe fn frame_graph(p: &Painter, r: D2D_RECT_F, hist: &mut History) -> Result<
         .collect();
     // Points just outside the view keep the curve continuous at the edges; the clip hides them.
     p.gfx.dc.PushAxisAlignedClip(&r, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-    let mut result = p.curve(r, &pts, BLUE);
+    let mut result = p.curve(r, &pts, th().blue);
     // Hitches: a frame over twice the typical time gets a red mark where it peaks (at the top edge
     // when it runs past the scale).
     if result.is_ok() {
         for (pt, (_, v)) in pts.iter().zip(&slice_max) {
             if *v > median * 2.0 {
                 let cy = pt.Y.max(r.top + 3.0);
-                result = p.rounded(rect(pt.X - 2.5, cy - 2.5, pt.X + 2.5, cy + 2.5), 2.5, RED, 1.0);
+                result = p.rounded(rect(pt.X - 2.5, cy - 2.5, pt.X + 2.5, cy + 2.5), 2.5, th().red, 1.0);
                 if result.is_err() {
                     break;
                 }
@@ -1826,16 +1925,16 @@ fn gpu_name() -> &'static str {
 /// draw (the waiting text is drawn instead).
 unsafe fn widget_frame(p: &Painter, rec: &Record, title: &str, right: Option<(&str, u32)>, w: f32, h: f32, cfg: &Config) -> Result<bool> {
     let g = p.gfx;
-    p.rounded(rect(0.0, 0.0, w, h), PANEL_RADIUS, PANEL, cfg.opacity)?;
+    p.rounded(rect(0.0, 0.0, w, h), PANEL_RADIUS, th().panel, cfg.opacity)?;
     if !title.is_empty() {
-        p.text(title, &g.f_head, PAD, 22.0, BLUE)?;
+        p.text(title, &g.f_head, PAD, 22.0, th().blue)?;
     }
     if let Some((s, color)) = right {
         p.text_right(s, &g.f_unit, w - PAD, 22.0, color)?;
     }
     p.divider(PAD, w - PAD, 40.0)?;
     if let Some(status) = rec.s("status") {
-        p.text(status, &g.f_small, PAD, 40.0 + (h - 40.0) / 2.0, DIM)?;
+        p.text(status, &g.f_small, PAD, 40.0 + (h - 40.0) / 2.0, th().dim)?;
         return Ok(false);
     }
     Ok(true)
@@ -1844,11 +1943,11 @@ unsafe fn widget_frame(p: &Painter, rec: &Record, title: &str, right: Option<(&s
 /// Green when the slow frames are close to the average, yellow for some dips, red for big ones.
 fn low_color(frac: f32) -> u32 {
     if frac >= 0.9 {
-        GREEN
+        th().green
     } else if frac >= 0.75 {
-        YELLOW
+        th().yellow
     } else {
-        RED
+        th().red
     }
 }
 
@@ -1870,7 +1969,7 @@ unsafe fn draw_pacing(gfx: &Gfx, line: &str, hist: &mut History, w: f32, h: f32,
     gfx.dc.Clear(Some(&rgb(0, 0.0)));
     // Title row: the API and how frames reach the screen (orange when DWM composes them).
     let mode = rec.s("mode").map(|m| {
-        let color = if rec.s("mode_ok") == Some("1") { DIM } else { ORANGE };
+        let color = if rec.s("mode_ok") == Some("1") { th().dim } else { th().orange };
         (rec.s("api").map_or(m.to_string(), |api| format!("{api} · {m}")), color)
     });
     if widget_frame(&p, &rec, "Frame pacing", mode.as_ref().map(|(s, c)| (s.as_str(), *c)), w, h, cfg)? {
@@ -1880,59 +1979,59 @@ unsafe fn draw_pacing(gfx: &Gfx, line: &str, hist: &mut History, w: f32, h: f32,
         // Session time and average fps on the left, the lows as bars against the average on the right.
         let secs = hist.session.seconds();
         if secs < 60.0 {
-            let x = p.text(&format!("{secs:.1}"), &g.f_val, PAD, 62.0, FG)?;
-            p.text("seconds", &g.f_unit, x + 6.0, 63.0, DIM)?;
+            let x = p.text(&format!("{secs:.1}"), &g.f_val, PAD, 62.0, th().fg)?;
+            p.text("seconds", &g.f_unit, x + 6.0, 63.0, th().dim)?;
         } else {
-            let x = p.text(&hist.session.elapsed(), &g.f_val, PAD, 62.0, FG)?;
-            p.text("session", &g.f_unit, x + 6.0, 63.0, DIM)?;
+            let x = p.text(&hist.session.elapsed(), &g.f_val, PAD, 62.0, th().fg)?;
+            p.text("session", &g.f_unit, x + 6.0, 63.0, th().dim)?;
         }
-        let x = p.text(&format!("{avg:.1}"), &g.f_val, PAD, 90.0, GREEN)?;
-        p.text("avg fps", &g.f_unit, x + 6.0, 91.0, DIM)?;
+        let x = p.text(&format!("{avg:.1}"), &g.f_val, PAD, 90.0, th().green)?;
+        p.text("avg fps", &g.f_unit, x + 6.0, 91.0, th().dim)?;
         for (label, q, key, cy) in [("1% low", 0.99, "low1", 62.0), ("0.1% low", 0.999, "low01", 90.0)] {
             let r = rect(bar_l, cy - 11.0, w - PAD, cy + 11.0);
-            p.rounded(r, 5.0, DIVIDER, 0.8)?;
+            p.rounded(r, 5.0, th().divider, 0.8)?;
             if let Some(low) = hist.session.low_fps(q).or(rec.f(key)) {
                 let frac = if avg > 0.0 { (low / avg).clamp(0.0, 1.0) } else { 0.0 };
                 p.rounded(rect(r.left, r.top, r.left + frac * (r.right - r.left), r.bottom), 5.0, low_color(frac), 0.55)?;
-                let x = p.text_right("fps", &g.f_unit, r.right - 8.0, cy + 0.5, DIM)?;
-                p.text_right(&format!("{low:.2}"), &g.f_small, x - 5.0, cy, FG)?;
+                let x = p.text_right("fps", &g.f_unit, r.right - 8.0, cy + 0.5, th().dim)?;
+                p.text_right(&format!("{low:.2}"), &g.f_small, x - 5.0, cy, th().fg)?;
             }
-            p.text(label, &g.f_unit, r.left + 8.0, cy + 0.5, FG)?;
+            p.text(label, &g.f_unit, r.left + 8.0, cy + 0.5, th().fg)?;
         }
 
         // The GPU and CPU bars take the bottom right; the text and the graph the rest.
         let col_l = w - PAD - 84.0;
         let ms_avg = if avg > 0.0 { 1000.0 / avg } else { 0.0 };
-        let x = p.text("avg frame", &g.f_unit, PAD, 120.0, DIM)?;
-        let x = p.text(&format!("{ms_avg:.3}"), &g.f_small, x + 8.0, 120.0, FG)?;
-        let x = p.text("ms", &g.f_unit, x + 3.0, 120.5, DIM)?;
+        let x = p.text("avg frame", &g.f_unit, PAD, 120.0, th().dim)?;
+        let x = p.text(&format!("{ms_avg:.3}"), &g.f_small, x + 8.0, 120.0, th().fg)?;
+        let x = p.text("ms", &g.f_unit, x + 3.0, 120.5, th().dim)?;
         if let Some(cap) = rec.f("cap").filter(|c| *c > 0.0) {
-            p.text(&format!("target {:.3} · cap {cap:.0}", 1000.0 / cap), &g.f_unit, x + 10.0, 120.5, COMMENT)?;
+            p.text(&format!("target {:.3} · cap {cap:.0}", 1000.0 / cap), &g.f_unit, x + 10.0, 120.5, th().comment)?;
         }
         // Render latency: simulation start to on screen with Reflex, else present to on screen.
         let to_screen = rec.f("to_screen");
-        let x = p.text("render latency", &g.f_unit, PAD, 140.0, DIM)?;
+        let x = p.text("render latency", &g.f_unit, PAD, 140.0, th().dim)?;
         match (rec.f("lat"), to_screen) {
             (Some(lat), ts) => {
-                let x = p.text(&format!("{:.1}", lat + ts.unwrap_or(0.0)), &g.f_small, x + 8.0, 140.0, FG)?;
-                let x = p.text("ms", &g.f_unit, x + 3.0, 140.5, DIM)?;
+                let x = p.text(&format!("{:.1}", lat + ts.unwrap_or(0.0)), &g.f_small, x + 8.0, 140.0, th().fg)?;
+                let x = p.text("ms", &g.f_unit, x + 3.0, 140.5, th().dim)?;
                 if let Some(ts) = ts {
-                    p.text(&format!("{lat:.1} CPU + {ts:.1} to screen"), &g.f_unit, x + 10.0, 140.5, COMMENT)?;
+                    p.text(&format!("{lat:.1} CPU + {ts:.1} to screen"), &g.f_unit, x + 10.0, 140.5, th().comment)?;
                 }
             }
             (None, Some(ts)) => {
-                let x = p.text(&format!("{ts:.1}"), &g.f_small, x + 8.0, 140.0, FG)?;
-                let x = p.text("ms", &g.f_unit, x + 3.0, 140.5, DIM)?;
-                p.text("present to screen", &g.f_unit, x + 10.0, 140.5, COMMENT)?;
+                let x = p.text(&format!("{ts:.1}"), &g.f_small, x + 8.0, 140.0, th().fg)?;
+                let x = p.text("ms", &g.f_unit, x + 3.0, 140.5, th().dim)?;
+                p.text("present to screen", &g.f_unit, x + 10.0, 140.5, th().comment)?;
             }
             (None, None) => {
-                p.text("–", &g.f_small, x + 8.0, 140.0, COMMENT)?;
+                p.text("–", &g.f_small, x + 8.0, 140.0, th().comment)?;
             }
         }
 
         // The last frames, one point each, against twice the typical frame time.
         let graph = rect(PAD, 154.0, col_l - 14.0, 182.0);
-        p.rounded(rect(graph.left - 4.0, graph.top - 3.0, graph.right + 4.0, graph.bottom + 3.0), 5.0, SECTION, 0.7)?;
+        p.rounded(rect(graph.left - 4.0, graph.top - 3.0, graph.right + 4.0, graph.bottom + 3.0), 5.0, th().section, 0.7)?;
         let fit = ((graph.right - graph.left) / 1.5) as usize;
         let recent: Vec<f32> = hist.frames.iter().rev().take(fit).map(|f| f.1).collect::<Vec<_>>().into_iter().rev().collect();
         if recent.len() >= 2 {
@@ -1943,37 +2042,37 @@ unsafe fn draw_pacing(gfx: &Gfx, line: &str, hist: &mut History, w: f32, h: f32,
             let y = |v: f32| graph.bottom - (v / top).clamp(0.0, 1.0) * (graph.bottom - graph.top);
             let step = (graph.right - graph.left) / (fit.max(2) - 1) as f32;
             let start = graph.right - (recent.len() - 1) as f32 * step;
-            p.gfx.dc.DrawLine(pt(graph.left, y(median)), pt(graph.right, y(median)), &p.brush(DIVIDER, 0.9)?, 1.0, None);
+            p.gfx.dc.DrawLine(pt(graph.left, y(median)), pt(graph.right, y(median)), &p.brush(th().divider, 0.9)?, 1.0, None);
             let pts: Vec<Vector2> = recent.iter().enumerate().map(|(i, v)| pt(start + i as f32 * step, y(*v))).collect();
-            p.polyline(&pts, GREEN, 1.0, 1.5)?;
+            p.polyline(&pts, th().green, 1.0, 1.5)?;
         }
         // Variation: the spread of frame times over the last second.
         if let Some(sd) = rec.f("ft_sd") {
             let rel = if ms_avg > 0.0 { sd / ms_avg } else { 0.0 };
-            let color = if rel < 0.05 { GREEN } else if rel < 0.15 { YELLOW } else { RED };
-            let x = p.text("variation", &g.f_unit, PAD, 198.0, DIM)?;
+            let color = if rel < 0.05 { th().green } else if rel < 0.15 { th().yellow } else { th().red };
+            let x = p.text("variation", &g.f_unit, PAD, 198.0, th().dim)?;
             let x = p.text(&format!("±{sd:.3}"), &g.f_small, x + 8.0, 198.0, color)?;
-            let x = p.text("ms", &g.f_unit, x + 3.0, 198.5, DIM)?;
-            p.text(&format!("{:.1}% of a frame", rel * 100.0), &g.f_unit, x + 10.0, 198.5, COMMENT)?;
+            let x = p.text("ms", &g.f_unit, x + 3.0, 198.5, th().dim)?;
+            p.text(&format!("{:.1}% of a frame", rel * 100.0), &g.f_unit, x + 10.0, 198.5, th().comment)?;
         }
 
         // GPU and CPU: the share of each real frame they are busy. The one near 100% sets the pace.
         let frame = real_frame_ms(&rec);
         let verdict = rec.s("verdict");
-        for (i, (label, key, bound, color)) in [("GPU", "gpu_ms", "GPU bound", TEAL), ("CPU", "cpu_ms", "CPU bound", ORANGE)].into_iter().enumerate() {
+        for (i, (label, key, bound, color)) in [("GPU", "gpu_ms", "GPU bound", th().teal), ("CPU", "cpu_ms", "CPU bound", th().orange)].into_iter().enumerate() {
             let cx = col_l + 22.0 + i as f32 * 42.0;
             let col = rect(cx - 10.0, 128.0, cx + 10.0, 184.0);
-            p.rounded(col, 4.0, DIVIDER, 0.8)?;
+            p.rounded(col, 4.0, th().divider, 0.8)?;
             if let (Some(busy), Some(frame)) = (rec.f(key).filter(|v| *v > 0.0), frame) {
                 let frac = (busy / frame).clamp(0.0, 1.0);
                 let fill = rect(col.left, col.bottom - frac * (col.bottom - col.top), col.right, col.bottom);
                 p.rounded(fill, 4.0, color, if verdict == Some(bound) { 1.0 } else { 0.6 })?;
                 let s = format!("{:.1}", frac * 100.0);
                 let sw = p.width(&s, &g.f_unit)?;
-                p.text(&s, &g.f_unit, cx - sw / 2.0, 116.0, FG)?;
+                p.text(&s, &g.f_unit, cx - sw / 2.0, 116.0, th().fg)?;
             }
             let lw = p.width(label, &g.f_unit)?;
-            p.text(label, &g.f_unit, cx - lw / 2.0, 198.0, if verdict == Some(bound) { color } else { DIM })?;
+            p.text(label, &g.f_unit, cx - lw / 2.0, 198.0, if verdict == Some(bound) { color } else { th().dim })?;
         }
     }
     gfx.dc.EndDraw(None, None)?;
@@ -1981,13 +2080,15 @@ unsafe fn draw_pacing(gfx: &Gfx, line: &str, hist: &mut History, w: f32, h: f32,
 }
 
 /// The parts of a frame in the latency graph: label, colour, value.
-const SPAN_SERIES: [(&str, u32, fn(&Spans) -> Option<f32>); 5] = [
-    ("Simulation", BLUE, |s| s.sim),
-    ("Render submit", YELLOW, |s| s.submit),
-    ("To screen", GREEN, |s| s.screen),
-    ("GPU busy", TEAL, |s| s.gpu),
-    ("CPU busy", ORANGE, |s| s.cpu),
-];
+fn span_series() -> [(&'static str, u32, fn(&Spans) -> Option<f32>); 5] {
+    [
+        ("Simulation", th().blue, |s| s.sim),
+        ("Render submit", th().yellow, |s| s.submit),
+        ("To screen", th().green, |s| s.screen),
+        ("GPU busy", th().teal, |s| s.gpu),
+        ("CPU busy", th().orange, |s| s.cpu),
+    ]
+}
 
 /// A name and a value in a coloured chip, for the latency widget's header. Returns its right edge.
 unsafe fn chip(p: &Painter, x: f32, cy: f32, name: &str, value: Option<String>, color: u32) -> Result<f32> {
@@ -2002,7 +2103,7 @@ unsafe fn chip(p: &Painter, x: f32, cy: f32, name: &str, value: Option<String>, 
     p.text(name, &g.f_unit, x + 7.0, cy, color)?;
     if let Some(v) = value {
         p.rounded(rect(x + nw + 14.0, cy - 10.0, right, cy + 10.0), 5.0, color, 0.55)?;
-        p.text(&v, &g.f_unit, x + nw + 21.0, cy, FG)?;
+        p.text(&v, &g.f_unit, x + nw + 21.0, cy, th().fg)?;
     }
     Ok(right)
 }
@@ -2022,17 +2123,17 @@ unsafe fn draw_latency(gfx: &Gfx, line: &str, hist: &mut History, w: f32, h: f32
     let cpu_ms = rec.f("cpu_ms").filter(|v| *v > 0.0);
     if widget_frame(&p, &rec, "", None, w, h, cfg)? {
         // Header: the GPU and CPU, each with the fps it could reach on its own (1000 / busy ms).
-        let x = chip(&p, PAD, 22.0, gpu_name(), gpu_ms.map(|ms| format!("{:.1}", 1000.0 / ms)), TEAL)?;
-        chip(&p, x + 10.0, 22.0, cpu_name(), cpu_ms.map(|ms| format!("{:.1}", 1000.0 / ms)), ORANGE)?;
+        let x = chip(&p, PAD, 22.0, gpu_name(), gpu_ms.map(|ms| format!("{:.1}", 1000.0 / ms)), th().teal)?;
+        chip(&p, x + 10.0, 22.0, cpu_name(), cpu_ms.map(|ms| format!("{:.1}", 1000.0 / ms)), th().orange)?;
 
         let verdict = rec.s("verdict");
         let plot = rect(PAD + 58.0, 56.0, w - PAD - 58.0, 204.0);
         let tint = match verdict {
-            Some("GPU bound") => Some(TEAL),
-            Some("CPU bound") => Some(ORANGE),
+            Some("GPU bound") => Some(th().teal),
+            Some("CPU bound") => Some(th().orange),
             _ => None,
         };
-        p.rounded(rect(plot.left, plot.top, plot.right, plot.bottom), 4.0, tint.unwrap_or(SECTION), if tint.is_some() { 0.12 } else { 0.5 })?;
+        p.rounded(rect(plot.left, plot.top, plot.right, plot.bottom), 4.0, tint.unwrap_or(th().section), if tint.is_some() { 0.12 } else { 0.5 })?;
 
         // Scale to the 95th percentile of the parts in view, eased so the graph does not jump: a
         // single hitch would otherwise flatten everything for the 10 s it stays in view. Spikes above
@@ -2049,11 +2150,11 @@ unsafe fn draw_latency(gfx: &Gfx, line: &str, hist: &mut History, w: f32, h: f32
             let v: Vec<f32> = hist.spans.iter().rev().take(10).filter_map(get).collect();
             (!v.is_empty()).then(|| v.iter().sum::<f32>() / v.len() as f32)
         };
-        let levels = [(recent(|s| s.gpu), TEAL, "GPU bound"), (recent(|s| s.cpu), ORANGE, "CPU bound")];
+        let levels = [(recent(|s| s.gpu), th().teal, "GPU bound"), (recent(|s| s.cpu), th().orange, "CPU bound")];
         // The verdict sits on the left axis at the level of the part that sets the pace.
         let tag = verdict.map(|v| {
             let at = levels.iter().find(|l| l.2 == v).and_then(|l| l.0.map(|lv| (y(lv), l.1)));
-            let (cy, color) = at.unwrap_or((plot.top, if matches!(v, "balanced" | "frame cap") { GREEN } else { ORANGE }));
+            let (cy, color) = at.unwrap_or((plot.top, if matches!(v, "balanced" | "frame cap") { th().green } else { th().orange }));
             let label = match v {
                 "GPU bound" => "GPU bound",
                 "CPU bound" => "CPU bound",
@@ -2067,11 +2168,11 @@ unsafe fn draw_latency(gfx: &Gfx, line: &str, hist: &mut History, w: f32, h: f32
         for frac in [0.25f32, 0.5, 0.75, 1.0] {
             let v = top * frac;
             let gy = y(v);
-            p.gfx.dc.DrawLine(pt(plot.left, gy), pt(plot.right, gy), &p.brush(DIVIDER, 0.6)?, 1.0, None);
+            p.gfx.dc.DrawLine(pt(plot.left, gy), pt(plot.right, gy), &p.brush(th().divider, 0.6)?, 1.0, None);
             if !tag.is_some_and(|t| (t.1 - gy).abs() < 16.0) {
-                p.text_right(&format!("{v:.1} ms"), &g.f_unit, plot.left - 8.0, gy, COMMENT)?;
+                p.text_right(&format!("{v:.1} ms"), &g.f_unit, plot.left - 8.0, gy, th().comment)?;
             }
-            p.text(&format!("{:.0} fps", 1000.0 / v), &g.f_unit, plot.right + 8.0, gy, COMMENT)?;
+            p.text(&format!("{:.0} fps", 1000.0 / v), &g.f_unit, plot.right + 8.0, gy, th().comment)?;
         }
 
         // Newest sample at the right edge, 10 s across.
@@ -2082,7 +2183,7 @@ unsafe fn draw_latency(gfx: &Gfx, line: &str, hist: &mut History, w: f32, h: f32
             hist.spans.iter().enumerate().filter_map(|(i, s)| get(s).map(|v| pt(x(i), y(v)))).collect()
         };
         let mut legend: Vec<(&str, u32)> = Vec::new();
-        for (name, color, get) in SPAN_SERIES {
+        for (name, color, get) in span_series() {
             let pts = series(get);
             if pts.len() >= 2 {
                 p.polyline(&pts, color, 0.9, 1.5)?;
@@ -2093,7 +2194,7 @@ unsafe fn draw_latency(gfx: &Gfx, line: &str, hist: &mut History, w: f32, h: f32
             let lw = p.width(label, &g.f_unit)?;
             // An opaque chip tinted with the colour, the text in the colour (as in the header chips).
             let chip = rect(PAD - 4.0, cy - 9.0, PAD + lw + 4.0, cy + 9.0);
-            p.rounded(chip, 4.0, PANEL, 1.0)?;
+            p.rounded(chip, 4.0, th().panel, 1.0)?;
             p.rounded(chip, 4.0, color, 0.3)?;
             p.text(label, &g.f_unit, PAD, cy, color)?;
         }
@@ -2102,7 +2203,7 @@ unsafe fn draw_latency(gfx: &Gfx, line: &str, hist: &mut History, w: f32, h: f32
         let mut lx = PAD;
         for (name, color) in legend {
             p.rounded(rect(lx, 214.0, lx + 8.0, 222.0), 2.0, color, 1.0)?;
-            lx = p.text(name, &g.f_unit, lx + 12.0, 218.0, DIM)? + 10.0;
+            lx = p.text(name, &g.f_unit, lx + 12.0, 218.0, th().dim)? + 10.0;
         }
 
         // Footer: simulation to screen, the frame interval, and the parts of that latency.
@@ -2115,14 +2216,14 @@ unsafe fn draw_latency(gfx: &Gfx, line: &str, hist: &mut History, w: f32, h: f32
             _ => None,
         };
         if let Some((total, label)) = total {
-            let x = p.text(label, &g.f_unit, PAD, 246.0, DIM)?;
-            let x = p.text(&format!("{total:.2}"), &g.f_small, x + 8.0, 246.0, FG)?;
-            p.text("ms", &g.f_unit, x + 3.0, 246.5, DIM)?;
+            let x = p.text(label, &g.f_unit, PAD, 246.0, th().dim)?;
+            let x = p.text(&format!("{total:.2}"), &g.f_small, x + 8.0, 246.0, th().fg)?;
+            p.text("ms", &g.f_unit, x + 3.0, 246.5, th().dim)?;
         }
         if let Some(ms) = rec.f("ms") {
-            let x = p.text_right("ms", &g.f_unit, w - PAD, 246.5, DIM)?;
-            let x = p.text_right(&format!("{ms:.3}"), &g.f_small, x - 3.0, 246.0, FG)?;
-            p.text_right("frame interval", &g.f_unit, x - 8.0, 246.5, DIM)?;
+            let x = p.text_right("ms", &g.f_unit, w - PAD, 246.5, th().dim)?;
+            let x = p.text_right(&format!("{ms:.3}"), &g.f_small, x - 3.0, 246.0, th().fg)?;
+            p.text_right("frame interval", &g.f_unit, x - 8.0, 246.5, th().dim)?;
         }
         // Simulation, render submit, the rest of the CPU part, then present to screen.
         let mut parts: Vec<(&str, u32, f32)> = Vec::new();
@@ -2130,20 +2231,20 @@ unsafe fn draw_latency(gfx: &Gfx, line: &str, hist: &mut History, w: f32, h: f32
             let sim = rec.f("t_sim").unwrap_or(0.0);
             let submit = rec.f("t_submit").unwrap_or(0.0);
             if sim > 0.0 {
-                parts.push(("Sim", BLUE, sim));
+                parts.push(("Sim", th().blue, sim));
             }
             if submit > 0.0 {
-                parts.push(("Submit", YELLOW, submit));
+                parts.push(("Submit", th().yellow, submit));
             }
-            parts.push(("Other CPU", MAGENTA, (l - sim - submit).max(0.0)));
+            parts.push(("Other CPU", th().magenta, (l - sim - submit).max(0.0)));
         }
         if let Some(ts) = to_screen {
-            parts.push(("To screen", GREEN, ts));
+            parts.push(("To screen", th().green, ts));
         }
         let sum: f32 = parts.iter().map(|q| q.2).sum();
         if sum > 0.0 {
             let bar = rect(PAD, 258.0, w - PAD, 264.0);
-            p.rounded(bar, 3.0, DIVIDER, 0.8)?;
+            p.rounded(bar, 3.0, th().divider, 0.8)?;
             let mut bx = bar.left;
             for (_, color, v) in &parts {
                 let bw = v / sum * (bar.right - bar.left);
@@ -2155,7 +2256,7 @@ unsafe fn draw_latency(gfx: &Gfx, line: &str, hist: &mut History, w: f32, h: f32
             let mut lx = PAD;
             for (name, color, v) in parts {
                 let x = p.text(name, &g.f_unit, lx, 276.0, color)?;
-                lx = p.text(&format!("{v:.2}"), &g.f_unit, x + 5.0, 276.0, FG)? + 14.0;
+                lx = p.text(&format!("{v:.2}"), &g.f_unit, x + 5.0, 276.0, th().fg)? + 14.0;
             }
         }
     }

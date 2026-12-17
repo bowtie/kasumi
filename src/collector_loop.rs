@@ -192,6 +192,26 @@ fn waiting() -> String {
     format!("name=Kasumi{SEP}status=waiting for a game")
 }
 
+/// Logs how frame generation was named, once per game and answer, so a wrong name can be traced
+/// (%ProgramData%\Kasumi\framegen.log).
+fn fg_log(game: &str, pid: u32, kind: Option<&str>, how: &str) {
+    use std::sync::Mutex;
+    static LAST: Mutex<String> = Mutex::new(String::new());
+    let line = format!("{game} (pid {pid}): frame generation {} ({how})", kind.unwrap_or("unnamed"));
+    let mut last = LAST.lock().unwrap();
+    if *last != line {
+        crate::collector::startup_log("framegen", &line);
+        // Also kept in a file: the collector may run in the service, whose output goes nowhere.
+        let dir = std::path::PathBuf::from(std::env::var_os("ProgramData").unwrap_or_else(|| "C:\\ProgramData".into())).join("Kasumi");
+        let _ = std::fs::create_dir_all(&dir);
+        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("framegen.log")) {
+            use std::io::Write;
+            let _ = writeln!(file, "{line}");
+        }
+        *last = line;
+    }
+}
+
 /// One record for the overlay (frame data of the game).
 fn record(pid: u32, stats: Option<Stats>, apis: &mut crate::hw::ApiDetector) -> String {
     let name = process_name(pid).unwrap_or_else(|| format!("pid {pid}"));
@@ -212,13 +232,20 @@ fn record(pid: u32, stats: Option<Stats>, apis: &mut crate::hw::ApiDetector) -> 
         m if m.starts_with("composed") => ("Composed (DWM)", false),
         _ => ("Unknown", true),
     };
-    field("api", apis.api(pid, &st.runtime));
+    field("api", apis.api(pid, &st.runtime, &st.present_stacks));
     field("mode", mode.into());
     field("mode_ok", (ok as u8).to_string());
     field("fps", st.presented_fps.to_string());
     if let (Some(real), Some(ratio)) = (st.real_fps, st.frame_gen_ratio()) {
         field("real", real.to_string());
         field("ratio", format!("{ratio:.2}"));
+        let (kind, how) = apis.frame_gen(pid, &st.present_threads, &st.present_stacks);
+        if let Some(kind) = kind {
+            field("fg_kind", kind.into());
+        }
+        if ratio > 1.05 {
+            fg_log(&name, pid, kind, &how);
+        }
     }
     // Frames on screen are tracked for direct flips only. A game that DWM composes (windowed, or
     // fullscreen without focus) shows none; its presented frames stand in.

@@ -9,7 +9,7 @@ use windows::core::{s, w};
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HMODULE};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::ProcessStatus::{
-    EnumProcessModulesEx, GetModuleBaseNameW, GetProcessMemoryInfo, LIST_MODULES_ALL, PROCESS_MEMORY_COUNTERS,
+    EnumProcessModulesEx, GetModuleBaseNameW, GetModuleInformation, MODULEINFO, GetProcessMemoryInfo, LIST_MODULES_ALL, PROCESS_MEMORY_COUNTERS,
 };
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::{
@@ -264,20 +264,145 @@ impl System {
 /// Graphics modules a process has loaded, cached per process for a few seconds.
 #[derive(Default)]
 pub struct ApiDetector {
-    cache: HashMap<u32, (Instant, Vec<String>)>,
+    /// Per process: when the modules were read, their lower-case names, and each one's address range.
+    cache: HashMap<u32, (Instant, Vec<String>, Vec<(usize, usize)>)>,
+    /// Per thread: the module its start address lies in, once found.
+    threads: HashMap<u32, Option<String>>,
 }
 
 impl ApiDetector {
     /// The render API from the process's loaded modules, given how its frames reach Windows:
     /// `runtime` is "DXGI", "D3D9" or "kernel" (flips with no DirectX runtime event: Vulkan or OpenGL).
-    pub fn api(&mut self, pid: u32, runtime: &str) -> String {
-        let fresh = self.cache.get(&pid).is_some_and(|(t, _)| t.elapsed().as_secs() < 5);
+    /// With call stacks of DXGI presents, what the presents pass through decides: OpenGL and Vulkan
+    /// presented through DXGI go through opengl32.dll or vulkan-1.dll, Direct3D through neither,
+    /// however many graphics drivers the game has loaded.
+    pub fn api(&mut self, pid: u32, runtime: &str, stacks: &[Vec<u64>]) -> String {
+        let fresh = self.cache.get(&pid).is_some_and(|(t, _, _)| t.elapsed().as_secs() < 5);
         if !fresh {
-            let mods = loaded_modules(pid).unwrap_or_default();
-            self.cache.insert(pid, (Instant::now(), mods));
-            self.cache.retain(|_, (t, _)| t.elapsed().as_secs() < 60);
+            let (names, ranges) = loaded_modules(pid).unwrap_or_default();
+            self.cache.insert(pid, (Instant::now(), names, ranges));
+            self.cache.retain(|_, (t, _, _)| t.elapsed().as_secs() < 60);
         }
-        api_from_modules(&self.cache[&pid].1, runtime).into()
+        let (_, names, ranges) = &self.cache[&pid];
+        if runtime == "DXGI" && !stacks.is_empty() {
+            let in_stacks: Vec<&str> = stacks
+                .iter()
+                .flatten()
+                .filter_map(|&a| ranges.iter().position(|&(base, size)| (a as usize) >= base && (a as usize) < base + size))
+                .map(|i| names[i].as_str())
+                .collect();
+            return api_from_stacks(&in_stacks, names).into();
+        }
+        api_from_modules(names, runtime).into()
+    }
+
+    /// Which frame generation runs, and how that was decided (for the log). Games often load more
+    /// than one kind's library (many load DLSS frame generation even while FSR's runs), so the
+    /// threads that present the frames decide first: FSR and XeSS present generated frames from a
+    /// thread of their own, started in their library. Failing that, the loaded libraries decide when
+    /// they hold only one kind. Call after `api`, which reads the modules.
+    pub fn frame_gen(&mut self, pid: u32, present_threads: &[u32], stacks: &[Vec<u64>]) -> (Option<&'static str>, String) {
+        let Some((_, names, ranges)) = self.cache.get(&pid) else { return (None, String::new()) };
+        let module_at = |a: u64| ranges.iter().position(|&(base, size)| (a as usize) >= base && (a as usize) < base + size).map(|i| names[i].as_str());
+        // The call stacks of presents: the frame generation library nearest the present call is the
+        // one presenting (a library further out only passes the call on). Most stacks decide.
+        let mut votes: Vec<(&'static str, &str, usize)> = Vec::new();
+        for stack in stacks {
+            if let Some((kind, m)) = stack.iter().filter_map(|&a| module_at(a)).find_map(|m| frame_gen_of(m).map(|k| (k, m))) {
+                match votes.iter_mut().find(|v| v.0 == kind) {
+                    Some(v) => v.2 += 1,
+                    None => votes.push((kind, m, 1)),
+                }
+            }
+        }
+        if let Some(&(kind, m, _)) = votes.iter().max_by_key(|v| v.2) {
+            return (Some(kind), format!("presents pass through {m}"));
+        }
+        let mut seen = Vec::new();
+        for &tid in present_threads {
+            let module = self
+                .threads
+                .entry(tid)
+                .or_insert_with(|| {
+                    let start = thread_start(tid)?;
+                    ranges.iter().position(|&(base, size)| start >= base && start < base + size).map(|i| names[i].clone())
+                })
+                .clone();
+            if let Some(m) = &module {
+                if let Some(kind) = frame_gen_of(m) {
+                    return (Some(kind), format!("presenting thread {tid} in {m}"));
+                }
+            }
+            seen.push(format!("{tid} in {}", module.as_deref().unwrap_or("?")));
+        }
+        if self.threads.len() > 4096 {
+            self.threads.clear();
+        }
+        // FSR always presents from its own thread in its library, so a loaded FSR library with no
+        // presenting thread in it is idle (usually just upscaling) and does not count.
+        let loaded: Vec<String> = names.iter().filter(|m| frame_gen_of(m).is_some_and(|k| k != "FSR")).cloned().collect();
+        let kind = frame_gen_from_modules(&loaded);
+        let libs: Vec<&str> = names.iter().filter(|m| frame_gen_of(m).is_some()).map(String::as_str).collect();
+        seen.sort();
+        let stack_mods: Vec<&str> = {
+            let mut v: Vec<&str> = stacks.first().map_or(Vec::new(), |s| s.iter().filter_map(|&a| module_at(a)).collect());
+            v.dedup();
+            v
+        };
+        let how = format!(
+            "{}; {} present stacks, first: {}; presenting threads: {}; frame generation libraries: {}",
+            if kind.is_some() { "the only active library loaded" } else { "unknown" },
+            stacks.len(),
+            stack_mods.join(" < "),
+            seen.join(", "),
+            libs.join(", ")
+        );
+        (kind, how)
+    }
+}
+
+/// The frame generation kind a module belongs to, from its lower-case name: NVIDIA's
+/// nvngx_dlssg.dll (or Streamline's sl.dlss_g.dll) for DLSS; libxess_fg.dll for XeSS;
+/// amd_fidelityfx_*.dll (FSR 3.1 and later) or ffx_*.dll (FSR 3.0) for FSR.
+fn frame_gen_of(module: &str) -> Option<&'static str> {
+    if module == "nvngx_dlssg.dll" || module.starts_with("sl.dlss_g") {
+        Some("DLSS")
+    } else if module.starts_with("libxess_fg") {
+        Some("XeSS")
+    } else if module.starts_with("amd_fidelityfx_") || module.starts_with("ffx_") {
+        Some("FSR")
+    } else {
+        None
+    }
+}
+
+/// The frame generation kind among loaded modules when they hold exactly one; with none or several
+/// (FSR's library also does upscaling only, and games load DLSS's whether it runs or not) it can't
+/// be told this way.
+fn frame_gen_from_modules(mods: &[String]) -> Option<&'static str> {
+    let mut kinds: Vec<&'static str> = mods.iter().filter_map(|m| frame_gen_of(m)).collect();
+    kinds.dedup();
+    kinds.sort();
+    kinds.dedup();
+    (kinds.len() == 1).then(|| kinds[0])
+}
+
+/// A thread's start address (where its code began running), if the thread can be opened.
+fn thread_start(tid: u32) -> Option<usize> {
+    use windows::Wdk::System::Threading::{NtQueryInformationThread, ThreadQuerySetWin32StartAddress};
+    use windows::Win32::System::Threading::{OpenThread, THREAD_QUERY_INFORMATION};
+    unsafe {
+        let h = OpenThread(THREAD_QUERY_INFORMATION, false, tid).ok()?;
+        let mut addr = 0usize;
+        let status = NtQueryInformationThread(
+            h,
+            ThreadQuerySetWin32StartAddress,
+            (&mut addr as *mut usize).cast(),
+            std::mem::size_of::<usize>() as u32,
+            std::ptr::null_mut(),
+        );
+        let _ = CloseHandle(h);
+        (status.is_ok() && addr != 0).then_some(addr)
     }
 }
 
@@ -314,9 +439,42 @@ fn api_from_modules(mods: &[String], runtime: &str) -> &'static str {
     }
 }
 
+/// The render API of DXGI presents from the modules in their call stacks (`in_stacks`) and the
+/// modules loaded (`mods`, for which Direct3D).
+fn api_from_stacks(in_stacks: &[&str], mods: &[String]) -> &'static str {
+    if in_stacks.contains(&"opengl32.dll") {
+        "OpenGL"
+    } else if in_stacks.contains(&"vulkan-1.dll") {
+        "Vulkan"
+    } else {
+        let d3d: Vec<String> = mods.iter().filter(|m| *m != "opengl32.dll" && *m != "vulkan-1.dll").cloned().collect();
+        api_from_modules(&d3d, "DXGI")
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::api_from_modules;
+    use super::{api_from_modules, api_from_stacks, frame_gen_from_modules};
+
+    #[test]
+    fn the_present_path_beats_loaded_drivers() {
+        let loaded = mods(&["dxgi.dll", "d3d12.dll", "opengl32.dll", "vulkan-1.dll", "nvoglv64.dll"]);
+        assert_eq!(api_from_stacks(&["game.exe", "dxgi.dll"], &loaded), "Direct3D 12");
+        assert_eq!(api_from_stacks(&["game.exe", "opengl32.dll", "nvoglv64.dll", "dxgi.dll"], &loaded), "OpenGL");
+        assert_eq!(api_from_stacks(&["game.exe", "vulkan-1.dll", "nvoglv64.dll", "dxgi.dll"], &loaded), "Vulkan");
+    }
+
+    #[test]
+    fn frame_gen_is_named_by_its_library() {
+        let m = |names: &[&str]| names.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(frame_gen_from_modules(&m(&["d3d12.dll", "nvngx_dlssg.dll", "amd_fidelityfx_dx12.dll"])), None, "two kinds loaded");
+        assert_eq!(frame_gen_from_modules(&m(&["nvngx_dlssg.dll", "sl.dlss_g.dll"])), Some("DLSS"));
+        assert_eq!(frame_gen_from_modules(&m(&["ffx_fsr3_x64.dll", "ffx_backend_dx12_x64.dll"])), Some("FSR"));
+        assert_eq!(frame_gen_from_modules(&m(&["amd_fidelityfx_vk.dll"])), Some("FSR"));
+        assert_eq!(frame_gen_from_modules(&m(&["ffx_frameinterpolation_x64.dll"])), Some("FSR"));
+        assert_eq!(frame_gen_from_modules(&m(&["libxess_fg.dll", "libxess.dll"])), Some("XeSS"));
+        assert_eq!(frame_gen_from_modules(&m(&["libxess.dll", "nvngx_dlss.dll"])), None, "upscalers alone are not frame generation");
+    }
 
     fn mods(names: &[&str]) -> Vec<String> {
         names.iter().map(|s| s.to_string()).collect()
@@ -349,7 +507,7 @@ mod tests {
 }
 
 /// Lower-case names of a process's loaded modules (reads only the module list).
-fn loaded_modules(pid: u32) -> Option<Vec<String>> {
+fn loaded_modules(pid: u32) -> Option<(Vec<String>, Vec<(usize, usize)>)> {
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid).ok()?;
         let mut mods = vec![HMODULE::default(); 1024];
@@ -363,18 +521,22 @@ fn loaded_modules(pid: u32) -> Option<Vec<String>> {
         )
         .is_ok();
         let mut names = Vec::new();
+        let mut ranges = Vec::new();
         if ok {
             let n = (needed as usize / std::mem::size_of::<HMODULE>()).min(mods.len());
             let mut buf = [0u16; 260];
             for &m in &mods[..n] {
                 let len = GetModuleBaseNameW(h, Some(m), &mut buf) as usize;
                 if len > 0 {
+                    let mut info = MODULEINFO::default();
+                    let _ = GetModuleInformation(h, m, &mut info, std::mem::size_of::<MODULEINFO>() as u32);
                     names.push(String::from_utf16_lossy(&buf[..len]).to_lowercase());
+                    ranges.push((info.lpBaseOfDll as usize, info.SizeOfImage as usize));
                 }
             }
         }
         let _ = CloseHandle(h);
-        ok.then_some(names)
+        ok.then_some((names, ranges))
     }
 }
 
