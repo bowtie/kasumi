@@ -17,7 +17,8 @@
 //!   SPDX-License-Identifier: MIT
 //! The logic here is a simplified Rust re-implementation, not a copy of its code.
 //!
-//! Needs administrator rights (real-time event tracing).
+//! Needs administrator rights (real-time event tracing): run as admin, or through the background
+//! service (see `crate::service`).
 
 use ferrisetw::parser::Parser;
 use ferrisetw::provider::{EventFilter, Provider};
@@ -34,8 +35,11 @@ const PCL: &str = "0d216f06-82a6-4d49-bc4f-8f38ae56efab"; // PCLStatsTraceLoggin
 const DXGK: &str = "802ec45a-1e99-4b83-9920-87c98277ba9d"; // Microsoft-Windows-DxgKrnl
 
 const DXGI_PRESENT_START: u16 = 42;
+const DXGI_PRESENT_STOP: u16 = 43;
 const DXGI_PRESENT_MPO_START: u16 = 55;
+const DXGI_PRESENT_MPO_STOP: u16 = 56;
 const D3D9_PRESENT_START: u16 = 1;
+const D3D9_PRESENT_STOP: u16 = 2;
 
 // DxgKrnl event ids (from PresentMon's Microsoft_Windows_DxgKrnl.h)
 const VSYNC_DPC: u16 = 17;
@@ -149,6 +153,7 @@ struct Proc {
     frames: BTreeMap<u64, PclFrame>, // open Reflex frames by frame id
     latency: VecDeque<(i64, f64)>,   // (timestamp, simulation start -> present start ms): pipeline depth
     displayed: VecDeque<i64>,        // screen times
+    to_screen: VecDeque<(i64, f64)>, // (screen time, present start -> screen ms)
     gpu_busy: VecDeque<(i64, i64)>,  // (end, duration) of busy intervals
     gpu_running: u32,
     gpu_run_start: i64,
@@ -157,6 +162,10 @@ struct Proc {
     markers: BTreeMap<u32, u64>, // Reflex marker counts by type (diagnostics)
     last_frame: [u64; 6],        // latest FrameID seen per marker 0-5 (diagnostics)
     spans: [VecDeque<(i64, f64)>; 3], // (end timestamp, ms) of simulation, render submit and present spans
+    // CPU busy without Reflex, as PresentMon measures it: the time from one present call returning
+    // to the next present call starting.
+    cpu_busy: VecDeque<(i64, f64)>, // (present start, ms)
+    last_present_stop: Option<i64>,
 }
 
 struct Ctx {
@@ -214,6 +223,19 @@ fn usable_pid(pid: u32) -> Option<u32> {
 }
 
 impl State {
+    /// A present call seen by the DXGI or D3D9 runtime (after `new_present`). Measures the CPU busy
+    /// time since the previous present call returned.
+    fn runtime_present(&mut self, pid: u32, ts: i64, runtime: &'static str) {
+        let p = self.procs.entry(pid).or_default();
+        p.last_runtime_present = ts;
+        p.runtime = runtime;
+        // A stop more than a second ago is from before a pause (loading, alt-tab): no frame in between.
+        if let Some(stop) = p.last_present_stop.take().filter(|&s| ts >= s && ts - s < TICKS_PER_SEC) {
+            p.cpu_busy.push_back((ts, (ts - stop) as f64 / TICKS_PER_MS));
+            trim_pairs(&mut p.cpu_busy, ts);
+        }
+    }
+
     fn new_present(&mut self, pid: u32, tid: u32, ts: i64) -> u64 {
         self.next_id += 1;
         let id = self.next_id;
@@ -261,10 +283,14 @@ impl State {
             return;
         }
         p.screen = Some(ts);
-        let pid = p.pid;
+        let (pid, start) = (p.pid, p.start);
         let proc_ = self.procs.entry(pid).or_default();
         proc_.displayed.push_back(ts);
         trim(&mut proc_.displayed, ts);
+        if ts >= start {
+            proc_.to_screen.push_back((ts, (ts - start) as f64 / TICKS_PER_MS));
+            trim_pairs(&mut proc_.to_screen, ts);
+        }
     }
 
     fn screen_by_seq(&mut self, seq: u32, ts: i64) {
@@ -619,6 +645,30 @@ fn avg(v: &[f64]) -> f64 {
     if v.is_empty() { 0.0 } else { v.iter().sum::<f64>() / v.len() as f64 }
 }
 
+/// Frame rates that games cap at: refresh rates, and the usual limiter settings.
+const COMMON_CAPS: &[f64] = &[
+    30.0, 40.0, 45.0, 48.0, 50.0, 60.0, 72.0, 75.0, 90.0, 100.0, 120.0, 144.0, 160.0, 165.0, 170.0, 175.0,
+    180.0, 200.0, 240.0, 280.0, 300.0, 360.0, 480.0, 500.0, 540.0,
+];
+
+/// Whether a frame rate is within 1.5% of a common cap (a CPU- or GPU-bound game rarely sits there).
+fn on_common_cap(fps: f64) -> bool {
+    common_cap(fps).is_some()
+}
+
+/// The common cap `fps` sits on (within 1.5%), if any.
+fn common_cap(fps: f64) -> Option<f64> {
+    COMMON_CAPS.iter().copied().find(|&cap| (fps - cap).abs() <= cap * 0.015)
+}
+
+fn stddev(v: &[f64]) -> f64 {
+    if v.len() < 2 {
+        return 0.0;
+    }
+    let mean = avg(v);
+    (v.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / v.len() as f64).sqrt()
+}
+
 fn p99(mut v: Vec<f64>) -> f64 {
     v.sort_by(|a, b| a.total_cmp(b));
     v.get(((v.len() as f64) * 0.99) as usize).or(v.last()).copied().unwrap_or(0.0)
@@ -645,7 +695,7 @@ fn request_dxgk_rundown(session: &str) -> Result<(), String> {
             return Err(format!("query session: error {}", err.0));
         }
         let handle = CONTROLTRACE_HANDLE { Value: (*props).Wnode.Anonymous1.HistoricalContext };
-        let guid = GUID::from(DXGK);
+        let guid = GUID::from_u128(0x802ec45a_1e99_4b83_9920_87c98277ba9d);
         let err = EnableTraceEx2(handle, &guid, EVENT_CONTROL_CODE_CAPTURE_STATE.0, 0, DXGK_RUNDOWN_KEYWORDS, 0, 0, None);
         if err.0 != 0 {
             return Err(format!("capture state: error {}", err.0));
@@ -664,19 +714,16 @@ pub fn foreground_pid() -> u32 {
     pid
 }
 
-/// Whether the process has a visible, non-minimized top-level window that is still the frontmost window
-/// on its own monitor. Focus on another monitor leaves the game visible there, so this stays true while
-/// another window on a different monitor is active; a window covering the game on its monitor makes it
-/// false. The overlay uses this to stay over a game on monitor 1 while the user works on monitor 2.
-pub fn window_in_front(pid: u32) -> bool {
-    use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
+/// The largest visible, non-minimized top-level window of a process.
+fn main_window(pid: u32) -> Option<(windows::Win32::Foundation::HWND, windows::Win32::Foundation::RECT)> {
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{HWND, LPARAM, RECT};
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GA_ROOT, GetAncestor, GetClassNameW, GetForegroundWindow, GetWindowRect,
-        GetWindowThreadProcessId, IsIconic, IsWindowVisible, WindowFromPoint,
+        EnumWindows, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
     };
     struct Ctx {
         pid: u32,
-        best: Option<(RECT, i64)>,
+        best: Option<(HWND, RECT, i64)>,
     }
     unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> BOOL {
         unsafe {
@@ -691,36 +738,76 @@ pub fn window_in_front(pid: u32) -> bool {
                 return BOOL(1);
             }
             let area = (r.right - r.left).max(0) as i64 * (r.bottom - r.top).max(0) as i64;
-            if area > 0 && ctx.best.is_none_or(|(_, a)| area > a) {
-                ctx.best = Some((r, area));
+            if area > 0 && ctx.best.is_none_or(|(_, _, a)| area > a) {
+                ctx.best = Some((hwnd, r, area));
             }
         }
         BOOL(1)
     }
-    unsafe fn pid_of(hwnd: HWND) -> u32 {
+    let mut ctx = Ctx { pid, best: None };
+    unsafe {
+        let _ = EnumWindows(Some(collect), LPARAM(&mut ctx as *mut Ctx as isize));
+    }
+    ctx.best.map(|(h, r, _)| (h, r))
+}
+
+/// The processes that have a visible, non-minimized top-level window, each once.
+pub fn visible_window_pids() -> Vec<u32> {
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId, IsIconic, IsWindowVisible};
+    unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        unsafe {
+            let pids = &mut *(lparam.0 as *mut Vec<u32>);
+            if IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() {
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                if pid != 0 && !pids.contains(&pid) {
+                    pids.push(pid);
+                }
+            }
+        }
+        BOOL(1)
+    }
+    let mut pids = Vec::new();
+    unsafe {
+        let _ = EnumWindows(Some(collect), LPARAM(&mut pids as *mut Vec<u32> as isize));
+    }
+    pids
+}
+
+/// Whether the process has a visible, non-minimized top-level window that is still the frontmost window
+/// on its own monitor. Focus on another monitor leaves the game visible there, so this stays true while
+/// another window on a different monitor is active; a window covering the game on its monitor makes it
+/// false. The overlay uses this to stay over a game on monitor 1 while the user works on monitor 2.
+pub fn window_in_front(pid: u32) -> bool {
+    use windows::Win32::Foundation::{POINT};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GA_ROOT, GetAncestor, GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId,
+        WindowFromPoint,
+    };
+    unsafe fn pid_of(hwnd: windows::Win32::Foundation::HWND) -> u32 {
         let mut pid = 0u32;
         unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
         pid
     }
     unsafe {
         let fg = GetForegroundWindow();
-        if fg.0 != 0 && pid_of(fg) == pid {
+        if !fg.0.is_null() && pid_of(fg) == pid {
             return true;
         }
-        let mut ctx = Ctx { pid, best: None };
-        let _ = EnumWindows(Some(collect), LPARAM(&mut ctx as *mut Ctx as isize));
-        let Some((r, _)) = ctx.best else { return false };
+        let Some((_, r)) = main_window(pid) else { return false };
         let center = POINT {
             x: r.left + (r.right - r.left) / 2,
             y: r.top + (r.bottom - r.top) / 2,
         };
         // What is actually on top at the game window's centre right now?
         let hit = WindowFromPoint(center);
-        if hit.0 == 0 {
+        if hit.0.is_null() {
             return false;
         }
         let root = GetAncestor(hit, GA_ROOT);
-        let at = if root.0 != 0 { root } else { hit };
+        let at = if !root.0.is_null() { root } else { hit };
         if pid_of(at) == pid {
             return true;
         }
@@ -728,7 +815,41 @@ pub fn window_in_front(pid: u32) -> bool {
         let mut class = [0u16; 64];
         let n = GetClassNameW(at, &mut class).max(0) as usize;
         let class = String::from_utf16_lossy(&class[..n.min(class.len())]);
-        class == "FrameOverlayWindow"
+        class == "KasumiWindow"
+    }
+}
+
+/// Work area (left, top, right, bottom) of the monitor the process's main window is on.
+pub fn window_monitor_work_area(pid: u32) -> Option<(i32, i32, i32, i32)> {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+    let (hwnd, _) = main_window(pid)?;
+    unsafe {
+        let mut r = windows::Win32::Foundation::RECT::default();
+        if GetWindowRect(hwnd, &mut r).is_err() {
+            return None;
+        }
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return None;
+        }
+        Some((info.rcWork.left, info.rcWork.top, info.rcWork.right, info.rcWork.bottom))
+    }
+}
+
+/// Whether the process's main window covers its whole monitor (fullscreen or borderless).
+pub fn covers_monitor(pid: u32) -> bool {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    let Some((hwnd, r)) = main_window(pid) else { return false };
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return false;
+        }
+        let m = info.rcMonitor;
+        r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom
     }
 }
 
@@ -755,10 +876,11 @@ pub fn process_name(pid: u32) -> Option<String> {
 // ---- Public API ----
 
 /// CPU busy per real frame, from Reflex markers.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct CpuStats {
     pub ms: f64,
     /// "game thread", "render thread", "present" (the slowest parallel span) or "serial" (spans summed).
-    pub limiter: &'static str,
+    pub limiter: String,
     pub sim: f64,
     pub submit: f64,
     pub present: f64,
@@ -767,6 +889,7 @@ pub struct CpuStats {
 }
 
 /// One process's frame statistics over the last second.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Stats {
     pub presented_fps: usize,
     pub present_avg_ms: f64,
@@ -779,13 +902,18 @@ pub struct Stats {
     pub display_avg_ms: f64,
     pub display_p99_ms: f64,
     /// Present modes in the last second, most frequent first.
-    pub modes: Vec<(&'static str, usize)>,
+    pub modes: Vec<(String, usize)>,
     pub gpu_busy_pct: f64,
     /// GPU busy ms per real frame (or per presented frame without Reflex).
     pub gpu_ms: f64,
     pub cpu: Option<CpuStats>,
     /// Simulation start -> present start (pipeline latency), ms.
     pub latency_ms: Option<f64>,
+    /// Present start -> on screen (GPU render, queued frames, waiting for scanout), ms; None if no
+    /// frame was displayed.
+    pub to_screen_ms: Option<f64>,
+    /// Standard deviation of the displayed frame times over the last second (frame pacing), ms.
+    pub display_stddev_ms: f64,
     /// Times between displayed frames over the last 3 s, oldest first (presented frames if none were
     /// displayed). For the frame-time graph.
     pub frame_times_ms: Vec<f64>,
@@ -793,26 +921,50 @@ pub struct Stats {
     /// `frame_times_ms`; frame i ends at this plus the sum of the first i + 1 frame times.
     pub frame_times_t0: i64,
     /// How frames reach Windows: "DXGI", "D3D9" or "kernel" (DxgKrnl flips only: Vulkan or OpenGL).
-    pub runtime: &'static str,
+    pub runtime: String,
     /// Frame rate at the 99th / 99.9th percentile frame time over the last 10 s (displayed frames).
     pub low1_fps: Option<f64>,
     pub low01_fps: Option<f64>,
 }
 
 impl Stats {
-    /// "GPU bound" if GPU ms > CPU ms x 1.15, "CPU bound" for the reverse, else "balanced".
+    /// "frame cap" when a limiter or vsync sets the pace: neither CPU nor GPU is busy for 75% of a
+    /// frame, or the GPU is not and the frame rate sits on a common cap. (Engines like Unity wait for
+    /// their cap before calling present, so the CPU busy time then fills the whole frame.) Else "GPU
+    /// bound" if GPU ms > CPU ms x 1.15, "CPU bound" for the reverse, else "balanced".
     pub fn verdict(&self) -> Option<&'static str> {
         let cpu = self.cpu.as_ref()?.ms;
         if self.gpu_ms <= 0.0 {
             return None;
         }
-        Some(if self.gpu_ms > cpu * 1.15 {
+        let frame_ms = match self.real_fps {
+            Some(real) if real > 0 => 1000.0 / real as f64,
+            _ => self.present_avg_ms,
+        };
+        let gpu_idle = frame_ms > 0.0 && self.gpu_ms < frame_ms * 0.75;
+        Some(if gpu_idle && (cpu < frame_ms * 0.75 || on_common_cap(1000.0 / frame_ms)) {
+            "frame cap"
+        } else if self.gpu_ms > cpu * 1.15 {
             "GPU bound"
         } else if cpu > self.gpu_ms * 1.15 {
             "CPU bound"
         } else {
             "balanced"
         })
+    }
+
+    /// The frame rate the game is held to, when the verdict is "frame cap" and the rate sits on a
+    /// common cap (a refresh rate or a usual limiter setting).
+    pub fn cap_fps(&self) -> Option<f64> {
+        if self.verdict() != Some("frame cap") {
+            return None;
+        }
+        let fps = match self.real_fps {
+            Some(real) if real > 0 => real as f64,
+            _ if self.present_avg_ms > 0.0 => 1000.0 / self.present_avg_ms,
+            _ => return None,
+        };
+        common_cap(fps)
     }
 
     pub fn frame_gen_ratio(&self) -> Option<f64> {
@@ -828,7 +980,7 @@ pub struct Collector {
 }
 
 impl Collector {
-    /// Starts the real-time session (needs administrator rights). A rundown failure only means
+    /// Starts the real-time session (needs admin rights or the Performance Log Users group). A rundown failure only means
     /// GPU contexts that existed before the start are not counted; it is returned as a warning.
     /// `session` names the ETW session; a leftover session with that name is stopped first.
     pub fn start(session: &str) -> Result<(Collector, Option<String>), String> {
@@ -838,9 +990,11 @@ impl Collector {
         startup_log("collector", "starting the tracing session");
         let state = Arc::new(Mutex::new(State::default()));
 
-        let present = |state: Arc<Mutex<State>>, wanted: &'static [u16], runtime: &'static str| {
+        let present = |state: Arc<Mutex<State>>, starts: &'static [u16], stops: &'static [u16], runtime: &'static str| {
             move |rec: &EventRecord, _: &SchemaLocator| {
-                if !wanted.contains(&rec.event_id()) {
+                let id = rec.event_id();
+                let (start, stop) = (starts.contains(&id), stops.contains(&id));
+                if !start && !stop {
                     return;
                 }
                 let ts = rec.raw_timestamp();
@@ -848,10 +1002,12 @@ impl Collector {
                 s.now = s.now.max(ts);
                 s.events += 1;
                 let pid = rec.process_id();
+                if stop {
+                    s.procs.entry(pid).or_default().last_present_stop = Some(ts);
+                    return;
+                }
                 s.new_present(pid, rec.thread_id(), ts);
-                let proc_ = s.procs.get_mut(&pid).unwrap();
-                proc_.last_runtime_present = ts;
-                proc_.runtime = runtime;
+                s.runtime_present(pid, ts, runtime);
             }
         };
 
@@ -889,10 +1045,10 @@ impl Collector {
             .named(session.to_string())
             .enable(
                 Provider::by_guid(DXGI)
-                    .add_callback(present(state.clone(), &[DXGI_PRESENT_START, DXGI_PRESENT_MPO_START], "DXGI"))
+                    .add_callback(present(state.clone(), &[DXGI_PRESENT_START, DXGI_PRESENT_MPO_START], &[DXGI_PRESENT_STOP, DXGI_PRESENT_MPO_STOP], "DXGI"))
                     .build(),
             )
-            .enable(Provider::by_guid(D3D9).add_callback(present(state.clone(), &[D3D9_PRESENT_START], "D3D9")).build())
+            .enable(Provider::by_guid(D3D9).add_callback(present(state.clone(), &[D3D9_PRESENT_START], &[D3D9_PRESENT_STOP], "D3D9")).build())
             .enable(Provider::by_guid(PCL).add_callback(pcl).build())
             .enable(
                 Provider::by_guid(DXGK)
@@ -903,7 +1059,7 @@ impl Collector {
                     .build(),
             )
             .start()
-            .map_err(|e| format!("could not start event tracing: {e:?} (needs administrator rights)"))?;
+            .map_err(|e| format!("could not start event tracing: {e:?} (needs admin rights or the Performance Log Users group)"))?;
         let (trace, handle) = trace;
         // Process events on our own thread so that, if processing ends, the reason is kept.
         let thread_state = state.clone();
@@ -977,7 +1133,7 @@ impl State {
         for pr in self.presents.values().filter(|pr| pr.pid == pid && pr.start >= from) {
             *modes.entry(pr.mode).or_default() += 1;
         }
-        let mut modes: Vec<(&'static str, usize)> = modes.into_iter().map(|(m, n)| (m.name(), n)).collect();
+        let mut modes: Vec<(String, usize)> = modes.into_iter().map(|(m, n)| (m.name().to_string(), n)).collect();
         modes.sort_by(|a, b| b.1.cmp(&a.1));
 
         let mut busy: i64 = p.gpu_busy.iter().filter(|&&(end, _)| end > from).map(|&(end, d)| d.min(end - from)).sum();
@@ -1027,9 +1183,30 @@ impl State {
             } else {
                 (sim + part(1) + part(2), "serial")
             };
-            CpuStats { ms, limiter, sim, submit: part(1), present: part(2), overlapped, pairs }
+            CpuStats { ms, limiter: limiter.to_string(), sim, submit: part(1), present: part(2), overlapped, pairs }
         });
-        let lat: Vec<f64> = p.latency.iter().filter(|&&(t, _)| t >= from).map(|&(_, ms)| ms).collect();
+        // Without Reflex: PresentMon's CPU busy (previous present returned -> this present called).
+        // It also counts time an in-game frame limiter sleeps on the CPU.
+        let busy: Vec<f64> = p.cpu_busy.iter().filter(|&&(t, _)| t >= from).map(|&(_, ms)| ms).collect();
+        let cpu = cpu.or_else(|| {
+            (!busy.is_empty()).then(|| CpuStats {
+                ms: avg(&busy),
+                limiter: String::from("present timing"),
+                sim: 0.0,
+                submit: 0.0,
+                present: 0.0,
+                overlapped: 0,
+                pairs: 0,
+            })
+        });
+        let mut lat: Vec<f64> = p.latency.iter().filter(|&&(t, _)| t >= from).map(|&(_, ms)| ms).collect();
+        if lat.is_empty() {
+            // Frame start -> present start, where the frame starts when the previous present returned.
+            lat = busy;
+        }
+        let to_screen: Vec<f64> = p.to_screen.iter().filter(|&&(t, _)| t >= from).map(|&(_, ms)| ms).collect();
+        // Pacing of displayed frames, or of presents while nothing is tracked to the screen.
+        let display_stddev_ms = stddev(if dgaps.is_empty() { &gaps } else { &dgaps });
 
         Some(Stats {
             presented_fps: recent.len(),
@@ -1045,9 +1222,11 @@ impl State {
             gpu_ms,
             cpu,
             latency_ms: (!lat.is_empty()).then(|| avg(&lat)),
+            to_screen_ms: (!to_screen.is_empty()).then(|| avg(&to_screen)),
+            display_stddev_ms,
             frame_times_ms,
             frame_times_t0,
-            runtime: p.runtime,
+            runtime: p.runtime.to_string(),
             low1_fps,
             low01_fps,
         })
@@ -1158,7 +1337,7 @@ static CTRL_C_SESSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 /// closing its window. Without this the session outlives the process: it keeps the providers on and
 /// drops events, and leftover sessions were found to break event delivery for later runs.
 pub fn stop_session_on_console_exit(session: &str) {
-    use windows::Win32::Foundation::BOOL;
+    use windows::core::BOOL;
     use windows::Win32::System::Console::SetConsoleCtrlHandler;
     unsafe extern "system" fn handler(_ctrl_type: u32) -> BOOL {
         if let Some(name) = CTRL_C_SESSION.get() {
@@ -1184,4 +1363,92 @@ static STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::n
 pub fn startup_log(tag: &str, step: &str) {
     let t0 = *STARTED.get_or_init(std::time::Instant::now);
     eprintln!("[{tag} +{:.2} s] {step}", t0.elapsed().as_secs_f64());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stddev_of_even_pacing_is_zero() {
+        assert_eq!(stddev(&[16.7, 16.7, 16.7]), 0.0);
+        assert_eq!(stddev(&[16.7]), 0.0);
+    }
+
+    #[test]
+    fn stddev_grows_with_uneven_pacing() {
+        // Alternating 10 / 20 ms frames: mean 15, every frame 5 ms off.
+        let sd = stddev(&[10.0, 20.0, 10.0, 20.0]);
+        assert!((sd - 5.0).abs() < 1e-9, "{sd}");
+    }
+
+    #[test]
+    fn screen_time_is_measured_from_present_start() {
+        let mut s = State::default();
+        s.presents.insert(
+            1,
+            Present { pid: 42, start: 1_000_000, seq: None, mode: Mode::Unknown, screen: None, screen_on_queue_done: false },
+        );
+        s.set_screen(1, 1_000_000 + 125_000); // 12.5 ms later
+        let p = &s.procs[&42];
+        assert_eq!(p.displayed.len(), 1);
+        assert_eq!(p.to_screen.front().map(|&(_, ms)| ms), Some(12.5));
+        // A second screen event for the same present is ignored.
+        s.set_screen(1, 2_000_000);
+        assert_eq!(s.procs[&42].to_screen.len(), 1);
+    }
+
+    fn stats(present_avg_ms: f64, gpu_ms: f64, cpu_ms: f64) -> Stats {
+        Stats {
+            presented_fps: (1000.0 / present_avg_ms) as usize,
+            present_avg_ms,
+            present_p99_ms: present_avg_ms,
+            real_fps: None,
+            reflex_seen: false,
+            displayed_fps: 0,
+            display_avg_ms: 0.0,
+            display_p99_ms: 0.0,
+            modes: vec![],
+            gpu_busy_pct: 0.0,
+            gpu_ms,
+            cpu: Some(CpuStats {
+                ms: cpu_ms,
+                limiter: String::from("present timing"),
+                sim: 0.0,
+                submit: 0.0,
+                present: 0.0,
+                overlapped: 0,
+                pairs: 0,
+            }),
+            latency_ms: None,
+            to_screen_ms: None,
+            display_stddev_ms: 0.0,
+            frame_times_ms: vec![],
+            frame_times_t0: 0,
+            runtime: String::from("DXGI"),
+            low1_fps: None,
+            low01_fps: None,
+        }
+    }
+
+    #[test]
+    fn capped_unity_game_is_not_cpu_bound() {
+        // Measured in Hollow Knight Silksong: 144 fps cap, GPU 2 ms, CPU busy fills the frame.
+        assert_eq!(stats(6.99, 2.2, 6.89).verdict(), Some("frame cap"));
+        assert_eq!(stats(6.99, 2.2, 6.89).cap_fps(), Some(144.0));
+    }
+
+    #[test]
+    fn uncapped_games_get_a_bound_verdict() {
+        // 97 fps is no common cap: the busy side sets the pace.
+        assert_eq!(stats(10.3, 4.0, 10.1).verdict(), Some("CPU bound"));
+        assert_eq!(stats(10.3, 10.1, 4.0).verdict(), Some("GPU bound"));
+        // A GPU-bound game at a cap-like rate stays GPU bound: its GPU is busy.
+        assert_eq!(stats(6.99, 6.8, 3.0).verdict(), Some("GPU bound"));
+        // Neither side busy: a limiter.
+        assert_eq!(stats(10.3, 3.0, 4.0).verdict(), Some("frame cap"));
+        // ...but 97 fps is no known cap, so there is no target to show.
+        assert_eq!(stats(10.3, 3.0, 4.0).cap_fps(), None);
+        assert_eq!(stats(10.3, 4.0, 10.1).cap_fps(), None);
+    }
 }

@@ -277,18 +277,74 @@ impl ApiDetector {
             self.cache.insert(pid, (Instant::now(), mods));
             self.cache.retain(|_, (t, _)| t.elapsed().as_secs() < 60);
         }
-        let mods = &self.cache[&pid].1;
-        let has = |m: &str| mods.iter().any(|x| x == m);
-        match runtime {
-            "D3D9" => "Direct3D 9".into(),
-            "DXGI" if has("d3d12.dll") => "Direct3D 12".into(),
-            "DXGI" if has("d3d11.dll") => "Direct3D 11".into(),
-            "DXGI" if has("d3d10.dll") || has("d3d10_1.dll") => "Direct3D 10".into(),
-            "DXGI" => "DirectX".into(),
-            _ if has("vulkan-1.dll") => "Vulkan".into(),
-            _ if has("opengl32.dll") => "OpenGL".into(),
-            _ => "Unknown API".into(),
-        }
+        api_from_modules(&self.cache[&pid].1, runtime).into()
+    }
+}
+
+/// The render API from lower-case module names and the present path (see `ApiDetector::api`).
+///
+/// Vulkan and OpenGL games can present through a DXGI swap chain (NVIDIA's "Vulkan/OpenGL present
+/// method: layered on DXGI", AMD and Intel do the same), which also loads Direct3D. So a vendor's
+/// Vulkan or OpenGL driver being loaded decides first; a game that only probes for Vulkan usually
+/// drops the driver again.
+fn api_from_modules(mods: &[String], runtime: &str) -> &'static str {
+    let has = |m: &str| mods.iter().any(|x| x == m);
+    let any = |f: &dyn Fn(&str) -> bool| mods.iter().any(|x| f(x));
+    // NVIDIA's nvoglv*.dll is both its Vulkan and its OpenGL driver.
+    let nvidia_gl_vk = has("nvoglv64.dll") || has("nvoglv32.dll");
+    let vulkan_driver = nvidia_gl_vk
+        || has("amdvlk64.dll")
+        || has("amdvlk32.dll")
+        || any(&|m| m.starts_with("igvk") && m.ends_with(".dll"));
+    let opengl_driver = nvidia_gl_vk
+        || has("atio6axx.dll")
+        || has("atioglxx.dll")
+        || any(&|m| m.starts_with("ig") && m.ends_with("icd64.dll"));
+    match runtime {
+        "D3D9" => "Direct3D 9",
+        _ if has("vulkan-1.dll") && vulkan_driver => "Vulkan",
+        _ if has("opengl32.dll") && opengl_driver && !has("vulkan-1.dll") => "OpenGL",
+        "DXGI" if has("d3d12.dll") => "Direct3D 12",
+        "DXGI" if has("d3d11.dll") => "Direct3D 11",
+        "DXGI" if has("d3d10.dll") || has("d3d10_1.dll") => "Direct3D 10",
+        "DXGI" => "DirectX",
+        _ if has("vulkan-1.dll") => "Vulkan",
+        _ if has("opengl32.dll") => "OpenGL",
+        _ => "Unknown API",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::api_from_modules;
+
+    fn mods(names: &[&str]) -> Vec<String> {
+        names.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn vulkan_presented_through_dxgi_is_vulkan() {
+        // NVIDIA layered present: the game uses Vulkan, frames go out through a DXGI swap chain.
+        let m = mods(&["dxgi.dll", "d3d11.dll", "d3d12.dll", "vulkan-1.dll", "nvoglv64.dll"]);
+        assert_eq!(api_from_modules(&m, "DXGI"), "Vulkan");
+        let amd = mods(&["dxgi.dll", "d3d12.dll", "vulkan-1.dll", "amdvlk64.dll"]);
+        assert_eq!(api_from_modules(&amd, "DXGI"), "Vulkan");
+    }
+
+    #[test]
+    fn direct3d_game_that_only_has_the_vulkan_loader_stays_direct3d() {
+        let m = mods(&["dxgi.dll", "d3d11.dll", "vulkan-1.dll", "nvwgf2umx.dll"]);
+        assert_eq!(api_from_modules(&m, "DXGI"), "Direct3D 11");
+        let m = mods(&["dxgi.dll", "d3d12.dll", "opengl32.dll"]);
+        assert_eq!(api_from_modules(&m, "DXGI"), "Direct3D 12");
+    }
+
+    #[test]
+    fn opengl_and_kernel_paths() {
+        let gl = mods(&["dxgi.dll", "d3d11.dll", "opengl32.dll", "nvoglv64.dll"]);
+        assert_eq!(api_from_modules(&gl, "DXGI"), "OpenGL");
+        assert_eq!(api_from_modules(&mods(&["vulkan-1.dll"]), "kernel"), "Vulkan");
+        assert_eq!(api_from_modules(&mods(&["d3d9.dll"]), "D3D9"), "Direct3D 9");
     }
 }
 
@@ -311,7 +367,7 @@ fn loaded_modules(pid: u32) -> Option<Vec<String>> {
             let n = (needed as usize / std::mem::size_of::<HMODULE>()).min(mods.len());
             let mut buf = [0u16; 260];
             for &m in &mods[..n] {
-                let len = GetModuleBaseNameW(h, m, &mut buf) as usize;
+                let len = GetModuleBaseNameW(h, Some(m), &mut buf) as usize;
                 if len > 0 {
                     names.push(String::from_utf16_lossy(&buf[..len]).to_lowercase());
                 }
@@ -325,8 +381,8 @@ fn loaded_modules(pid: u32) -> Option<Vec<String>> {
 /// A process's dedicated VRAM from Windows' GPU performance counters ("GPU Process Memory", the source
 /// Task Manager uses). NVML cannot report per-process memory under Windows' driver model.
 pub struct GpuProcessMemory {
-    query: isize,
-    counter: isize,
+    query: windows::Win32::System::Performance::PDH_HQUERY,
+    counter: windows::Win32::System::Performance::PDH_HCOUNTER,
 }
 
 // The PDH handles are only used from the thread that owns the value.
@@ -334,13 +390,13 @@ unsafe impl Send for GpuProcessMemory {}
 
 impl GpuProcessMemory {
     pub fn open() -> Option<GpuProcessMemory> {
-        use windows::Win32::System::Performance::{PdhAddEnglishCounterW, PdhCloseQuery, PdhOpenQueryW};
+        use windows::Win32::System::Performance::{PdhAddEnglishCounterW, PdhCloseQuery, PdhOpenQueryW, PDH_HCOUNTER, PDH_HQUERY};
         unsafe {
-            let mut query = 0isize;
+            let mut query = PDH_HQUERY::default();
             if PdhOpenQueryW(windows::core::PCWSTR::null(), 0, &mut query) != 0 {
                 return None;
             }
-            let mut counter = 0isize;
+            let mut counter = PDH_HCOUNTER::default();
             if PdhAddEnglishCounterW(query, w!("\\GPU Process Memory(*)\\Dedicated Usage"), 0, &mut counter) != 0 {
                 PdhCloseQuery(query);
                 return None;
