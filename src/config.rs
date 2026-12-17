@@ -47,27 +47,91 @@ impl Widget {
     }
 }
 
-/// Ready-made layouts, picked in the settings window. They set which widgets and sections show; the
-/// spots stay as they are, except that Full spreads the three widgets over the corners.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Preset {
-    /// The panel with fps, frame time and lows only.
-    Minimal,
-    /// The full panel, no extra widgets (the default).
-    Standard,
-    /// The full panel plus the frame pacing and latency widgets.
-    Full,
+/// How the stats panel looks, picked in the settings window. The style only changes the panel's
+/// look: the section switches still choose what it shows, and the other widgets are not affected.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PanelStyle {
+    /// One thin horizontal strip: fps, then the shown sections side by side.
+    Bar,
+    /// The full card: fps and frame graph on top, hardware rows below. Styles this version does not
+    /// know (the old "minimal") load as the card.
+    #[default]
+    #[serde(other)]
+    Card,
 }
 
-impl Preset {
-    pub const ALL: [Preset; 3] = [Preset::Minimal, Preset::Standard, Preset::Full];
+impl PanelStyle {
+    pub const ALL: [PanelStyle; 2] = [PanelStyle::Bar, PanelStyle::Card];
 
     pub fn name(self) -> &'static str {
         match self {
-            Preset::Minimal => "Minimal",
-            Preset::Standard => "Standard",
-            Preset::Full => "Full",
+            PanelStyle::Bar => "Bar",
+            PanelStyle::Card => "Card",
         }
+    }
+}
+
+/// Width of the overlay's panel window: the widest style, a bar with every section.
+pub const PANEL_WINDOW_WIDTH: f32 = 900.0;
+/// Height of the Bar strip and its padding at each end (96-dpi units).
+pub const BAR_HEIGHT: f32 = 32.0;
+pub const BAR_PAD: f32 = 14.0;
+/// Space on each side of the dot between two Bar groups.
+pub const BAR_SEP: f32 = 9.0;
+/// Advance of one character of the Bar's monospace fonts (Maple Mono, 0.6 em): the big fps
+/// number (17 px) and everything else (12 px). Used to size the Bar before it is drawn.
+pub const BAR_CH_BIG: f32 = 10.2;
+pub const BAR_CH: f32 = 7.2;
+
+/// The Bar's groups, in order. Each takes the room of its widest usual text (`template`), so the
+/// Bar keeps one width while the numbers change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BarGroup {
+    /// fps and frame time: always shown.
+    Fps,
+    /// 1% and 0.1% lows.
+    Lows,
+    /// Frame generation ratio.
+    FrameGen,
+    /// GPU load and temperature.
+    Gpu,
+    /// CPU load.
+    Cpu,
+    /// VRAM and/or RAM in use.
+    Mem,
+    /// Latency (sim to screen).
+    Latency,
+}
+
+/// One piece of a Bar group's template: its text, whether it uses the big font, and the space
+/// before it.
+pub type BarToken = (&'static str, bool, f32);
+
+impl BarGroup {
+    /// The group's widest usual text, piece by piece. Mem depends on which of VRAM and RAM show.
+    pub fn template(self, cfg: &Config) -> &'static [BarToken] {
+        match self {
+            BarGroup::Fps => &[("000", true, 0.0), ("fps", false, 3.0), ("00.0", false, 8.0), ("ms", false, 2.0)],
+            BarGroup::Lows => &[("1%", false, 0.0), ("000", false, 4.0), ("0.1%", false, 8.0), ("000", false, 4.0)],
+            BarGroup::FrameGen => &[("FG 0.0×", false, 0.0)],
+            BarGroup::Gpu => &[("GPU", false, 0.0), ("00", false, 5.0), ("%", false, 1.0), ("00", false, 6.0), ("°C", false, 1.0)],
+            BarGroup::Cpu => &[("CPU", false, 0.0), ("00", false, 5.0), ("%", false, 1.0)],
+            BarGroup::Mem if cfg.show_vram && cfg.show_ram => {
+                &[("MEM", false, 0.0), ("00.0", false, 5.0), ("/", false, 2.0), ("00.0", false, 2.0), ("GB", false, 2.0)]
+            }
+            BarGroup::Mem if cfg.show_vram => &[("VRAM", false, 0.0), ("00.0", false, 5.0), ("GB", false, 2.0)],
+            BarGroup::Mem => &[("RAM", false, 0.0), ("00.0", false, 5.0), ("GB", false, 2.0)],
+            BarGroup::Latency => &[("LAT", false, 0.0), ("00.0", false, 5.0), ("ms", false, 2.0)],
+        }
+    }
+
+    /// Estimated width of the template, from the font advances.
+    pub fn estimate(self, cfg: &Config) -> f32 {
+        self.template(cfg)
+            .iter()
+            .map(|(t, big, gap)| gap + t.chars().count() as f32 * if *big { BAR_CH_BIG } else { BAR_CH })
+            .sum()
     }
 }
 
@@ -261,11 +325,16 @@ pub struct Config {
     /// Frame pacing: session average, lows against the average, steadiness, CPU and GPU load.
     pub pacing: Widget,
     /// Latency: a graph of where each frame's time goes, and input-to-screen latency.
+    /// How the stats panel looks (the presets).
+    pub style: PanelStyle,
     pub latency: Widget,
     /// Global hotkeys.
     pub hotkeys: Hotkeys,
     /// The settings window without the preview stage (only the settings column).
     pub compact: bool,
+    /// Whether closing the settings window quits Kasumi (the overlay too) instead of leaving it in
+    /// the tray. Debug builds always quit; see `quits_on_close`.
+    pub close_quits: bool,
 }
 
 impl Default for Config {
@@ -287,8 +356,10 @@ impl Default for Config {
             show_panel: t(),
             pacing: Widget { shown: false, pos_x: 1.0, pos_y: 1.0 },
             latency: Widget { shown: false, pos_x: 0.0, pos_y: 1.0 },
+            style: PanelStyle::Card,
             hotkeys: Hotkeys::default(),
             compact: false,
+            close_quits: false,
         }
     }
 }
@@ -343,43 +414,42 @@ impl Config {
         place(self.pos_x, self.pos_y, work, panel_w, panel_h, scale)
     }
 
-    /// Sets what `preset` shows. Spots stay, except that Full puts the panel top left, latency
-    /// bottom left and frame pacing bottom right, so the three do not overlap.
-    pub fn apply_preset(&mut self, preset: Preset) {
-        let full_panel = preset != Preset::Minimal;
-        self.show_panel = true;
-        self.show_lows = true;
-        self.show_graph = full_panel;
-        self.show_framegen = full_panel;
-        self.show_gpu = full_panel;
-        self.show_cpu = full_panel;
-        self.show_vram = full_panel;
-        self.show_ram = full_panel;
-        self.show_latency = full_panel;
-        self.show_verdict = full_panel;
-        let widgets = preset == Preset::Full;
-        self.pacing.shown = widgets;
-        self.latency.shown = widgets;
-        if widgets {
-            (self.pos_x, self.pos_y) = (0.0, 0.0);
-            (self.latency.pos_x, self.latency.pos_y) = (0.0, 1.0);
-            (self.pacing.pos_x, self.pacing.pos_y) = (1.0, 1.0);
-        }
+    /// Whether closing the settings window quits Kasumi: always in debug builds, so a rebuild never
+    /// finds a copy left running in the tray.
+    pub fn quits_on_close(&self) -> bool {
+        cfg!(debug_assertions) || self.close_quits
     }
 
-    /// The preset whose widgets and sections match the current ones (spots are not compared), if any.
-    pub fn preset(&self) -> Option<Preset> {
-        Preset::ALL.into_iter().find(|&p| {
-            let mut c = self.clone();
-            c.apply_preset(p);
-            let shown = |c: &Config| {
-                (
-                    [c.show_panel, c.show_graph, c.show_lows, c.show_framegen, c.show_gpu, c.show_cpu],
-                    [c.show_vram, c.show_ram, c.show_latency, c.show_verdict, c.pacing.shown, c.latency.shown],
-                )
-            };
-            shown(&c) == shown(self)
-        })
+    /// The Bar's groups for the shown sections, in order. The frame graph does not fit a strip
+    /// and is left out; the verdict tints the GPU or CPU label instead of a group of its own.
+    pub fn bar_groups(&self) -> Vec<BarGroup> {
+        [
+            (BarGroup::Fps, true),
+            (BarGroup::Lows, self.show_lows),
+            (BarGroup::FrameGen, self.show_framegen),
+            (BarGroup::Gpu, self.show_gpu),
+            (BarGroup::Cpu, self.show_cpu),
+            (BarGroup::Mem, self.show_vram || self.show_ram),
+            (BarGroup::Latency, self.show_latency),
+        ]
+        .into_iter()
+        .filter_map(|(g, on)| on.then_some(g))
+        .collect()
+    }
+
+    /// Estimated Bar width for the shown sections (the overlay measures the real one).
+    pub fn bar_width(&self) -> f32 {
+        let groups = self.bar_groups();
+        let text: f32 = groups.iter().map(|g| g.estimate(self)).sum();
+        text + (groups.len() as f32 - 1.0) * (2.0 * BAR_SEP + BAR_CH) + 2.0 * BAR_PAD
+    }
+
+    /// Size of the stats panel in its style, in 96-dpi units.
+    pub fn panel_size(&self) -> (f32, f32) {
+        match self.style {
+            PanelStyle::Bar => (self.bar_width(), BAR_HEIGHT),
+            PanelStyle::Card => (PANEL_WIDTH, self.panel_height()),
+        }
     }
 
     /// Logical height of the overlay panel for the enabled sections, in 96-dpi units.
@@ -393,7 +463,8 @@ impl Config {
         let mut panel_h = if row_count > 0 {
             first_cy + (row_count as f32 - 1.0) * 32.0 + 18.0
         } else {
-            divider_y + 18.0
+            // Nothing under the frame section: the panel ends just below it, with no divider.
+            sec_top + sec_h + 14.0
         };
         if self.show_latency || self.show_verdict {
             let footer_cy = if row_count > 0 {
@@ -498,25 +569,38 @@ mod tests {
     }
 
     #[test]
-    fn presets_set_what_shows_and_are_recognised() {
+    fn styles_size_the_panel_from_the_shown_sections() {
         let mut c = Config::default();
-        assert_eq!(c.preset(), Some(Preset::Standard));
+        assert_eq!(c.style, PanelStyle::Card, "old files and new installs get the card");
+        assert_eq!(c.panel_size(), (PANEL_WIDTH, c.panel_height()));
 
-        c.apply_preset(Preset::Full);
-        assert!(c.show_panel && c.pacing.shown && c.latency.shown);
-        assert_eq!(c.preset(), Some(Preset::Full));
-        // Full spreads the widgets over three corners.
-        let spots = [(c.pos_x, c.pos_y), (c.latency.pos_x, c.latency.pos_y), (c.pacing.pos_x, c.pacing.pos_y)];
-        assert_eq!(spots, [(0.0, 0.0), (0.0, 1.0), (1.0, 1.0)]);
+        let old: Config = serde_json::from_str(r#"{"style": "minimal"}"#).unwrap();
+        assert_eq!(old.style, PanelStyle::Card, "the removed minimal style loads as the card");
 
-        c.pos_x = 1.0;
-        c.apply_preset(Preset::Minimal);
-        assert!(c.show_lows && !c.show_graph && !c.show_gpu && !c.pacing.shown && !c.latency.shown);
-        assert_eq!(c.pos_x, 1.0, "Minimal keeps the spot");
-        assert_eq!(c.preset(), Some(Preset::Minimal));
+        c.style = PanelStyle::Bar;
+        let all = c.panel_size().0;
+        assert!(all > 600.0 && all < PANEL_WINDOW_WIDTH, "every section fits the window: {all}");
+        c.show_gpu = false;
+        let gpu = BarGroup::Gpu.estimate(&c) + 2.0 * BAR_SEP + BAR_CH;
+        assert!((c.panel_size().0 - (all - gpu)).abs() < 0.01, "a switched-off section leaves the bar");
+        assert_eq!(c.panel_size().1, BAR_HEIGHT);
+        c.show_graph = false;
+        assert_eq!(c.bar_groups()[0], BarGroup::Fps, "fps always shows");
+        c.show_vram = false;
+        assert_eq!(BarGroup::Mem.template(&c)[0].0, "RAM", "one memory value keeps its own name");
 
-        c.show_ram = true;
-        assert_eq!(c.preset(), None, "a hand-made mix is no preset");
+        // The style is saved by name.
+        let text = serde_json::to_string(&c).unwrap();
+        assert!(text.contains(r#""style":"bar""#), "{text}");
+    }
+
+    #[test]
+    fn a_card_with_nothing_under_the_frame_section_ends_below_it() {
+        let mut c = Config::default();
+        for f in [&mut c.show_gpu, &mut c.show_cpu, &mut c.show_vram, &mut c.show_ram, &mut c.show_latency, &mut c.show_verdict] {
+            *f = false;
+        }
+        assert_eq!(c.panel_height(), 54.0 + 128.0 + 14.0);
     }
 
     #[test]

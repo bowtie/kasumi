@@ -6,8 +6,9 @@
 //! Fields: name, status (only when there is nothing to show), mode, mode_ok (1 if the game is not
 //! composed by DWM), fps, real, ratio, shown, p99, gpu_pct, gpu_ms, cpu_ms, limiter, verdict, lat,
 //! ft (comma-separated frame times in ms, oldest first), ft_t0 (system time in 100 ns units where the
-//! first of them starts), fg (1 while the game is still the frontmost window on its monitor, even
-//! if focus is on another monitor), mon (the work area of the game window's monitor: l,t,r,b),
+//! first of them starts), fg (1 while the game is in focus or still showing: at least 1/16
+//! of its window not covered by other windows), mon (where the overlay goes on the game window's
+//! monitor, l,t,r,b: the whole monitor for a fullscreen or borderless game, else its work area),
 //! api, ms (average displayed frame time), low1 / low01 (1% / 0.1% low fps), ft_sd (standard
 //! deviation of the displayed frame times, ms: frame pacing), t_sim / t_submit / t_present (CPU
 //! simulation, render submit and present spans of a frame, ms; Reflex games only), to_screen (present
@@ -110,7 +111,7 @@ pub fn run(stop: &AtomicBool, use_service: bool, on_line: &mut dyn FnMut(&str) -
             None => waiting(),
         };
         if let Some((pid, _)) = game {
-            if let Some((l, t, r, b)) = crate::collector::window_monitor_work_area(pid) {
+            if let Some((l, t, r, b)) = crate::collector::overlay_area(pid) {
                 line += &format!("{SEP}mon={l},{t},{r},{b}");
             }
         }
@@ -200,7 +201,7 @@ fn record(pid: u32, stats: Option<Stats>, apis: &mut crate::hw::ApiDetector) -> 
         let _ = write!(r, "{SEP}{k}={v}");
     };
     let Some(st) = stats.filter(|s| s.presented_fps > 0) else {
-        field("status", "no frames - switch to a game".into());
+        field("status", "no frames yet".into());
         return r;
     };
     let (mode, ok) = match st.modes.first().map_or("unknown", |(m, _)| m.as_str()) {

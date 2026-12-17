@@ -776,10 +776,15 @@ pub fn visible_window_pids() -> Vec<u32> {
     pids
 }
 
-/// Whether the process has a visible, non-minimized top-level window that is still the frontmost window
-/// on its own monitor. Focus on another monitor leaves the game visible there, so this stays true while
-/// another window on a different monitor is active; a window covering the game on its monitor makes it
-/// false. The overlay uses this to stay over a game on monitor 1 while the user works on monitor 2.
+/// The in-front check samples the game window at GRID x GRID points; the game counts as in front
+/// while at least MIN_SHOWING of them (1/16 of the window) show it.
+const GRID: i32 = 8;
+const MIN_SHOWING: i32 = 4;
+
+/// Whether the process has a visible, non-minimized top-level window that is in focus or still
+/// showing: at least 1/16 of it not covered by other windows. Focus elsewhere (another monitor, or a
+/// window over part of the game, such as the settings window) leaves the game visible, so this
+/// stays true; a window covering (nearly) the whole game makes it false.
 pub fn window_in_front(pid: u32) -> bool {
     use windows::Win32::Foundation::{POINT};
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -797,30 +802,48 @@ pub fn window_in_front(pid: u32) -> bool {
             return true;
         }
         let Some((_, r)) = main_window(pid) else { return false };
-        let center = POINT {
-            x: r.left + (r.right - r.left) / 2,
-            y: r.top + (r.bottom - r.top) / 2,
+        // What is on top at a grid of points across the game window right now? The game counts as
+        // in front while enough of it still shows, so a window over part of it (the settings window,
+        // a chat) does not hide the overlay; one covering (nearly) all of it does.
+        let shows_game = |p: POINT| -> bool {
+            let hit = WindowFromPoint(p);
+            if hit.0.is_null() {
+                return false;
+            }
+            let root = GetAncestor(hit, GA_ROOT);
+            let at = if !root.0.is_null() { root } else { hit };
+            if pid_of(at) == pid {
+                return true;
+            }
+            // The overlay itself is click-through and must not count as covering the game.
+            let mut class = [0u16; 64];
+            let n = GetClassNameW(at, &mut class).max(0) as usize;
+            String::from_utf16_lossy(&class[..n.min(class.len())]) == "KasumiWindow"
         };
-        // What is actually on top at the game window's centre right now?
-        let hit = WindowFromPoint(center);
-        if hit.0.is_null() {
-            return false;
+        let (w, h) = ((r.right - r.left) as i64, (r.bottom - r.top) as i64);
+        let mut showing = 0;
+        for row in 0..GRID {
+            for col in 0..GRID {
+                let p = POINT {
+                    x: r.left + ((2 * col + 1) as i64 * w / (2 * GRID) as i64) as i32,
+                    y: r.top + ((2 * row + 1) as i64 * h / (2 * GRID) as i64) as i32,
+                };
+                if shows_game(p) {
+                    showing += 1;
+                    if showing >= MIN_SHOWING {
+                        return true;
+                    }
+                }
+            }
         }
-        let root = GetAncestor(hit, GA_ROOT);
-        let at = if !root.0.is_null() { root } else { hit };
-        if pid_of(at) == pid {
-            return true;
-        }
-        // The overlay itself is click-through and must not count as covering the game.
-        let mut class = [0u16; 64];
-        let n = GetClassNameW(at, &mut class).max(0) as usize;
-        let class = String::from_utf16_lossy(&class[..n.min(class.len())]);
-        class == "KasumiWindow"
+        false
     }
 }
 
-/// Work area (left, top, right, bottom) of the monitor the process's main window is on.
-pub fn window_monitor_work_area(pid: u32) -> Option<(i32, i32, i32, i32)> {
+/// The area (left, top, right, bottom) the overlay is placed in, on the monitor the process's main
+/// window is on: the whole monitor when the window covers it, else the work area (without the
+/// taskbar).
+pub fn overlay_area(pid: u32) -> Option<(i32, i32, i32, i32)> {
     use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
     use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
     let (hwnd, _) = main_window(pid)?;
@@ -834,7 +857,11 @@ pub fn window_monitor_work_area(pid: u32) -> Option<(i32, i32, i32, i32)> {
         if !GetMonitorInfoW(monitor, &mut info).as_bool() {
             return None;
         }
-        Some((info.rcWork.left, info.rcWork.top, info.rcWork.right, info.rcWork.bottom))
+        // A game covering the whole monitor (fullscreen or borderless) hides the taskbar: use the
+        // whole monitor then, so the widgets sit at the real screen edges.
+        let m = info.rcMonitor;
+        let area = if r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom { m } else { info.rcWork };
+        Some((area.left, area.top, area.right, area.bottom))
     }
 }
 

@@ -55,7 +55,7 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_NOREPEAT};
-use kasumi::config::{HotkeyAction, Hotkeys};
+use kasumi::config::{BarGroup, HotkeyAction, Hotkeys, PanelStyle, BAR_HEIGHT, BAR_PAD, BAR_SEP};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, PeekMessageW, PostQuitMessage, RegisterClassW,
     RegisterWindowMessageW, SendMessageW, SetLayeredWindowAttributes, SetWindowPos, ShowWindow, TranslateMessage,
@@ -65,7 +65,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
-const WIDTH: f32 = kasumi::config::PANEL_WIDTH; // in 96-dpi units
+// The panel window fits the widest style (a bar with every section); a smaller panel is drawn at its
+// top left and the rest of the window stays transparent and click-through.
+const WIDTH: f32 = kasumi::config::PANEL_WINDOW_WIDTH; // in 96-dpi units
 /// The full panel height with every section enabled. Shorter panels leave transparent, click-through space.
 const HEIGHT: f32 = 356.0;
 const MARGIN: f32 = 20.0;
@@ -83,6 +85,10 @@ static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--quit") {
+        // Closes running copies, admin ones too (see src/quit.rs).
+        std::process::exit(if kasumi::quit::ask_all() { 0 } else { 1 });
+    }
     if args.iter().any(|a| a == "--settings") {
         kasumi::settings_ui::run();
         return;
@@ -114,15 +120,15 @@ fn main() {
         ("--uninstall-service", kasumi::service::uninstall, "remove"),
     ] {
         if args.iter().any(|a| a == flag) {
-            // Run elevated by `ask_for_service` (or by hand); reports by exit code.
+            // Run elevated by an installer (or by hand); reports by exit code.
             let result = action();
             if let Err(e) = &result {
-                error_box(&format!("Could not {what} the background service: {e}"));
+                error_box(&format!("Couldn't {what} the background service: {e}"));
             }
             std::process::exit(if result.is_ok() { 0 } else { 1 });
         }
     }
-    // Without admin rights the overlay reads frame data from the background service.
+    // Without admin rights the overlay reads frame data from the background service, if installed.
     let mut use_service = false;
     if !is_elevated() {
         let params = if frametest {
@@ -130,19 +136,21 @@ fn main() {
         } else {
             ""
         };
-        let readiness = if frametest { None } else { Some(kasumi::service::readiness()) };
-        use_service = readiness == Some(kasumi::service::Readiness::Ready)
-            || (readiness.is_some() && ask_for_service(readiness.unwrap()) == ServiceChoice::Use);
+        // An installed copy has the service (installed by its installer): use it, starting it if it
+        // is not running. A portable or development copy, or a service from another build, runs as
+        // admin instead. The frame test always runs as admin.
+        use_service = !frametest
+            && match kasumi::service::readiness() {
+                kasumi::service::Readiness::Ready => true,
+                kasumi::service::Readiness::Stopped => kasumi::service::start_on_demand(),
+                _ => false,
+            };
         if !use_service {
-            // The frame test is a developer tool: it always runs as admin, as before.
-            if !frametest && QUIT_CHOSEN.load(Ordering::Relaxed) {
-                return;
-            }
             match relaunch_elevated(params) {
                 Ok(()) => return,
                 Err(e) => {
                     error_box(&format!(
-                        "Event tracing needs administrator rights, and the request for them failed: {e}"
+                        "Kasumi needs administrator rights to read frame data, and the request failed: {e}"
                     ));
                     std::process::exit(1);
                 }
@@ -459,11 +467,17 @@ unsafe fn run(text: &Mutex<String>, settings: &mut Option<SettingsProcess>) -> R
     let mut cfg_checked = Instant::now();
     let mut game_mon: Option<(i32, i32, i32, i32)> = None;
     let mut hist = History::default();
+    // The Bar's width as last drawn (it depends on the text); 0 until it has been drawn.
+    let mut bar_w = 0.0f32;
     let mut last_drawn = String::new();
     let mut drawn_once = false;
     let mut last = Instant::now() - REFRESH;
+    let quit = kasumi::quit::QuitSignal::listen();
     let mut msg = MSG::default();
     loop {
+        if quit.as_ref().is_some_and(|q| q.requested()) {
+            return Ok(());
+        }
         while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
             match msg.message {
                 WM_QUIT => return Ok(()),
@@ -530,16 +544,20 @@ unsafe fn run(text: &Mutex<String>, settings: &mut Option<SettingsProcess>) -> R
         }
         let glass_on = FROSTED_GLASS && glass.is_some();
         if panel.shown {
-            let glass_h = (cfg.panel_height() * scale).round() as u32;
-            let pos = cfg.panel_position(work, panel.w as i32, glass_h as i32, scale);
+            let (mut pw, ph) = cfg.panel_size();
+            if cfg.style == PanelStyle::Bar && bar_w > 0.0 {
+                pw = bar_w; // the width the bar was last drawn at
+            }
+            let (glass_w, glass_h) = ((pw * scale).round() as u32, (ph * scale).round() as u32);
+            let pos = cfg.panel_position(work, glass_w as i32, glass_h as i32, scale);
             let moved = panel.place(pos, new_record);
             if let Some(host) = &glass {
                 if glass_on {
                     if !glass_shown {
-                        host.show(hwnd, pos.0, pos.1, panel.w, glass_h);
+                        host.show(hwnd, pos.0, pos.1, glass_w, glass_h);
                         glass_shown = true;
                     } else if moved || new_record {
-                        host.place(hwnd, pos.0, pos.1, panel.w, glass_h);
+                        host.place(hwnd, pos.0, pos.1, glass_w, glass_h);
                     }
                 } else if glass_shown {
                     host.hide();
@@ -547,7 +565,10 @@ unsafe fn run(text: &Mutex<String>, settings: &mut Option<SettingsProcess>) -> R
                 }
             }
             // Redraw every tick, not only on new records, so the frame graph scrolls with the clock.
-            draw(&panel.gfx, &lines, &mut hist, panel.w as f32 / scale, panel.h as f32 / scale, &cfg, glass_on)?;
+            match cfg.style {
+                PanelStyle::Card => draw(&panel.gfx, &lines, &mut hist, pw, ph, &cfg, glass_on)?,
+                PanelStyle::Bar => bar_w = draw_bar(&panel.gfx, &lines, &cfg)?,
+            }
         }
 
         // The widgets: frame pacing and latency change with each record only.
@@ -984,6 +1005,31 @@ fn load_color(pct: f32) -> u32 {
     }
 }
 
+/// Red at 85 °C and up, yellow from 75 °C, else the plain text colour.
+fn temp_color(c: f32) -> u32 {
+    if c >= 85.0 {
+        RED
+    } else if c >= 75.0 {
+        YELLOW
+    } else {
+        FG
+    }
+}
+
+/// Colour for a low (1% when `strict`, else 0.1%) against the average fps: plain while it is a normal
+/// dip, yellow, then red when frames stall hard enough to feel as a stutter.
+fn lows_color(low: f32, avg: f32, strict: bool) -> u32 {
+    let frac = if avg > 0.0 { low / avg } else { 1.0 };
+    let (ok, warn) = if strict { (0.75, 0.5) } else { (0.5, 0.3) };
+    if frac >= ok {
+        FG
+    } else if frac >= warn {
+        YELLOW
+    } else {
+        RED
+    }
+}
+
 /// The fields of one collector record (see src/bin/collector.rs).
 struct Record<'a>(HashMap<&'a str, &'a str>);
 
@@ -1408,11 +1454,13 @@ unsafe fn draw(gfx: &Gfx, line: &str, hist: &mut History, w: f32, _h: f32, cfg: 
             }
             // 1% and 0.1% lows on the right.
             if cfg.show_lows {
-                for (label, key, dy) in [("1%", "low1", 20.0), ("0.1%", "low01", 42.0)] {
-                    if let Some(v) = rec.f(key).map(|v| format!("{v:.0}")) {
+                let avg = rec.f("fps").unwrap_or(0.0);
+                for (label, key, dy, strict) in [("1%", "low1", 20.0, true), ("0.1%", "low01", 42.0, false)] {
+                    if let Some(low) = rec.f(key) {
+                        let v = format!("{low:.0}");
                         let v = v.as_str();
                         let vw = p.width(v, &g.f_val)?;
-                        p.text(v, &g.f_val, sec.right - 12.0 - vw, sec_top + dy, FG)?;
+                        p.text(v, &g.f_val, sec.right - 12.0 - vw, sec_top + dy, lows_color(low, avg, strict))?;
                         let lw = p.width(label, &g.f_unit)?;
                         p.text(label, &g.f_unit, sec.right - 12.0 - vw - 6.0 - lw, sec_top + dy + 2.5, DIM)?;
                     }
@@ -1423,7 +1471,10 @@ unsafe fn draw(gfx: &Gfx, line: &str, hist: &mut History, w: f32, _h: f32, cfg: 
             }
         }
     }
-    p.divider(PAD, w - PAD, divider_y)?;
+    // The divider only separates the frame section from rows or a footer under it.
+    if row_count > 0 || footer_shown {
+        p.divider(PAD, w - PAD, divider_y)?;
+    }
 
     // Hardware rows. The limit chip marks the CPU or GPU when it sets the frame rate.
     let verdict = rec.s("verdict");
@@ -1448,7 +1499,7 @@ unsafe fn draw(gfx: &Gfx, line: &str, hist: &mut History, w: f32, _h: f32, cfg: 
             p.value_unit(&format!("{ms:.1}"), "ms", COLS[1], cy, FG)?;
         }
         if let Some(t) = rec.s("gpu_temp") {
-            p.value_unit(t, "°C", COLS[2], cy, FG)?;
+            p.value_unit(t, "°C", COLS[2], cy, t.parse().map_or(FG, temp_color))?;
         }
         if let Some(pw) = rec.s("gpu_power") {
             p.value_unit(pw, "W", COLS[3], cy, FG)?;
@@ -1515,6 +1566,148 @@ unsafe fn draw(gfx: &Gfx, line: &str, hist: &mut History, w: f32, _h: f32, cfg: 
     gfx.swapchain.Present(1, DXGI_PRESENT(0)).ok()
 }
 
+/// The Bar style: one slim pill. The fps and frame time come first, then a group per shown
+/// section, split by dots. Each group takes the room of its template (`BarGroup::template`), so the
+/// width holds while the numbers change. Returns the drawn width, for placing the bar.
+unsafe fn draw_bar(gfx: &Gfx, line: &str, cfg: &Config) -> Result<f32> {
+    let rec = Record::parse(line);
+    let p = Painter { gfx, shadow: gfx.dc.CreateSolidColorBrush(&rgb(0x000000, 0.55), None)? };
+    let g = gfx;
+    let h = BAR_HEIGHT;
+    let cy = h / 2.0;
+    let waiting = rec.s("status");
+    let verdict = if cfg.show_verdict { rec.s("verdict") } else { None };
+
+    // A piece of text: its font (big or not), colour, the space before it, and a tint behind it.
+    struct Piece {
+        text: String,
+        big: bool,
+        color: u32,
+        gap: f32,
+        tint: bool,
+    }
+    let piece = |text: &str, color: u32, gap: f32| Piece { text: text.into(), big: false, color, gap, tint: false };
+    let label = |text: &str, color: u32, limit: bool| Piece { text: text.into(), big: false, color, gap: 0.0, tint: limit };
+    let num = |v: Option<f32>, digits: usize| v.map_or(String::from("–"), |v| format!("{v:.digits$}"));
+
+    let mut groups: Vec<(f32, Vec<Piece>)> = Vec::new();
+    let template_w = |group: BarGroup| -> Result<f32> {
+        let mut w = 0.0;
+        for (t, big, gap) in group.template(cfg) {
+            w += gap + p.width(t, if *big { &g.f_head } else { &g.f_small })?;
+        }
+        Ok(w)
+    };
+    if let Some(status) = waiting {
+        groups.push((0.0, vec![Piece { text: "–".into(), big: true, color: COMMENT, gap: 0.0, tint: false }, piece("fps", DIM, 3.0)]));
+        groups.push((0.0, vec![piece(status, COMMENT, 0.0)]));
+    } else {
+        for group in cfg.bar_groups() {
+            let pieces = match group {
+                BarGroup::Fps => {
+                    let fps = rec.s("shown").or(rec.s("fps")).unwrap_or("0");
+                    vec![
+                        Piece { text: fps.into(), big: true, color: GREEN, gap: 0.0, tint: false },
+                        piece("fps", DIM, 3.0),
+                        piece(&num(rec.f("ms"), 1), FG, 8.0),
+                        piece("ms", DIM, 2.0),
+                    ]
+                }
+                BarGroup::Lows => vec![
+                    piece("1%", DIM, 0.0),
+                    piece(&num(rec.f("low1"), 0), rec.f("low1").map_or(FG, |l| lows_color(l, rec.f("fps").unwrap_or(0.0), true)), 4.0),
+                    piece("0.1%", DIM, 8.0),
+                    piece(&num(rec.f("low01"), 0), rec.f("low01").map_or(FG, |l| lows_color(l, rec.f("fps").unwrap_or(0.0), false)), 4.0),
+                ],
+                BarGroup::FrameGen => match (rec.s("real"), rec.f("ratio")) {
+                    (Some(_), Some(r)) if r > 1.05 => vec![piece(&format!("FG {r:.1}×"), MAGENTA, 0.0)],
+                    _ => vec![piece("no FG", COMMENT, 0.0)],
+                },
+                BarGroup::Gpu => {
+                    let mut v = vec![label("GPU", TEAL, verdict == Some("GPU bound"))];
+                    let u = rec.f("gpu_util");
+                    v.push(piece(&num(u, 0), u.map_or(COMMENT, load_color), 5.0));
+                    v.push(piece("%", DIM, 1.0));
+                    if let Some(t) = rec.s("gpu_temp") {
+                        v.push(piece(t, t.parse().map_or(FG, temp_color), 6.0));
+                        v.push(piece("°C", DIM, 1.0));
+                    }
+                    v
+                }
+                BarGroup::Cpu => {
+                    let u = rec.f("cpu_pct");
+                    vec![
+                        label("CPU", ORANGE, verdict == Some("CPU bound")),
+                        piece(&num(u, 0), u.map_or(COMMENT, load_color), 5.0),
+                        piece("%", DIM, 1.0),
+                    ]
+                }
+                BarGroup::Mem => {
+                    let (vram, ram) = (rec.f("vram_used"), rec.f("ram_used"));
+                    match (cfg.show_vram, cfg.show_ram) {
+                        (true, true) => vec![
+                            label("MEM", BLUE, false),
+                            piece(&num(vram, 1), FG, 5.0),
+                            piece("/", DIM, 2.0),
+                            piece(&num(ram, 1), FG, 2.0),
+                            piece("GB", DIM, 2.0),
+                        ],
+                        (true, false) => vec![label("VRAM", BLUE, false), piece(&num(vram, 1), FG, 5.0), piece("GB", DIM, 2.0)],
+                        _ => vec![label("RAM", MAGENTA, false), piece(&num(ram, 1), FG, 5.0), piece("GB", DIM, 2.0)],
+                    }
+                }
+                BarGroup::Latency => {
+                    let total = match (rec.f("lat"), rec.f("to_screen")) {
+                        (Some(l), ts) => Some(l + ts.unwrap_or(0.0)),
+                        (None, ts) => ts,
+                    };
+                    vec![label("LAT", COMMENT, false), piece(&num(total, 1), FG, 5.0), piece("ms", DIM, 2.0)]
+                }
+            };
+            groups.push((template_w(group)?, pieces));
+        }
+    }
+
+    // Measure: each group is as wide as its text or its template, whichever is wider.
+    let font = |big: bool| if big { &g.f_head } else { &g.f_small };
+    let dot_w = p.width("·", &g.f_small)?;
+    let mut widths = Vec::with_capacity(groups.len());
+    for (template, pieces) in &groups {
+        let mut w = 0.0;
+        for pc in pieces {
+            w += pc.gap + p.width(&pc.text, font(pc.big))?;
+        }
+        widths.push(w.max(*template));
+    }
+    let w = widths.iter().sum::<f32>() + (groups.len() as f32 - 1.0) * (2.0 * BAR_SEP + dot_w) + 2.0 * BAR_PAD;
+
+    gfx.dc.BeginDraw();
+    gfx.dc.Clear(Some(&rgb(0, 0.0)));
+    p.rounded(rect(0.0, 0.0, w, h), h / 2.0, PANEL, cfg.opacity)?;
+    let mut x = BAR_PAD;
+    for (i, ((_, pieces), gw)) in groups.iter().zip(&widths).enumerate() {
+        if i > 0 {
+            p.text("·", &g.f_small, x + BAR_SEP, cy, COMMENT)?;
+            x += 2.0 * BAR_SEP + dot_w;
+        }
+        let mut px = x;
+        for pc in pieces {
+            px += pc.gap;
+            if pc.tint {
+                let lw = p.width(&pc.text, font(pc.big))?;
+                p.rounded(rect(px - 4.0, cy - 9.0, px + lw + 4.0, cy + 9.0), 4.0, pc.color, 0.25)?;
+            }
+            // The big number sits a touch higher so its baseline lines up with the small text.
+            let y = if pc.big { cy - 1.0 } else { cy };
+            px = p.text(&pc.text, font(pc.big), px, y, pc.color)?;
+        }
+        x += gw;
+    }
+    gfx.dc.EndDraw(None, None)?;
+    gfx.swapchain.Present(1, DXGI_PRESENT(0)).ok()?;
+    Ok(w)
+}
+
 /// The last 2 s of displayed frames as a smooth area graph that scrolls with the clock.
 ///
 /// Time is cut into fixed slices a few pixels wide, anchored to the clock rather than to the window, so a
@@ -1557,7 +1750,20 @@ unsafe fn frame_graph(p: &Painter, r: D2D_RECT_F, hist: &mut History) -> Result<
         .collect();
     // Points just outside the view keep the curve continuous at the edges; the clip hides them.
     p.gfx.dc.PushAxisAlignedClip(&r, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-    let result = p.curve(r, &pts, BLUE);
+    let mut result = p.curve(r, &pts, BLUE);
+    // Hitches: a frame over twice the typical time gets a red mark where it peaks (at the top edge
+    // when it runs past the scale).
+    if result.is_ok() {
+        for (pt, (_, v)) in pts.iter().zip(&slice_max) {
+            if *v > median * 2.0 {
+                let cy = pt.Y.max(r.top + 3.0);
+                result = p.rounded(rect(pt.X - 2.5, cy - 2.5, pt.X + 2.5, cy + 2.5), 2.5, RED, 1.0);
+                if result.is_err() {
+                    break;
+                }
+            }
+        }
+    }
     p.gfx.dc.PopAxisAlignedClip();
     result
 }
@@ -1828,18 +2034,17 @@ unsafe fn draw_latency(gfx: &Gfx, line: &str, hist: &mut History, w: f32, h: f32
         };
         p.rounded(rect(plot.left, plot.top, plot.right, plot.bottom), 4.0, tint.unwrap_or(SECTION), if tint.is_some() { 0.12 } else { 0.5 })?;
 
-        // Scale to the tallest part in view, eased so the graph does not jump.
-        let tallest = hist
-            .spans
-            .iter()
-            .flat_map(|s| [s.sim, s.submit, s.cpu, s.gpu, s.screen])
-            .flatten()
-            .fold(0.0f32, f32::max);
-        let target = (tallest * 1.2).max(1.0);
+        // Scale to the 95th percentile of the parts in view, eased so the graph does not jump: a
+        // single hitch would otherwise flatten everything for the 10 s it stays in view. Spikes above
+        // the top are cut off at it.
+        let mut values: Vec<f32> = hist.spans.iter().flat_map(|s| [s.sim, s.submit, s.cpu, s.gpu, s.screen]).flatten().collect();
+        values.sort_by(f32::total_cmp);
+        let p95 = values.get(values.len().saturating_sub(1) * 95 / 100).copied().unwrap_or(0.0);
+        let target = (p95 * 1.3).max(1.0);
         hist.spans_top = if hist.spans_top <= 0.0 { target } else { hist.spans_top + (target - hist.spans_top) * 0.15 };
         let top = hist.spans_top;
         let y = |v: f32| plot.bottom - (v / top).clamp(0.0, 1.0) * (plot.bottom - plot.top);
-        // GPU and CPU busy over the last second, drawn as bold levels.
+        // GPU and CPU busy over the last second, where the verdict tag sits.
         let recent = |get: fn(&Spans) -> Option<f32>| -> Option<f32> {
             let v: Vec<f32> = hist.spans.iter().rev().take(10).filter_map(get).collect();
             (!v.is_empty()).then(|| v.iter().sum::<f32>() / v.len() as f32)
@@ -1876,11 +2081,6 @@ unsafe fn draw_latency(gfx: &Gfx, line: &str, hist: &mut History, w: f32, h: f32
         let series = |get: fn(&Spans) -> Option<f32>| -> Vec<Vector2> {
             hist.spans.iter().enumerate().filter_map(|(i, s)| get(s).map(|v| pt(x(i), y(v)))).collect()
         };
-        for (level, color, _) in levels {
-            if let Some(v) = level {
-                p.gfx.dc.DrawLine(pt(plot.left, y(v)), pt(plot.right, y(v)), &p.brush(color, 0.85)?, 3.0, None);
-            }
-        }
         let mut legend: Vec<(&str, u32)> = Vec::new();
         for (name, color, get) in SPAN_SERIES {
             let pts = series(get);
@@ -1891,8 +2091,11 @@ unsafe fn draw_latency(gfx: &Gfx, line: &str, hist: &mut History, w: f32, h: f32
         }
         if let Some((label, cy, color)) = tag {
             let lw = p.width(label, &g.f_unit)?;
-            p.rounded(rect(PAD - 4.0, cy - 9.0, PAD + lw + 4.0, cy + 9.0), 4.0, color, 0.85)?;
-            p.text(label, &g.f_unit, PAD, cy, PANEL)?;
+            // An opaque chip tinted with the colour, the text in the colour (as in the header chips).
+            let chip = rect(PAD - 4.0, cy - 9.0, PAD + lw + 4.0, cy + 9.0);
+            p.rounded(chip, 4.0, PANEL, 1.0)?;
+            p.rounded(chip, 4.0, color, 0.3)?;
+            p.text(label, &g.f_unit, PAD, cy, color)?;
         }
 
         // Legend: only the parts this game reports (simulation and render submit need Reflex).
@@ -2236,107 +2439,6 @@ fn error_box(text: &str) {
     let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
     unsafe {
         MessageBoxW(None, PCWSTR(text.as_ptr()), w!("Kasumi"), MB_OK | MB_ICONERROR);
-    }
-}
-
-/// Set when the user picks Cancel (quit) in `ask_for_service`.
-static QUIT_CHOSEN: AtomicBool = AtomicBool::new(false);
-
-#[derive(PartialEq, Eq)]
-enum ServiceChoice {
-    /// The service is ready now: read frame data from it.
-    Use,
-    /// Run as administrator this time (or quit, if `QUIT_CHOSEN` is set).
-    NotNow,
-}
-
-/// Explains what the background service is and offers to install or update it.
-fn ask_for_service(readiness: kasumi::service::Readiness) -> ServiceChoice {
-    use kasumi::service::Readiness;
-    use windows::Win32::UI::WindowsAndMessaging::{IDCANCEL, IDYES, MB_ICONINFORMATION, MB_YESNOCANCEL};
-    let (situation, action) = match &readiness {
-        Readiness::Ready => return ServiceChoice::Use,
-        Readiness::NotInstalled => (
-            String::from(
-                "Kasumi reads frame timings with Windows event tracing, which needs admin rights. A small \
-                 background service can do the tracing instead, so the overlay itself runs without admin \
-                 (the same approach as Intel PresentMon). It only traces while the overlay is open.",
-            ),
-            "install the service",
-        ),
-        Readiness::Stopped => (String::from("The Kasumi background service is installed but not running."), "restart the service"),
-        Readiness::Outdated => (
-            String::from("The Kasumi background service is from a different build of the overlay."),
-            "update the service",
-        ),
-        Readiness::Broken(e) => (format!("The Kasumi background service is not answering ({e})."), "reinstall the service"),
-    };
-    let choice = message_box(
-        &format!(
-            "{situation}\n\nYes: {action}. Windows asks for admin once.\n\nNo: run as admin just this time.\n\nCancel: quit."
-        ),
-        MB_YESNOCANCEL | MB_ICONINFORMATION,
-    );
-    if choice == IDCANCEL {
-        QUIT_CHOSEN.store(true, Ordering::Relaxed);
-        return ServiceChoice::NotNow;
-    }
-    if choice != IDYES {
-        return ServiceChoice::NotNow;
-    }
-    match run_elevated_and_wait("--install-service") {
-        Ok(0) => match kasumi::service::readiness() {
-            Readiness::Ready => ServiceChoice::Use,
-            other => {
-                error_box(&format!("The service was installed but is not ready ({other:?}). Running as admin this time instead."));
-                ServiceChoice::NotNow
-            }
-        },
-        // The helper showed its own error, or the admin prompt was declined.
-        Ok(_) => ServiceChoice::NotNow,
-        Err(e) => {
-            error_box(&format!("The request for admin rights failed: {e}"));
-            QUIT_CHOSEN.store(true, Ordering::Relaxed);
-            ServiceChoice::NotNow
-        }
-    }
-}
-
-fn message_box(
-    text: &str,
-    style: windows::Win32::UI::WindowsAndMessaging::MESSAGEBOX_STYLE,
-) -> windows::Win32::UI::WindowsAndMessaging::MESSAGEBOX_RESULT {
-    use windows::Win32::UI::WindowsAndMessaging::MessageBoxW;
-    let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
-    unsafe { MessageBoxW(None, PCWSTR(text.as_ptr()), w!("Kasumi"), style) }
-}
-
-/// Runs this program with administrator rights (UAC prompt), waits for it and returns its exit code.
-fn run_elevated_and_wait(params: &str) -> Result<u32> {
-    use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
-    use windows::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
-    use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
-    let exe = std::env::current_exe().map_err(|e| windows::core::Error::new(windows::core::HRESULT(-1), e.to_string()))?;
-    let exe: Vec<u16> = exe.as_os_str().to_string_lossy().encode_utf16().chain([0]).collect();
-    let params: Vec<u16> = params.encode_utf16().chain([0]).collect();
-    let mut info = SHELLEXECUTEINFOW {
-        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_NOCLOSEPROCESS,
-        lpVerb: w!("runas"),
-        lpFile: PCWSTR(exe.as_ptr()),
-        lpParameters: PCWSTR(params.as_ptr()),
-        nShow: SW_HIDE.0,
-        ..Default::default()
-    };
-    unsafe {
-        ShellExecuteExW(&mut info)?;
-        WaitForSingleObject(info.hProcess, INFINITE);
-        let mut code = 1u32;
-        let got = GetExitCodeProcess(info.hProcess, &mut code);
-        let _ = CloseHandle(info.hProcess);
-        got?;
-        Ok(code)
     }
 }
 

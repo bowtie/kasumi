@@ -18,7 +18,10 @@ use gpui_component::{
     v_flex,
 };
 use gpui_platform::application;
-use crate::config::{Config, HotkeyAction, LATENCY_SIZE, PACING_SIZE, PANEL_RADIUS, PANEL_WIDTH, Preset};
+use crate::config::{
+    BAR_HEIGHT, BAR_PAD, BAR_SEP, BarGroup, Config, HotkeyAction, LATENCY_SIZE, PACING_SIZE, PANEL_RADIUS,
+    PANEL_WIDTH, PanelStyle,
+};
 
 // Window chrome: Tokyo Night.
 const BG_DEEP: u32 = 0x16161e;
@@ -53,7 +56,8 @@ const PANEL_MAGENTA: u32 = 0xbb9af7;
 const OPACITY_RANGE: (f32, f32) = (0.3, 1.0);
 const PREVIEW_W: f32 = PANEL_WIDTH;
 const TITLEBAR_H: f32 = 38.0;
-const INSPECTOR_W: f32 = 300.0;
+/// Width of the settings column (tabs on top, the open page below).
+const INSPECTOR_W: f32 = 340.0;
 /// Gap between the mock game screen and the stage edges.
 const STAGE_MARGIN: f32 = 28.0;
 /// Room under the stage for the hotkey line.
@@ -64,7 +68,27 @@ const SCREEN: (f32, f32) = (1600.0, 900.0);
 const WINDOW_SIZE: (f32, f32) = (1280.0, 780.0);
 const WINDOW_MIN_SIZE: (f32, f32) = (COMPACT_W, 600.0);
 /// Window width without the preview stage.
-const COMPACT_W: f32 = 340.0;
+const COMPACT_W: f32 = INSPECTOR_W + 1.0;
+
+/// The settings column's pages, picked with the tabs on top.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Page {
+    /// Show in game and the widgets, the selected one opened up with its options.
+    Widgets,
+    /// Opacity, hotkeys and app behaviour.
+    General,
+}
+
+impl Page {
+    const ALL: [Page; 2] = [Page::Widgets, Page::General];
+
+    fn tab(self) -> &'static str {
+        match self {
+            Page::Widgets => "Widgets",
+            Page::General => "General",
+        }
+    }
+}
 
 /// The overlay's parts that can be placed: the main panel and the two widgets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,9 +111,9 @@ impl Part {
 
     fn about(self) -> &'static str {
         match self {
-            Part::Panel => "fps, frame graph, GPU, CPU, memory",
+            Part::Panel => "fps, lows, GPU, CPU, memory",
             Part::Pacing => "session average, lows, variation",
-            Part::Latency => "where frame time goes, CPU vs GPU",
+            Part::Latency => "CPU and GPU time per frame",
         }
     }
 
@@ -136,7 +160,7 @@ impl Part {
     /// Size in 96-dpi units, as drawn in game.
     fn size(self, cfg: &Config) -> (f32, f32) {
         match self {
-            Part::Panel => (PANEL_WIDTH, cfg.panel_height()),
+            Part::Panel => cfg.panel_size(),
             Part::Pacing => PACING_SIZE,
             Part::Latency => LATENCY_SIZE,
         }
@@ -166,29 +190,8 @@ fn with_preview_scale<R>(k: f32, f: impl FnOnce() -> R) -> R {
     r
 }
 
-/// The nine panel positions, in reading order: (pos_x, pos_y, name).
-const POSITIONS: [(f32, f32, &str); 9] = [
-    (0.0, 0.0, "Top left"),
-    (0.5, 0.0, "Top"),
-    (1.0, 0.0, "Top right"),
-    (0.0, 0.5, "Left"),
-    (0.5, 0.5, "Center"),
-    (1.0, 0.5, "Right"),
-    (0.0, 1.0, "Bottom left"),
-    (0.5, 1.0, "Bottom"),
-    (1.0, 1.0, "Bottom right"),
-];
-
-fn position_name(x: f32, y: f32) -> &'static str {
-    POSITIONS
-        .iter()
-        .min_by(|a, b| {
-            let da = (a.0 - x).abs() + (a.1 - y).abs();
-            let db = (b.0 - x).abs() + (b.1 - y).abs();
-            da.total_cmp(&db)
-        })
-        .map_or("Top left", |p| p.2)
-}
+/// The nine spots, in reading order: (pos_x, pos_y).
+const POSITIONS: [(f32, f32); 9] = [(0.0, 0.0), (0.5, 0.0), (1.0, 0.0), (0.0, 0.5), (0.5, 0.5), (1.0, 0.5), (0.0, 1.0), (0.5, 1.0), (1.0, 1.0)];
 
 /// A widget being dragged on the stage: which, and where the pointer holds it (window pixels from
 /// the widget's top-left).
@@ -233,6 +236,8 @@ struct Settings {
     path: std::path::PathBuf,
     /// The part whose spot and sections the inspector shows.
     selected: Part,
+    /// The settings page shown beside the sidebar.
+    page: Page,
     drag: Option<Drag>,
     /// The mock screen as last drawn, for turning pointer positions into spots.
     screen: ScreenRect,
@@ -293,6 +298,7 @@ impl Settings {
             cfg,
             path: Config::path(),
             selected: Part::Panel,
+            page: Page::Widgets,
             drag: None,
             screen: ScreenRect::default(),
             error: None,
@@ -308,7 +314,7 @@ impl Settings {
     }
 
     fn save(&mut self) {
-        self.error = self.cfg.save_to(&self.path).err().map(|e| format!("Could not save settings: {e}"));
+        self.error = self.cfg.save_to(&self.path).err().map(|e| format!("Couldn't save settings: {e}"));
     }
 
     fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -737,16 +743,18 @@ fn preview_panel(cfg: &Config) -> Div {
         ));
     }
 
-    el.push(
-        div()
-            .absolute()
-            .left(sp(14.0))
-            .right(sp(14.0))
-            .top(sp(divider_y))
-            .h(sp(1.0))
-            .bg(rgb(PANEL_BORDER))
-            .into_any_element(),
-    );
+    if row_count > 0 || footer_shown {
+        el.push(
+            div()
+                .absolute()
+                .left(sp(14.0))
+                .right(sp(14.0))
+                .top(sp(divider_y))
+                .h(sp(1.0))
+                .bg(rgb(PANEL_BORDER))
+                .into_any_element(),
+        );
+    }
 
     // Hardware rows.
     let verdict = "CPU bound";
@@ -1055,10 +1063,11 @@ fn preview_latency(cfg: &Config) -> Div {
             .flex()
             .items_center()
             .rounded(sp(4.0))
-            .bg(rgb(PANEL_ORANGE).opacity(0.85))
+            .bg(rgb(PANEL_BG))
+            .child(div().absolute().inset_0().rounded(sp(4.0)).bg(rgb(PANEL_ORANGE).opacity(0.3)))
             .text_size(sp(12.0))
             .font_weight(medium)
-            .text_color(rgb(PANEL_BG))
+            .text_color(rgb(PANEL_ORANGE))
             .child("CPU bound")
             .into_any_element(),
     );
@@ -1128,6 +1137,62 @@ fn preview_latency(cfg: &Config) -> Div {
             .into_any_element(),
     );
     widget_shell(cfg, (w, h), "", None, el)
+}
+
+/// The Bar style as drawn in game (see `draw_bar` in src/main.rs), with sample data.
+fn preview_bar(cfg: &Config) -> Div {
+    let opacity = cfg.opacity.clamp(OPACITY_RANGE.0, OPACITY_RANGE.1);
+    // (text, colour, big, space before, tinted)
+    type P = (&'static str, u32, bool, f32, bool);
+    let piece = |t: &'static str, c: u32, gap: f32| -> P { (t, c, false, gap, false) };
+    let groups = cfg.bar_groups();
+    let mut row = h_flex().h(sp(BAR_HEIGHT)).px(sp(BAR_PAD)).items_center();
+    for (i, group) in groups.iter().enumerate() {
+        if i > 0 {
+            row = row.child(div().mx(sp(BAR_SEP)).text_size(sp(12.0)).text_color(rgb(PANEL_MUTED)).child("·"));
+        }
+        let pieces: Vec<P> = match group {
+            BarGroup::Fps => vec![("142", PANEL_OK, true, 0.0, false), piece("fps", PANEL_DIM, 3.0), piece("7.0", PANEL_TEXT, 8.0), piece("ms", PANEL_DIM, 2.0)],
+            BarGroup::Lows => vec![piece("1%", PANEL_DIM, 0.0), piece("98", PANEL_TEXT, 4.0), piece("0.1%", PANEL_DIM, 8.0), piece("61", PANEL_TEXT, 4.0)],
+            BarGroup::FrameGen => vec![piece("FG 2.0×", PANEL_MAGENTA, 0.0)],
+            BarGroup::Gpu => vec![
+                piece("GPU", PANEL_TEAL, 0.0),
+                piece("87", load_color(87.0), 5.0),
+                piece("%", PANEL_DIM, 1.0),
+                piece("67", PANEL_TEXT, 6.0),
+                piece("°C", PANEL_DIM, 1.0),
+            ],
+            BarGroup::Cpu => vec![
+                ("CPU", PANEL_ORANGE, false, 0.0, cfg.show_verdict),
+                piece("64", load_color(64.0), 5.0),
+                piece("%", PANEL_DIM, 1.0),
+            ],
+            BarGroup::Mem => match (cfg.show_vram, cfg.show_ram) {
+                (true, true) => vec![
+                    piece("MEM", PANEL_ACCENT, 0.0),
+                    piece("8.6", PANEL_TEXT, 5.0),
+                    piece("/", PANEL_DIM, 2.0),
+                    piece("14.2", PANEL_TEXT, 2.0),
+                    piece("GB", PANEL_DIM, 2.0),
+                ],
+                (true, false) => vec![piece("VRAM", PANEL_ACCENT, 0.0), piece("8.6", PANEL_TEXT, 5.0), piece("GB", PANEL_DIM, 2.0)],
+                _ => vec![piece("RAM", PANEL_MAGENTA, 0.0), piece("14.2", PANEL_TEXT, 5.0), piece("GB", PANEL_DIM, 2.0)],
+            },
+            BarGroup::Latency => vec![piece("LAT", PANEL_MUTED, 0.0), piece("12.3", PANEL_TEXT, 5.0), piece("ms", PANEL_DIM, 2.0)],
+        };
+        let mut g = h_flex().min_w(sp(group.estimate(cfg))).items_center();
+        for (t, c, big, gap, tint) in pieces {
+            let text = div()
+                .ml(sp(gap))
+                .text_size(sp(if big { 17.0 } else { 12.0 }))
+                .font_weight(if big { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                .text_color(rgb(c))
+                .child(t);
+            g = g.child(if tint { text.px(sp(3.0)).rounded(sp(4.0)).bg(rgb(c).opacity(0.25)) } else { text });
+        }
+        row = row.child(g);
+    }
+    row.rounded(sp(BAR_HEIGHT / 2.0)).bg(rgb(PANEL_BG).opacity(opacity)).shadow_lg().font_family("Maple Mono NF")
 }
 
 /// A faint dot grid for the stage background.
@@ -1244,7 +1309,8 @@ impl Settings {
         let mut order: Vec<Part> = Part::ALL.into_iter().filter(|&p| p != self.selected).collect();
         order.push(self.selected);
         let mut parts: Vec<gpui::AnyElement> = Vec::new();
-        for part in order.into_iter().filter(|p| p.shown(&cfg)) {
+        // Switched-off widgets stay on the stage, faded, so they can still be clicked and placed.
+        for part in order {
             let (w, h) = part.size(&cfg);
             let dragged = self.drag.as_ref().filter(|d| d.part == part);
             if let Some(d) = dragged {
@@ -1272,11 +1338,14 @@ impl Settings {
                 None => screen.part_origin(part, &cfg),
             };
             let preview = with_preview_scale(k, || match part {
-                Part::Panel => preview_panel(&cfg),
+                Part::Panel => match cfg.style {
+                    PanelStyle::Card => preview_panel(&cfg),
+                    PanelStyle::Bar => preview_bar(&cfg),
+                },
                 Part::Pacing => preview_pacing(&cfg),
                 Part::Latency => preview_latency(&cfg),
             });
-            let selected = self.selected == part;
+            let selected = self.page == Page::Widgets && self.selected == part;
             parts.push(
                 div()
                     .id(("part", part as usize))
@@ -1284,8 +1353,8 @@ impl Settings {
                     .left(px(ox))
                     .top(px(oy - TITLEBAR_H))
                     .cursor_grab()
-                    // Off: everything stays where it would be, faded.
-                    .opacity(if cfg.enabled { 1.0 } else { 0.35 })
+                    // Off (the overlay or this widget): it stays where it would be, faded.
+                    .opacity(if cfg.enabled && part.shown(&cfg) { 1.0 } else { 0.3 })
                     .child(preview)
                     .child(
                         div()
@@ -1304,6 +1373,7 @@ impl Settings {
                             let o = this.screen.part_origin(part, &this.cfg);
                             let at = (ev.position.x.as_f32(), ev.position.y.as_f32());
                             this.selected = part;
+                            this.page = Page::Widgets;
                             this.drag = Some(Drag { part, grab: (at.0 - o.0, at.1 - o.1), at });
                             cx.stop_propagation();
                             cx.notify();
@@ -1312,7 +1382,6 @@ impl Settings {
                     .into_any_element(),
             );
         }
-        let empty = parts.is_empty();
 
         div()
             .id("stage")
@@ -1333,14 +1402,7 @@ impl Settings {
                     .rounded(px(10.0))
                     .bg(rgb(BG_DEEP))
                     .border_1()
-                    .border_color(rgb(LINE))
-                    .when(empty, |d| {
-                        d.flex()
-                            .items_center()
-                            .justify_center()
-                            .text_color(rgb(MUTED))
-                            .child("Nothing is shown: switch on a widget on the right")
-                    }),
+                    .border_color(rgb(LINE)),
             )
             .children(parts)
             .on_mouse_move(cx.listener(|this: &mut Settings, ev: &MouseMoveEvent, _, cx| {
@@ -1362,7 +1424,7 @@ impl Settings {
                     .gap(px(8.0))
                     .text_size(px(12.0))
                     .text_color(rgb(MUTED))
-                    .child("Drag a widget to move it")
+                    .child("Click a widget to edit it, drag to move it")
                     .child(div().flex_1())
                     .child(
                         div()
@@ -1376,7 +1438,7 @@ impl Settings {
                             .text_color(rgb(TEXT_2))
                             .child(if cfg.hotkeys.toggle.is_empty() { "no key".to_string() } else { cfg.hotkeys.toggle.clone() }),
                     )
-                    .child("shows or hides the overlay in game"),
+                    .child("shows or hides the overlay"),
             )
     }
 
@@ -1448,40 +1510,46 @@ impl Render for Settings {
 
         // On / off: the same switch as the show/hide hotkey.
         let enabled = cfg.enabled;
-        let shown_row = h_flex()
-            .id("enabled")
-            .flex_none()
-            .px(px(16.0))
-            .py(px(12.0))
-            .gap(px(12.0))
-            .items_center()
-            .border_b_1()
-            .border_color(rgb(LINE_SOFT))
-            .cursor_pointer()
-            .hover(|s| s.bg(rgb(SURFACE).opacity(0.5)))
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Show in game"))
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(rgb(MUTED))
-                            .child(if enabled { "On while a game is in front" } else { "Off: the overlay stays hidden" }),
-                    ),
-            )
-            .child(switch(enabled))
+        let shown_row = card_row(
+            "enabled",
+            "Show in game",
+            if enabled { "Shows while a game is on screen" } else { "The overlay stays hidden" },
+            switch(enabled),
+        )
             .on_click(cx.listener(|this: &mut Settings, _: &ClickEvent, _, cx| {
                 this.cfg.enabled = !this.cfg.enabled;
                 this.save();
                 cx.notify();
             }));
 
-        // Presets: ready-made sets of widgets and sections.
-        let current = cfg.preset();
-        let preset_buttons = h_flex().gap(px(6.0)).children(Preset::ALL.into_iter().enumerate().map(|(i, preset)| {
-            let active = current == Some(preset);
+        // What the close button does: quit Kasumi, or leave the overlay running in the tray.
+        let quits = cfg.quits_on_close();
+        let forced = cfg!(debug_assertions);
+        let close_row = card_row(
+            "close-quits",
+            "Quit on close",
+            if forced {
+                "Closing this window also quits the overlay. Always on in debug builds."
+            } else if quits {
+                "Closing this window also quits the overlay"
+            } else {
+                "The overlay keeps running in the tray"
+            },
+            switch(quits).when(forced, |d| d.opacity(0.5)),
+        )
+        .when(forced, |d| d.cursor_default())
+            .when(!forced, |d| {
+                d.on_click(cx.listener(|this: &mut Settings, _: &ClickEvent, _, cx| {
+                    this.cfg.close_quits = !this.cfg.close_quits;
+                    this.save();
+                    cx.notify();
+                }))
+            });
+
+        // Presets: how the stats panel looks. The widgets and the section switches stay as they are.
+        let current = cfg.style;
+        let preset_buttons = h_flex().gap(px(6.0)).children(PanelStyle::ALL.into_iter().enumerate().map(|(i, style)| {
+            let active = current == style;
             div()
                 .id(("preset", i))
                 .flex_1()
@@ -1494,68 +1562,22 @@ impl Render for Settings {
                 .text_size(px(12.5))
                 .when(active, |d| d.bg(rgb(ACCENT)).text_color(rgb(BG_DEEP)).font_weight(FontWeight::SEMIBOLD))
                 .when(!active, |d| d.bg(rgb(SURFACE)).text_color(rgb(TEXT_2)).hover(|s| s.bg(rgb(LINE))))
-                .child(preset.name())
+                .child(style.name())
                 .on_click(cx.listener(move |this: &mut Settings, _: &ClickEvent, _, cx| {
-                    this.cfg.apply_preset(preset);
+                    this.cfg.style = style;
+                    this.selected = Part::Panel;
                     this.save();
                     cx.notify();
                 }))
         }));
         let preset_note = match current {
-            Some(Preset::Minimal) => "The panel with fps, frame time and lows",
-            Some(Preset::Standard) => "The full stats panel",
-            Some(Preset::Full) => "The stats panel, frame pacing and latency",
-            None => "Your own mix",
+            PanelStyle::Bar => "One line with fps and your chosen sections",
+            PanelStyle::Card => "The full panel with the frame graph",
         };
         let presets = v_flex()
-            .gap(px(8.0))
+            .gap(px(6.0))
             .child(preset_buttons)
             .child(div().text_size(px(12.0)).text_color(rgb(MUTED)).child(preset_note));
-
-        // Widgets: what shows in game. Click one to edit it.
-        let widget_rows = v_flex().gap(px(2.0)).children(Part::ALL.into_iter().enumerate().map(|(i, part)| {
-            let on = part.shown(&cfg);
-            let is_selected = selected == part;
-            h_flex()
-                .id(("part-row", i))
-                .px(px(10.0))
-                .py(px(8.0))
-                .gap(px(10.0))
-                .items_center()
-                .rounded(px(8.0))
-                .cursor_pointer()
-                .when(is_selected, |d| d.bg(rgb(SURFACE)))
-                .when(!is_selected, |d| d.hover(|s| s.bg(rgb(SURFACE).opacity(0.5))))
-                .child(div().w(px(3.0)).h(px(28.0)).rounded(px(2.0)).bg(rgb(if on { part.color() } else { LINE })))
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .child(
-                            div()
-                                .text_color(rgb(if on { TEXT } else { MUTED }))
-                                .when(is_selected, |d| d.font_weight(FontWeight::SEMIBOLD))
-                                .child(part.name()),
-                        )
-                        .child(div().text_size(px(12.0)).text_color(rgb(MUTED)).child(part.about())),
-                )
-                .child(
-                    div()
-                        .id(("part-switch", i))
-                        .child(switch(on))
-                        .on_click(cx.listener(move |this: &mut Settings, _: &ClickEvent, _, cx| {
-                            part.toggle(&mut this.cfg);
-                            this.selected = part;
-                            this.save();
-                            cx.stop_propagation();
-                            cx.notify();
-                        })),
-                )
-                .on_click(cx.listener(move |this: &mut Settings, _: &ClickEvent, _, cx| {
-                    this.selected = part;
-                    cx.notify();
-                }))
-        }));
 
         // Look: opacity, shared by every widget.
         let opacity_row = h_flex()
@@ -1582,12 +1604,12 @@ impl Render for Settings {
         // The selected widget: its spot (a 3x3 grid of the nine spots), and for the panel its sections.
         let (spot_x, spot_y) = selected.spot(&cfg);
         let mut cells: Vec<gpui::AnyElement> = Vec::with_capacity(9);
-        for (i, &(x, y, _)) in POSITIONS.iter().enumerate() {
+        for (i, &(x, y)) in POSITIONS.iter().enumerate() {
             let here = (spot_x - x).abs() < 0.01 && (spot_y - y).abs() < 0.01;
             cells.push(
                 div()
                     .id(("position", i))
-                    .w(px(22.0))
+                    .w(px(14.0))
                     .h(px(14.0))
                     .rounded(px(3.0))
                     .cursor_pointer()
@@ -1602,52 +1624,18 @@ impl Render for Settings {
             );
         }
         let mut cells = cells.into_iter();
-        let grid = v_flex()
-            .p(px(4.0))
-            .gap(px(3.0))
-            .rounded(px(7.0))
+        // The nine spots as small squares on a screen outline the width of the card: in its corners,
+        // along its edges and in the middle, where the widget would sit.
+        let position_row = v_flex()
+            .w_full()
+            .h(px(84.0))
+            .p(px(5.0))
+            .justify_between()
+            .rounded(px(6.0))
             .bg(rgb(BG_DEEP))
             .border_1()
             .border_color(rgb(LINE))
-            .children((0..3).map(|_| h_flex().gap(px(3.0)).children(cells.by_ref().take(3))));
-        let position_row = h_flex()
-            .items_center()
-            .gap(px(10.0))
-            .child(div().w(px(64.0)).flex_none().text_color(rgb(TEXT_2)).child("Spot"))
-            .child(grid)
-            .child(div().text_size(px(12.0)).text_color(rgb(MUTED)).child(position_name(spot_x, spot_y)));
-
-        let mut selected_content = v_flex().gap(px(12.0)).child(position_row);
-        if selected == Part::Panel {
-            selected_content = selected_content.child(section_toggles(&cfg, cx));
-        }
-
-        let footer = h_flex()
-            .flex_none()
-            .px(px(16.0))
-            .py(px(10.0))
-            .gap(px(10.0))
-            .items_center()
-            .border_t_1()
-            .border_color(rgb(LINE_SOFT))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .text_size(px(12.0))
-                    .text_color(rgb(DANGER))
-                    .children(self.error.clone()),
-            )
-            .child(
-                div()
-                    .id("reset")
-                    .text_size(px(12.0))
-                    .text_color(rgb(MUTED))
-                    .cursor_pointer()
-                    .hover(|s| s.text_color(rgb(TEXT)))
-                    .child("Reset to defaults")
-                    .on_click(cx.listener(|this: &mut Settings, _: &ClickEvent, window, cx| this.reset(window, cx))),
-            );
+            .children((0..3).map(|_| h_flex().w_full().justify_between().children(cells.by_ref().take(3))));
 
         // Hotkeys: click a key, then press the new combination.
         let recording = self.recording;
@@ -1698,7 +1686,7 @@ impl Render for Settings {
                     )
             }))
             .child(div().pt(px(4.0)).text_size(px(12.0)).text_color(rgb(MUTED)).child(if recording.is_some() {
-                "Esc cancels, Backspace removes the key"
+                "Esc cancels, Backspace clears the key"
             } else {
                 "Click a key to change it"
             }));
@@ -1724,28 +1712,153 @@ impl Render for Settings {
                 this.set_compact(!compact, window, cx);
             }));
 
+        // Tabs across the top, underlined when open.
+        let page = self.page;
+        let nav = h_flex()
+            .flex_none()
+            .h(px(40.0))
+            .px(px(12.0))
+            .gap(px(18.0))
+            .border_b_1()
+            .border_color(rgb(LINE_SOFT))
+            .children(Page::ALL.into_iter().enumerate().map(|(i, p)| {
+                let active = p == page;
+                div()
+                    .id(("tab", i))
+                    .h_full()
+                    .px(px(4.0))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .border_b_2()
+                    .border_color(if active { rgb(ACCENT) } else { rgb(ACCENT).opacity(0.0) })
+                    .text_size(px(13.0))
+                    .when(active, |d| d.text_color(rgb(TEXT)).font_weight(FontWeight::SEMIBOLD))
+                    .when(!active, |d| d.text_color(rgb(MUTED)).hover(|s| s.text_color(rgb(TEXT_2))))
+                    .child(p.tab())
+                    .on_click(cx.listener(move |this: &mut Settings, _: &ClickEvent, _, cx| {
+                        this.page = p;
+                        this.recording = None;
+                        cx.notify();
+                    }))
+            }));
+
+        // The widgets as cards: a header with the switch, and the selected one opened up with its
+        // options (style, spot, sections). Click a header, or the widget on the stage, to open it.
+        let mut options = Some((presets, position_row));
+        let mut cards: Vec<gpui::AnyElement> = Vec::new();
+        for (i, part) in Part::ALL.into_iter().enumerate() {
+            let on = part.shown(&cfg);
+            // With the preview showing, widgets are placed by dragging them on the stage, so only the
+            // stats panel has options to open; without it the spot picker is there too.
+            let open = selected == part && (part == Part::Panel || !show_stage);
+            let header = h_flex()
+                .id(("part-row", i))
+                .px(px(12.0))
+                .py(px(10.0))
+                .gap(px(12.0))
+                .items_center()
+                .cursor_pointer()
+                .child(div().w(px(3.0)).h(px(28.0)).rounded(px(2.0)).bg(rgb(if on { part.color() } else { LINE })))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(div().font_weight(FontWeight::MEDIUM).text_color(rgb(if on { TEXT } else { MUTED })).child(part.name()))
+                        .child(div().text_size(px(12.0)).text_color(rgb(MUTED)).child(part.about())),
+                )
+                .child(
+                    div()
+                        .id(("part-switch", i))
+                        .child(switch(on))
+                        .on_click(cx.listener(move |this: &mut Settings, _: &ClickEvent, _, cx| {
+                            part.toggle(&mut this.cfg);
+                            this.selected = part;
+                            this.save();
+                            cx.stop_propagation();
+                            cx.notify();
+                        })),
+                )
+                .on_click(cx.listener(move |this: &mut Settings, _: &ClickEvent, _, cx| {
+                    this.selected = part;
+                    cx.notify();
+                }));
+            let mut card = v_flex()
+                .rounded(px(8.0))
+                .bg(rgb(SURFACE).opacity(if open { 0.9 } else { 0.5 }))
+                .when(open, |d| d.border_1().border_color(rgb(LINE)))
+                .child(header);
+            if open {
+                let (presets, position_row) = options.take().expect("one card is open");
+                let mut body = v_flex().px(px(12.0)).pt(px(4.0)).pb(px(12.0)).gap(px(14.0)).border_t_1().border_color(rgb(LINE_SOFT));
+                if part == Part::Panel {
+                    body = body.child(group("Style", presets));
+                }
+                if !show_stage {
+                    body = body.child(group("Spot", position_row));
+                }
+                if part == Part::Panel {
+                    body = body.child(group("Sections", section_toggles(&cfg, cx)));
+                }
+                card = card.child(body.mt(px(4.0)).pt(px(12.0)));
+            }
+            cards.push(card.into_any_element());
+        }
+
+        let reset_row = h_flex()
+            .gap(px(12.0))
+            .items_center()
+            .child(div().flex_1().min_w(px(0.0)).text_size(px(12.0)).text_color(rgb(MUTED)).child("Restore every setting and hotkey to its default"))
+            .child(
+                div()
+                    .id("reset")
+                    .flex_none()
+                    .px(px(12.0))
+                    .h(px(28.0))
+                    .flex()
+                    .items_center()
+                    .rounded(px(6.0))
+                    .bg(rgb(SURFACE))
+                    .text_size(px(12.5))
+                    .text_color(rgb(TEXT_2))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(LINE)).text_color(rgb(TEXT)))
+                    .child("Reset")
+                    .on_click(cx.listener(|this: &mut Settings, _: &ClickEvent, window, cx| this.reset(window, cx))),
+            );
+        let body = match page {
+            Page::Widgets => v_flex().gap(px(8.0)).child(shown_row).children(cards),
+            Page::General => v_flex()
+                .gap(px(22.0))
+                .child(group("Look", opacity_row))
+                .child(group("Hotkeys", hotkey_rows))
+                .child(group("App", close_row))
+                .child(group("Reset", reset_row)),
+        };
+        let page_view = v_flex()
+            .flex_1()
+            .min_w(px(0.0))
+            .h_full()
+            .child(nav)
+            .child(v_flex().id("page").flex_1().min_h(px(0.0)).overflow_y_scroll().px(px(16.0)).py(px(16.0)).child(body))
+            .children(self.error.clone().map(|e| {
+                div()
+                    .flex_none()
+                    .px(px(18.0))
+                    .py(px(8.0))
+                    .border_t_1()
+                    .border_color(rgb(LINE_SOFT))
+                    .text_size(px(12.0))
+                    .text_color(rgb(DANGER))
+                    .child(e)
+            }));
+
         let inspector = v_flex()
             .when(show_stage, |d| d.w(px(INSPECTOR_W)).flex_none().border_l_1().border_color(rgb(LINE_SOFT)))
             .when(!show_stage, |d| d.flex_1().min_w(px(0.0)))
             .h_full()
             .bg(rgb(BG))
-            .child(shown_row)
-            .child(
-                v_flex()
-                    .id("inspector")
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .overflow_y_scroll()
-                    .px(px(16.0))
-                    .py(px(16.0))
-                    .gap(px(20.0))
-                    .child(group("Preset", presets))
-                    .child(group("Widgets", widget_rows))
-                    .child(group("Look", opacity_row))
-                    .child(group("Hotkeys", hotkey_rows))
-                    .child(group(selected.name(), selected_content)),
-            )
-            .child(footer);
+            .child(page_view);
 
         v_flex()
             .size_full()
@@ -1760,7 +1873,11 @@ impl Render for Settings {
     }
 }
 
-/// The panel's sections, two to a row, each with an eye to show or hide it.
+/// Width of one section switch: half the inside of a widget card (column, page and card padding
+/// off, and the gap between the two).
+const SECTION_W: f32 = (INSPECTOR_W - 2.0 * 16.0 - 2.0 * 12.0 - 6.0) / 2.0;
+
+/// The panel's sections, two to a row, each with the same switch as the widgets.
 fn section_toggles(cfg: &Config, cx: &mut Context<Settings>) -> Div {
     type Toggle = fn(&mut Config);
     let sections: [(&str, u32, bool, Toggle); 9] = [
@@ -1774,37 +1891,27 @@ fn section_toggles(cfg: &Config, cx: &mut Context<Settings>) -> Div {
         ("Latency", PANEL_MUTED, cfg.show_latency, |c| c.show_latency = !c.show_latency),
         ("Verdict", PANEL_ORANGE, cfg.show_verdict, |c| c.show_verdict = !c.show_verdict),
     ];
-    let mut items: Vec<gpui::AnyElement> = Vec::with_capacity(sections.len());
+    let mut items: Vec<gpui::AnyElement> = Vec::new();
     for (i, (name, hex, on, toggle)) in sections.into_iter().enumerate() {
+        // The Bar has no frame graph.
+        if name == "Graph" && cfg.style == PanelStyle::Bar {
+            continue;
+        }
         items.push(
             h_flex()
                 .id(("section", i))
-                .flex_1()
-                .min_w(px(0.0))
-                .h(px(30.0))
+                .w(px(SECTION_W))
+                .flex_none()
+                .h(px(28.0))
                 .px(px(8.0))
                 .gap(px(8.0))
                 .items_center()
                 .rounded(px(6.0))
                 .cursor_pointer()
                 .hover(|s| s.bg(rgb(SURFACE)))
-                .child(div().w(px(3.0)).h(px(12.0)).rounded(px(2.0)).bg(rgb(if on { hex } else { LINE })))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .text_size(px(12.5))
-                        .text_color(rgb(if on { TEXT_2 } else { FAINT }))
-                        .child(name),
-                )
-                .child(
-                    div()
-                        .font_family("Segoe MDL2 Assets")
-                        .text_size(px(12.0))
-                        .text_color(rgb(if on { MUTED } else { FAINT }))
-                        // View / Hide
-                        .child(if on { "\u{E890}" } else { "\u{ED1A}" }),
-                )
+                .child(div().w(px(3.0)).h(px(14.0)).rounded(px(2.0)).bg(rgb(if on { hex } else { LINE })))
+                .child(div().flex_1().min_w(px(0.0)).text_size(px(12.5)).text_color(rgb(if on { TEXT_2 } else { FAINT })).child(name))
+                .child(switch(on))
                 .on_click(cx.listener(move |this: &mut Settings, _: &ClickEvent, _, cx| {
                     toggle(&mut this.cfg);
                     this.save();
@@ -1816,16 +1923,20 @@ fn section_toggles(cfg: &Config, cx: &mut Context<Settings>) -> Div {
     let mut items = items.into_iter();
     let mut rows: Vec<Div> = Vec::new();
     while let Some(first) = items.next() {
-        let second = items.next().unwrap_or_else(|| div().flex_1().into_any_element());
-        rows.push(h_flex().gap(px(6.0)).child(first).child(second));
+        let second = items.next().unwrap_or_else(|| div().w(px(SECTION_W)).into_any_element());
+        rows.push(h_flex().w_full().gap(px(6.0)).child(first).child(second));
     }
-    v_flex()
-        .gap(px(2.0))
-        .child(div().text_size(px(12.0)).text_color(rgb(MUTED)).mb(px(4.0)).child("Sections"))
-        .children(rows)
+    v_flex().gap(px(2.0)).children(rows)
 }
 
 pub fn run() {
+    // `kasumi.exe --quit` closes the settings window too.
+    if let Some(quit) = crate::quit::QuitSignal::listen() {
+        std::thread::spawn(move || {
+            quit.wait();
+            std::process::exit(0);
+        });
+    }
     application()
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(|cx: &mut App| {
@@ -1847,6 +1958,13 @@ pub fn run() {
                     ..Default::default()
                 },
                 |window, cx| {
+                    // Closing quits the overlay too when the config says so (always in debug builds).
+                    window.on_window_should_close(cx, |_, _| {
+                        if Config::load().quits_on_close() {
+                            crate::quit::ask_all();
+                        }
+                        true
+                    });
                     let view = cx.new(Settings::new);
                     cx.new(|cx| Root::new(view, window, cx))
                 },
@@ -1854,4 +1972,27 @@ pub fn run() {
             .detach_and_log_err(cx);
             cx.activate(true);
         });
+}
+
+/// A row in a soft card: a title and a note on the left, a control on the right. The whole row
+/// is the click target.
+fn card_row(id: impl Into<gpui::ElementId>, title: &'static str, note: &'static str, control: impl IntoElement) -> gpui::Stateful<Div> {
+    h_flex()
+        .id(id)
+        .px(px(12.0))
+        .py(px(10.0))
+        .gap(px(12.0))
+        .items_center()
+        .rounded(px(8.0))
+        .bg(rgb(SURFACE).opacity(0.6))
+        .cursor_pointer()
+        .hover(|s| s.bg(rgb(SURFACE)))
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w(px(0.0))
+                .child(div().font_weight(FontWeight::MEDIUM).child(title))
+                .child(div().text_size(px(12.0)).text_color(rgb(MUTED)).child(note)),
+        )
+        .child(control)
 }

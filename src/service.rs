@@ -1,9 +1,10 @@
 //! Background service that runs the event tracing, so the overlay itself needs no administrator
-//! rights. The same design as Intel PresentMon's shared service: installed once (one UAC prompt),
-//! runs as LocalSystem, starts with Windows.
+//! rights. Meant for an installed copy of Kasumi (an installer runs `--install-service` once, with
+//! one UAC prompt); a portable or development copy runs as administrator instead and does not use
+//! it. Like Intel PresentMon's shared service it runs as LocalSystem from Program Files.
 //!
-//! - The service only traces while a client is connected; 30 s after the last one leaves it stops
-//!   the tracing session and idles.
+//! - It starts on demand, not with Windows: the overlay starts it when it opens (users signed in
+//!   at this PC may start it, nothing more), and it stops itself 30 s after the last client leaves.
 //! - Clients talk to it over the named pipe `\\.\pipe\Kasumi`: one JSON request per line
 //!   (`{"v":1,"pid":1234}`), one JSON reply per line (that process's `Stats`, or an error). Nothing
 //!   else is accepted: no raw events, no commands.
@@ -53,6 +54,11 @@ const INSTALL_EXE: &str = "kasumi-service.exe";
 /// Bump when `Request`, `Reply` or `Stats` change shape.
 const PROTOCOL: u32 = 2;
 const IDLE_STOP: Duration = Duration::from_secs(30);
+/// The service's access: the defaults (SYSTEM and Administrators manage it, users signed in at this
+/// PC and services may query it), plus start (RP) for users signed in at this PC, so the overlay can
+/// start it without admin rights. Stopping and changing it stay with administrators.
+const SERVICE_SDDL: &str =
+    "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWRPLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)";
 /// Longest request line accepted; a request is about 25 bytes.
 const MAX_REQUEST: u64 = 256;
 const MAX_CLIENTS: u32 = 8;
@@ -121,16 +127,24 @@ struct Shared {
     idle_since: Option<Instant>,
 }
 
-fn serve_pipe(stop: &AtomicBool) {
-    let shared = Arc::new(Mutex::new(Shared::default()));
+fn serve_pipe(stop: &Arc<AtomicBool>) {
+    // Started on demand: when no client comes, or 30 s after the last one leaves, stop the tracing
+    // and the service.
+    let shared = Arc::new(Mutex::new(Shared { idle_since: Some(Instant::now()), ..Shared::default() }));
     {
         let shared = shared.clone();
+        let stop = stop.clone();
         std::thread::spawn(move || {
             loop {
                 std::thread::sleep(Duration::from_secs(5));
                 let mut s = shared.lock().unwrap();
-                if s.clients == 0 && s.collector.is_some() && s.idle_since.is_some_and(|t| t.elapsed() > IDLE_STOP) {
+                if s.clients == 0 && s.idle_since.is_some_and(|t| t.elapsed() > IDLE_STOP) {
                     s.collector = None;
+                    stop.store(true, Ordering::SeqCst);
+                    drop(s);
+                    // The accept loop waits for a client: be one, so it sees the flag.
+                    let _ = std::fs::OpenOptions::new().read(true).write(true).open(PIPE);
+                    return;
                 }
             }
         });
@@ -357,8 +371,8 @@ fn install_path() -> Result<PathBuf, String> {
     Ok(PathBuf::from(dir).join(INSTALL_DIR).join(INSTALL_EXE))
 }
 
-/// Copies this program to Program Files and registers it as an automatic LocalSystem service, or
-/// updates the copy and settings if it is already installed. Then starts it.
+/// Copies this program to Program Files and registers it as an on-demand LocalSystem service that
+/// users signed in at this PC may start, or updates the copy and settings if it is already installed.
 pub fn install() -> Result<(), String> {
     let path = install_path()?;
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE)
@@ -367,7 +381,7 @@ pub fn install() -> Result<(), String> {
         name: OsString::from(SERVICE_NAME),
         display_name: OsString::from(DISPLAY_NAME),
         service_type: ServiceType::OWN_PROCESS,
-        start_type: ServiceStartType::AutoStart,
+        start_type: ServiceStartType::OnDemand,
         error_control: ServiceErrorControl::Normal,
         executable_path: path.clone(),
         launch_arguments: vec![OsString::from("--service")],
@@ -392,8 +406,55 @@ pub fn install() -> Result<(), String> {
         }
     };
     let _ = service.set_description(DESCRIPTION);
-    service.start(&[] as &[&std::ffi::OsStr]).map_err(|e| format!("could not start the service: {e}"))?;
-    Ok(())
+    drop(service);
+    allow_users_to_start()
+}
+
+/// Lets users signed in at this PC start the service (see `SERVICE_SDDL`).
+fn allow_users_to_start() -> Result<(), String> {
+    use windows::Win32::Security::DACL_SECURITY_INFORMATION;
+    use windows::Win32::System::Services::{
+        CloseServiceHandle, OpenSCManagerW, OpenServiceW, SetServiceObjectSecurity, SC_MANAGER_CONNECT,
+    };
+    const WRITE_DAC: u32 = 0x0004_0000;
+    const READ_CONTROL: u32 = 0x0002_0000;
+    unsafe {
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(&HSTRING::from(SERVICE_SDDL), SDDL_REVISION_1, &mut sd, None)
+            .map_err(|e| format!("bad service access description: {e}"))?;
+        let manager = OpenSCManagerW(None, None, SC_MANAGER_CONNECT).map_err(|e| format!("could not open the service manager: {e}"))?;
+        let result = match OpenServiceW(manager, &HSTRING::from(SERVICE_NAME), WRITE_DAC | READ_CONTROL) {
+            Ok(service) => {
+                let r = SetServiceObjectSecurity(service, DACL_SECURITY_INFORMATION, sd)
+                    .map_err(|e| format!("could not let users start the service: {e}"));
+                let _ = CloseServiceHandle(service);
+                r
+            }
+            Err(e) => Err(format!("could not open the service: {e}")),
+        };
+        let _ = CloseServiceHandle(manager);
+        let _ = windows::Win32::Foundation::LocalFree(Some(windows::Win32::Foundation::HLOCAL(sd.0)));
+        result
+    }
+}
+
+/// Starts the installed service (no admin rights needed, see `SERVICE_SDDL`) and waits up to 5 s
+/// for it to answer. Returns whether it is ready.
+pub fn start_on_demand() -> bool {
+    let Ok(manager) = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT) else { return false };
+    let Ok(service) = manager.open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS | ServiceAccess::START) else {
+        return false;
+    };
+    let _ = service.start(&[] as &[&std::ffi::OsStr]);
+    for _ in 0..20 {
+        match readiness() {
+            Readiness::Ready => return true,
+            Readiness::Outdated | Readiness::NotInstalled => return false,
+            _ => {}
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    false
 }
 
 /// Stops and removes the service and its folder in Program Files (and the one from before the
