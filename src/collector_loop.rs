@@ -78,6 +78,9 @@ pub fn run(stop: &AtomicBool, use_service: bool, on_line: &mut dyn FnMut(&str) -
     let mut pinned = String::new();
     let mut pinned_at: Option<Instant> = None;
     let mut scanned_at: Option<Instant> = None;
+    // The game's window (handle, area, whether it is in front), looked up a few times a second: each
+    // lookup walks every window on the desktop.
+    let mut win_info: Option<(Instant, u32, WindowInfo)> = None;
     loop {
         std::thread::sleep(Duration::from_millis(33));
         if stop.load(Ordering::Relaxed) {
@@ -121,10 +124,19 @@ pub fn run(stop: &AtomicBool, use_service: bool, on_line: &mut dyn FnMut(&str) -
             }
             None => waiting(),
         };
-        if let Some((pid, _)) = game {
-            if let Some((l, t, r, b)) = crate::collector::overlay_area(pid) {
-                line += &format!("{SEP}mon={l},{t},{r},{b}");
+        let window = game.map(|(pid, _)| {
+            if win_info.as_ref().is_none_or(|(at, p, _)| *p != pid || at.elapsed() >= WINDOW_INTERVAL) {
+                let info = WindowInfo {
+                    handle: crate::collector::game_window(pid),
+                    area: crate::collector::overlay_area(pid),
+                    in_front: crate::collector::window_in_front(pid),
+                };
+                win_info = Some((Instant::now(), pid, info));
             }
+            win_info.as_ref().map(|w| w.2).unwrap_or_default()
+        });
+        if let Some((l, t, r, b)) = window.and_then(|w| w.area) {
+            line += &format!("{SEP}mon={l},{t},{r},{b}");
         }
         // Hardware twice a second: steadier numbers, and NVML calls are not free.
         if hw_read_at.is_none_or(|t| t.elapsed() >= HW_INTERVAL) {
@@ -140,11 +152,11 @@ pub fn run(stop: &AtomicBool, use_service: bool, on_line: &mut dyn FnMut(&str) -
             hw_fields = hw_record(gpu, system.read(game_pid));
         }
         line += &hw_fields;
-        if let Some(win) = game.and_then(|(pid, _)| crate::collector::game_window(pid)) {
+        if let Some(win) = window.and_then(|w| w.handle) {
             line.push(SEP);
             line += &format!("gwin={win}");
         }
-        if game.is_some_and(|(pid, _)| pid == fg || crate::collector::window_in_front(pid)) {
+        if game.is_some_and(|(pid, _)| pid == fg) || window.is_some_and(|w| w.in_front) {
             line.push(SEP);
             line += "fg=1";
         }
@@ -157,6 +169,17 @@ pub fn run(stop: &AtomicBool, use_service: bool, on_line: &mut dyn FnMut(&str) -
         }
     }
 }
+
+/// What the collector knows about the game's window, refreshed every `WINDOW_INTERVAL`.
+#[derive(Clone, Copy, Default)]
+struct WindowInfo {
+    handle: Option<isize>,
+    area: Option<(i32, i32, i32, i32)>,
+    in_front: bool,
+}
+
+/// How often the game's window is looked up again.
+const WINDOW_INTERVAL: Duration = Duration::from_millis(150);
 
 /// A game stops being shown after this long without frames (closed, or stuck on a loading screen).
 const GAME_TIMEOUT: Duration = Duration::from_secs(5);
@@ -178,7 +201,7 @@ const NOT_GAMES: &[&str] = &[
 fn is_game(pid: u32, stats: Option<&Stats>) -> bool {
     let Some(st) = stats else { return false };
     let name = process_name(pid).unwrap_or_default().to_lowercase();
-    let name = name.strip_suffix(".exe").unwrap_or(&name);
+    let name = strip_exe(&name);
     if NOT_GAMES.contains(&name) {
         return false;
     }
@@ -199,7 +222,7 @@ fn is_unfocused_game(pid: u32, stats: Option<&Stats>) -> bool {
         return false;
     }
     let name = process_name(pid).unwrap_or_default().to_lowercase();
-    let name = name.strip_suffix(".exe").unwrap_or(&name);
+    let name = strip_exe(&name);
     !NOT_GAMES.contains(&name) && crate::collector::covers_monitor(pid)
 }
 
@@ -213,12 +236,16 @@ fn fg_log(game: &str, pid: u32, kind: Option<&str>, how: &str) {
     use std::sync::Mutex;
     static LAST: Mutex<String> = Mutex::new(String::new());
     let line = format!("{game} (pid {pid}): frame generation {} ({how})", kind.unwrap_or("unnamed"));
-    let mut last = LAST.lock().unwrap();
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     if *last != line {
         crate::collector::startup_log("framegen", &line);
         // Also kept in a file: the collector may run in the service, whose output goes nowhere.
         let dir = std::path::PathBuf::from(std::env::var_os("ProgramData").unwrap_or_else(|| "C:\\ProgramData".into())).join("Kasumi");
         let _ = std::fs::create_dir_all(&dir);
+        // Past 1 MB the old log is replaced by a fresh one, keeping the last as framegen.old.log.
+        if std::fs::metadata(dir.join("framegen.log")).is_ok_and(|m| m.len() > 1_000_000) {
+            let _ = std::fs::rename(dir.join("framegen.log"), dir.join("framegen.old.log"));
+        }
         if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("framegen.log")) {
             use std::io::Write;
             let _ = writeln!(file, "{line}");
@@ -231,7 +258,7 @@ fn fg_log(game: &str, pid: u32, kind: Option<&str>, how: &str) {
 /// `focused`: the game is the foreground window.
 fn record(pid: u32, focused: bool, stats: Option<Stats>, apis: &mut crate::hw::ApiDetector) -> String {
     let name = process_name(pid).unwrap_or_else(|| format!("pid {pid}"));
-    let name = name.strip_suffix(".exe").unwrap_or(&name).replace(SEP, " ");
+    let name = strip_exe(&name).replace(SEP, " ");
     let mut r = format!("name={name}{SEP}pid={pid}");
     let mut field = |k: &str, v: String| {
         let _ = write!(r, "{SEP}{k}={v}");
@@ -389,4 +416,12 @@ fn hw_record(gpu: Option<crate::hw::GpuReadout>, sys: crate::hw::SystemReadout) 
         field("ram_game", format!("{v:.1}"));
     }
     r
+}
+
+/// The file name without a trailing ".exe", whatever its case.
+fn strip_exe(name: &str) -> &str {
+    match name.len().checked_sub(4).and_then(|at| name.get(at..)) {
+        Some(tail) if tail.eq_ignore_ascii_case(".exe") => &name[..name.len() - 4],
+        _ => name,
+    }
 }

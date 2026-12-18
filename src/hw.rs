@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::time::Instant;
 use windows::core::{s, w};
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HMODULE};
+use windows::Win32::Foundation::FreeLibrary;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::ProcessStatus::{
     EnumProcessModulesEx, GetModuleBaseNameW, GetModuleInformation, MODULEINFO, GetProcessMemoryInfo, LIST_MODULES_ALL, PROCESS_MEMORY_COUNTERS,
@@ -107,6 +108,17 @@ impl Nvml {
     pub fn open() -> Option<Nvml> {
         unsafe {
             let lib: HMODULE = LoadLibraryW(w!("nvml.dll")).ok()?;
+            let loaded = Self::load(lib);
+            if loaded.is_none() {
+                // Not usable (no NVIDIA driver, or it fails to start): don't keep the library mapped.
+                let _ = FreeLibrary(lib);
+            }
+            loaded
+        }
+    }
+
+    unsafe fn load(lib: HMODULE) -> Option<Nvml> {
+        unsafe {
             macro_rules! sym {
                 ($name:expr) => {
                     GetProcAddress(lib, $name).map(|f| std::mem::transmute(f))
@@ -266,8 +278,8 @@ impl System {
 pub struct ApiDetector {
     /// Per process: when the modules were read, their lower-case names, and each one's address range.
     cache: HashMap<u32, (Instant, Vec<String>, Vec<(usize, usize)>)>,
-    /// Per thread: the module its start address lies in, once found.
-    threads: HashMap<u32, Option<String>>,
+    /// Per process and thread (ids are reused by later processes): the module its start address lies in.
+    threads: HashMap<(u32, u32), Option<String>>,
 }
 
 impl ApiDetector {
@@ -326,7 +338,7 @@ impl ApiDetector {
         for &tid in present_threads {
             let module = self
                 .threads
-                .entry(tid)
+                .entry((pid, tid))
                 .or_insert_with(|| {
                     let start = thread_start(tid)?;
                     ranges.iter().position(|&(base, size)| start >= base && start < base + size).map(|i| names[i].clone())
@@ -385,7 +397,6 @@ fn frame_gen_of(module: &str) -> Option<&'static str> {
 /// be told this way.
 fn frame_gen_from_modules(mods: &[String]) -> Option<&'static str> {
     let mut kinds: Vec<&'static str> = mods.iter().filter_map(|m| frame_gen_of(m)).collect();
-    kinds.dedup();
     kinds.sort();
     kinds.dedup();
     (kinds.len() == 1).then(|| kinds[0])
@@ -532,16 +543,25 @@ mod tests {
 fn loaded_modules(pid: u32) -> Option<(Vec<String>, Vec<(usize, usize)>)> {
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid).ok()?;
+        // Start with room for 1024 and grow to what the process reports (big games load more).
         let mut mods = vec![HMODULE::default(); 1024];
         let mut needed = 0u32;
-        let ok = EnumProcessModulesEx(
-            h,
-            mods.as_mut_ptr(),
-            (mods.len() * std::mem::size_of::<HMODULE>()) as u32,
-            &mut needed,
-            LIST_MODULES_ALL,
-        )
-        .is_ok();
+        let mut ok = false;
+        for _ in 0..3 {
+            ok = EnumProcessModulesEx(
+                h,
+                mods.as_mut_ptr(),
+                (mods.len() * std::mem::size_of::<HMODULE>()) as u32,
+                &mut needed,
+                LIST_MODULES_ALL,
+            )
+            .is_ok();
+            let want = needed as usize / std::mem::size_of::<HMODULE>();
+            if !ok || want <= mods.len() {
+                break;
+            }
+            mods.resize(want + 64, HMODULE::default());
+        }
         let mut names = Vec::new();
         let mut ranges = Vec::new();
         if ok {

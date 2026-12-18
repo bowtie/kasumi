@@ -8,6 +8,11 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+/// A number from a config file: `default` when it is NaN or infinite, which `clamp` would pass through.
+fn finite(v: f32, default: f32) -> f32 {
+    if v.is_finite() { v } else { default }
+}
+
 fn default_opacity() -> f32 { TRANSPARENT }
 /// The overlay's two looks: see-through, the game showing behind it while the chips stay readable
 /// over bright scenes, or solid.
@@ -48,8 +53,8 @@ impl Default for Widget {
 
 impl Widget {
     fn sanitize(&mut self) {
-        self.pos_x = self.pos_x.clamp(0.0, 1.0);
-        self.pos_y = self.pos_y.clamp(0.0, 1.0);
+        self.pos_x = finite(self.pos_x, 0.0).clamp(0.0, 1.0);
+        self.pos_y = finite(self.pos_y, 0.0).clamp(0.0, 1.0);
     }
 }
 
@@ -180,7 +185,7 @@ impl BarGroup {
     pub fn template(self, _cfg: &Config) -> &'static [BarToken] {
         // Each chip half takes 12 px of padding, counted as the space before it.
         match self {
-            BarGroup::FrameGen => &[("DLSS 2×", false, 12.0), ("000", false, 12.0)],
+            BarGroup::FrameGen => &[("DLSS", false, 12.0), ("000", false, 12.0)],
             BarGroup::Fps => &[("FPS", false, 12.0), ("000", true, 12.0)],
             BarGroup::Api => &[("DX12", false, 12.0)],
             BarGroup::Frame => &[("FT", false, 12.0), ("00.0 ms", false, 12.0)],
@@ -507,11 +512,11 @@ impl Config {
     }
 
     pub fn sanitize(&mut self) {
-        self.opacity = self.opacity.clamp(TRANSPARENT, 1.0);
-        self.pos_x = self.pos_x.clamp(0.0, 1.0);
-        self.pos_y = self.pos_y.clamp(0.0, 1.0);
-        self.bar_x = self.bar_x.clamp(0.0, 1.0);
-        self.bar_y = self.bar_y.clamp(0.0, 1.0);
+        self.opacity = finite(self.opacity, TRANSPARENT).clamp(TRANSPARENT, 1.0);
+        self.pos_x = finite(self.pos_x, 0.0).clamp(0.0, 1.0);
+        self.pos_y = finite(self.pos_y, 0.0).clamp(0.0, 1.0);
+        self.bar_x = finite(self.bar_x, 0.5).clamp(0.0, 1.0);
+        self.bar_y = finite(self.bar_y, 0.0).clamp(0.0, 1.0);
         self.pacing.sanitize();
         self.latency.sanitize();
         if !crate::theme::exists(&self.theme) {
@@ -693,7 +698,7 @@ impl Config {
         let mut c = self.clone();
         c.sanitize();
         let text = serde_json::to_string_pretty(&c).map_err(std::io::Error::other)?;
-        let tmp = path.with_extension("json.tmp");
+        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
         std::fs::write(&tmp, text)?;
         if std::fs::rename(&tmp, path).is_err() {
             // Windows rename does not always replace an existing file.

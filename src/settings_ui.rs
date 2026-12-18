@@ -32,7 +32,7 @@ fn th() -> &'static crate::theme::Colors {
 const CLOSE_HOVER: u32 = 0xe81123;
 const WHITE: u32 = 0xffffff;
 
-const OPACITY_RANGE: (f32, f32) = (0.5, 1.0);
+const OPACITY_RANGE: (f32, f32) = (crate::config::TRANSPARENT, 1.0);
 const PREVIEW_W: f32 = PANEL_WIDTH;
 const TITLEBAR_H: f32 = 38.0;
 /// Width of the settings column (tabs on top, the open page below).
@@ -353,7 +353,8 @@ impl Settings {
         // file: pick that up.
         let poll = cx.spawn(async move |this, cx| loop {
             cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
-            let file = Config::load();
+            // Read the files off the window's thread: a slow disk must not stall the window.
+            let (file, live) = cx.background_executor().spawn(async { (Config::load(), crate::status::Live::load()) }).await;
             let alive = this.update(cx, |this: &mut Settings, cx| {
                 let c = &mut this.cfg;
                 let before = (c.enabled, c.show_panel, c.pacing.shown, c.latency.shown);
@@ -362,7 +363,6 @@ impl Settings {
                     (c.enabled, c.show_panel, c.pacing.shown, c.latency.shown) = now;
                     cx.notify();
                 }
-                let live = crate::status::Live::load();
                 if live != this.live {
                     this.live = live;
                     cx.notify();
@@ -499,6 +499,9 @@ impl Settings {
         self._slide = Some(cx.spawn_in(window, async move |this, cx| {
             if let Some(h) = restore {
                 fit_height(h);
+            }
+            if to > from {
+                make_room((to * scale).round() as i32);
             }
             let began = std::time::Instant::now();
             loop {
@@ -1051,7 +1054,7 @@ fn preview_panel(cfg: &Config) -> Div {
                                 .font_weight(medium)
                                 .text_color(rgb(th().green))
                                 .gap(sp(10.0))
-                                .child("DLSS 2.0×")
+                                .child("DLSS")
                                 .child(h_flex().gap(sp(4.0)).child(div().text_color(rgb(th().fg)).child("71")).child(div().text_color(rgb(th().dim)).child("real fps"))),
                         )
                     }),
@@ -1540,7 +1543,7 @@ fn preview_bar(cfg: &Config, notch: Option<bool>) -> Div {
     for group in cfg.bar_groups() {
         row = match group {
             BarGroup::Api => row.child(badge("DX12", th().blue)),
-            BarGroup::FrameGen => row.child(chip("DLSS 2×", "142", th().green, th().fg, 0.0)),
+            BarGroup::FrameGen => row.child(chip("DLSS", "142", th().green, th().fg, 0.0)),
             BarGroup::Fps => row.child(chip("FPS", "71", th().green, th().fg, 0.0)),
             BarGroup::Frame => row.child(chip("FT", "7.0 ms", th().yellow, th().fg, 0.0)),
             BarGroup::Lows => row.child(chip("LOW", "98 / 61", th().yellow, th().fg, 0.0)),
@@ -1947,6 +1950,9 @@ fn fit_window(width: i32) {
         if GetWindowRect(hwnd, &mut win).is_err() || GetClientRect(hwnd, &mut client).is_err() {
             return;
         }
+        if windows::Win32::UI::WindowsAndMessaging::IsIconic(hwnd).as_bool() {
+            return;
+        }
         // The window rectangle includes invisible borders around the client area.
         let outer = (win.right - win.left) - client.right + width;
         resizing(|| {
@@ -1958,6 +1964,30 @@ fn fit_window(width: i32) {
     }
 }
 
+
+/// Before the window widens to `width` client pixels: moves it left, once, if its right edge would
+/// end up past the screen's work area. Moving it at every step of the slide would twitch the column.
+fn make_room(width: i32) {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowRect, IsIconic, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos};
+    unsafe {
+        let Some(hwnd) = settings_hwnd() else { return };
+        let (mut win, mut client) = (RECT::default(), RECT::default());
+        if IsIconic(hwnd).as_bool() || GetWindowRect(hwnd, &mut win).is_err() || GetClientRect(hwnd, &mut client).is_err() {
+            return;
+        }
+        let outer = (win.right - win.left) - client.right + width;
+        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info).as_bool() {
+            return;
+        }
+        let left = win.left.min(info.rcWork.right - outer).max(info.rcWork.left);
+        if left != win.left {
+            let _ = SetWindowPos(hwnd, None, left, win.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
+}
 
 /// Set while Kasumi itself resizes the settings window: any other change of its size (a snap, a
 /// maximise, Windows' own resize handling) is refused, since the window's size follows its content.
@@ -2032,20 +2062,28 @@ unsafe extern "system" fn size_rules(
 fn fit_height(height: i32) {
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow};
-    use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowRect, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos};
+    use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowRect, IsIconic, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos};
     unsafe {
         let Some(hwnd) = settings_hwnd() else { return };
         let (mut win, mut client) = (RECT::default(), RECT::default());
         if GetWindowRect(hwnd, &mut win).is_err() || GetClientRect(hwnd, &mut client).is_err() {
             return;
         }
+        if IsIconic(hwnd).as_bool() {
+            return;
+        }
         let mut outer = (win.bottom - win.top) - client.bottom + height;
+        let mut top = win.top;
         let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
         if GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info).as_bool() {
-            outer = outer.min(info.rcWork.bottom - win.top);
+            // Never taller than the work area; near its bottom edge the window moves up to make room
+            // instead of being squashed (or ending up with no height at all).
+            outer = outer.min(info.rcWork.bottom - info.rcWork.top);
+            top = top.min(info.rcWork.bottom - outer).max(info.rcWork.top);
         }
+        let moved = if top == win.top { SWP_NOMOVE } else { Default::default() };
         resizing(|| {
-            let _ = SetWindowPos(hwnd, None, 0, 0, win.right - win.left, outer, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            let _ = SetWindowPos(hwnd, None, win.left, top, win.right - win.left, outer, moved | SWP_NOZORDER | SWP_NOACTIVATE);
         });
         let _ = RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE | RDW_UPDATENOW);
     }
@@ -3139,6 +3177,12 @@ mod tests {
     use super::*;
     use gpui::{ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point, size};
 
+    /// The tests share one environment variable (the config path), so they run one at a time.
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn draw(cx: &mut VisualTestContext) {
         cx.run_until_parked();
         cx.update(|window, cx| {
@@ -3157,7 +3201,7 @@ mod tests {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!("kasumi-test-{}-{n}.json", std::process::id()));
-        // SAFETY: no other test reads the config path while this runs.
+        // SAFETY: the tests hold `serial()`, so no other one reads the config path meanwhile.
         unsafe { std::env::set_var("KASUMI_CONFIG", &path) };
         cx.update(gpui_component::init);
         let view = cx.update(|cx| cx.new(Settings::new));
@@ -3191,6 +3235,7 @@ mod tests {
 
     #[gpui::test]
     fn theme_picker_shows_every_theme_with_the_preview(cx: &mut TestAppContext) {
+        let _one_at_a_time = serial();
         let (_settings, cx) = open_settings(cx, (1280.0, 780.0), false, Page::General, true);
         let modal = cx.debug_bounds("theme-modal").expect("the theme picker");
         assert!(modal.bottom() <= px(780.0), "the picker runs past the window: {modal:?}");
@@ -3205,6 +3250,7 @@ mod tests {
 
     #[gpui::test]
     fn theme_picker_scrolls_when_the_window_is_short(cx: &mut TestAppContext) {
+        let _one_at_a_time = serial();
         let (settings, cx) = open_settings(cx, (341.0, 420.0), true, Page::General, true);
         let modal = cx.debug_bounds("theme-modal").expect("the theme picker");
         assert!(modal.bottom() <= px(420.0), "the picker runs past the window: {modal:?}");
@@ -3218,6 +3264,7 @@ mod tests {
 
     #[gpui::test]
     fn compact_title_bar_fits_the_column_without_overlap(cx: &mut TestAppContext) {
+        let _one_at_a_time = serial();
         let (_settings, cx) = open_settings(cx, (341.0, 780.0), true, Page::Widgets, false);
         let bar = cx.debug_bounds("titlebar").expect("the title bar");
         let drag = cx.debug_bounds("title-drag").expect("the title drag area");
@@ -3490,7 +3537,7 @@ impl Settings {
     fn game_modal(&self, max_w: f32, max_h: f32, cx: &mut Context<Self>) -> Div {
         let pinned = self.pinned().map(str::to_string);
         let running = self.live.game.as_ref().map(|g| g.exe.clone());
-        let row = |id: usize, art: gpui::AnyElement, title: String, sub: String, on: bool, pick: Option<String>| {
+        let row = |id: usize, art: gpui::AnyElement, title: String, sub: String, on: bool, pick: Option<String>, faded: bool| {
             h_flex()
                 .id(("game-row", id))
                 .debug_selector(move || format!("game-row-{id}"))
@@ -3502,6 +3549,8 @@ impl Settings {
                 .items_center()
                 .rounded(px(8.0))
                 .cursor_pointer()
+                // A game that is not running is faded: it is only here to pin.
+                .when(faded, |d| d.opacity(0.5))
                 .when(on, |d| d.bg(rgb(th().accent).opacity(0.12)))
                 .when(!on, |d| d.hover(|s| s.bg(rgb(th().line))))
                 .child(art)
@@ -3526,13 +3575,14 @@ impl Settings {
             "Follows whichever game is in front".into(),
             pinned.is_none(),
             None,
+            false,
         )
         .into_any_element()];
         for (i, g) in self.live.recent.iter().enumerate() {
             let on = pinned.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(&g.exe));
             let now = running.as_deref().is_some_and(|r| r.eq_ignore_ascii_case(&g.exe));
             let sub = if now { format!("{} · running", g.exe) } else { g.exe.clone() };
-            rows.push(row(i + 1, self.game_icon(&g.path, 28.0), g.name.clone(), sub, on, Some(g.exe.clone())).into_any_element());
+            rows.push(row(i + 1, self.game_icon(&g.path, 28.0), g.name.clone(), sub, on, Some(g.exe.clone()), !now).into_any_element());
         }
         if self.live.recent.is_empty() {
             rows.push(
@@ -3651,7 +3701,7 @@ impl Settings {
             row = row.child(chip(g.mode.clone(), if g.mode_ok { th().green } else { th().orange }));
         }
         if let Some(fg) = &g.frame_gen {
-            row = row.child(chip(fg.rsplit_once(' ').map_or(fg.as_str(), |(n, _)| n).to_string(), th().magenta));
+            row = row.child(chip(fg.clone(), th().magenta));
         }
         if g.reflex {
             row = row.child(chip("Reflex".into(), th().yellow));

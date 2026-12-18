@@ -32,7 +32,7 @@ pub struct LiveGame {
     pub mode_ok: bool,
     /// Its window's client size in pixels.
     pub size: Option<(u32, u32)>,
-    /// The frame generation running ("DLSS 2×").
+    /// The frame generation running ("DLSS").
     pub frame_gen: Option<String>,
     /// Whether it sends Reflex markers.
     pub reflex: bool,
@@ -59,7 +59,7 @@ impl Live {
     /// Writes it whole, through a temporary file, so a reader never sees half of it.
     pub fn save(&self) {
         let path = Self::path();
-        let tmp = path.with_extension("json.tmp");
+        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }

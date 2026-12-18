@@ -137,20 +137,17 @@ fn main() {
             std::process::exit(if result.is_ok() { 0 } else { 1 });
         }
     }
-    // Only one overlay at a time: a second launch just exits. The handle lives as long as the process.
+    // Only one overlay at a time: a second launch just exits. The mutex handle is never closed, so the
+    // system holds it until this process ends.
     let _single = if frametest || args.iter().any(|a| a == "--service") {
         None
     } else {
-        use windows::core::w;
-        use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
-        let handle = unsafe { windows::Win32::System::Threading::CreateMutexW(None, true, w!("Local\\Kasumi.Overlay.Single")) };
-        match handle {
-            Ok(h) if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS => {
-                let _ = h;
+        match single_instance() {
+            Some(true) => {
                 focus_running_window();
                 return;
             }
-            other => other.ok(),
+            held => held,
         }
     };
     if frametest {
@@ -206,19 +203,35 @@ fn main() {
     std::thread::spawn(move || {
         while !collector_stop.load(Ordering::Relaxed) {
             // The service stops itself when idle (or an administrator stops it): start it again.
-            if use_service && kasumi::service::readiness() == kasumi::service::Readiness::Stopped {
-                kasumi::service::start_on_demand();
+            if use_service {
+                use kasumi::service::Readiness;
+                match kasumi::service::readiness() {
+                    // An install or removal from the settings window is under way: let it finish.
+                    Readiness::Stopped if kasumi::service::change_in_progress() => {}
+                    Readiness::Stopped => {
+                        kasumi::service::start_on_demand();
+                    }
+                    // Removed or replaced by another build while this copy runs: only a restart,
+                    // which picks the way to read frames again, helps.
+                    Readiness::NotInstalled | Readiness::Outdated if !kasumi::service::change_in_progress() => {
+                        *collector_text.lock().unwrap_or_else(|e| e.into_inner()) =
+                            String::from("name=Kasumi\u{1f}status=the background service changed, restart Kasumi");
+                        std::thread::sleep(Duration::from_secs(2));
+                        continue;
+                    }
+                    _ => {}
+                }
             }
             kasumi::collector::startup_log("overlay", "starting in-process collector");
             let mut on_line = |line: &str| {
-                *collector_text.lock().unwrap() = line.to_string();
+                *collector_text.lock().unwrap_or_else(|e| e.into_inner()) = line.to_string();
                 true
             };
             match kasumi::collector_loop::run(&collector_stop, use_service, &mut on_line) {
                 Ok(()) => {}
                 Err(e) => {
                     eprintln!("Collector failed: {e}");
-                    *collector_text.lock().unwrap() =
+                    *collector_text.lock().unwrap_or_else(|e| e.into_inner()) =
                         format!("name=Kasumi\u{1f}status=collector failed: {e}");
                 }
             }
@@ -226,7 +239,7 @@ fn main() {
                 break;
             }
             kasumi::collector::startup_log("overlay", "collector stopped, restarting");
-            *collector_text.lock().unwrap() =
+            *collector_text.lock().unwrap_or_else(|e| e.into_inner()) =
                 String::from("name=Kasumi\u{1f}status=collector stopped - restarting…");
             std::thread::sleep(Duration::from_secs(2));
         }
@@ -310,7 +323,7 @@ fn run_demo(text: &Mutex<String>) {
             ("ram_total", "32.0".into()),
             ("fg", "1".into()),
         ];
-        *text.lock().unwrap() = fields.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("\u{1f}");
+        *text.lock().unwrap_or_else(|e| e.into_inner()) = fields.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("\u{1f}");
         std::thread::sleep(Duration::from_millis(33));
     }
 }
@@ -559,14 +572,21 @@ unsafe fn run(text: &Mutex<String>, settings: &mut Option<SettingsProcess>) -> R
         }
         // The hotkeys and tray save the config: never with an opacity part way through a fade.
         let fading = cfg.opacity;
+        let mut saved_here = false;
         cfg.opacity = cfg_file.opacity;
         while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
             match msg.message {
                 WM_QUIT => return Ok(()),
                 WM_HOTKEY => match HotkeySet::action(msg.wParam.0) {
                     Some(HotkeyAction::Quit) => return Ok(()),
-                    Some(HotkeyAction::Toggle) => toggle_shown(&mut cfg, game_in_front, &mut forced),
-                    Some(part) => toggle_part(&mut cfg, part),
+                    Some(HotkeyAction::Toggle) => {
+                        toggle_shown(&mut cfg, game_in_front, &mut forced);
+                        saved_here = true;
+                    }
+                    Some(part) => {
+                        toggle_part(&mut cfg, part);
+                        saved_here = true;
+                    }
                     None => {}
                 },
                 _ => {
@@ -577,6 +597,12 @@ unsafe fn run(text: &Mutex<String>, settings: &mut Option<SettingsProcess>) -> R
         }
         if TRAY_TOGGLE.swap(false, Ordering::Relaxed) {
             toggle_shown(&mut cfg, game_in_front, &mut forced);
+            saved_here = true;
+        }
+        if saved_here {
+            // What this process just wrote is the file's content now: reading it back would re-apply
+            // it and reset the widgets' positions.
+            cfg_file = cfg.clone();
         }
         cfg.opacity = fading;
         if TRAY_SETTINGS.swap(false, Ordering::Relaxed) {
@@ -611,7 +637,7 @@ unsafe fn run(text: &Mutex<String>, settings: &mut Option<SettingsProcess>) -> R
         if (cfg_file.opacity - cfg.opacity).abs() < 0.002 {
             cfg.opacity = cfg_file.opacity;
         }
-        let lines = text.lock().unwrap().clone();
+        let lines = text.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let mut new_record = false;
         if lines != last_drawn {
             // A new record (about 30 a second): take in its frames and usage once.
@@ -640,7 +666,8 @@ unsafe fn run(text: &Mutex<String>, settings: &mut Option<SettingsProcess>) -> R
             if cfg.style == PanelStyle::Bar {
                 // The surface is placed as for the widest Bar; the Bar itself is drawn where its spot
                 // puts it inside (see `draw_bar`), so it can change width without moving the window.
-                pw = WIDTH;
+                // On a screen narrower than that (a high scale on a small display) only what fits shows.
+                pw = bar_view_width(work, scale);
             }
             let pos = cfg.panel_position(work, (pw * scale).round() as i32, (ph * scale).round() as i32, scale);
             panel.place(pos, new_record, game_win);
@@ -649,7 +676,7 @@ unsafe fn run(text: &Mutex<String>, settings: &mut Option<SettingsProcess>) -> R
                 PanelStyle::Card => draw(&panel.gfx, &lines, &mut hist, pw, ph, &cfg)?,
                 PanelStyle::Bar => {
                     let anchor = if cfg.bar_notch { 0.5 } else { cfg.bar_x };
-                    draw_bar(&panel.gfx, &lines, &mut hist, &cfg, anchor)?;
+                    draw_bar(&panel.gfx, &lines, &mut hist, &cfg, anchor, pw)?;
                 }
             }
         }
@@ -1034,7 +1061,8 @@ fn ring_stats(frames: &VecDeque<(i64, f32)>, pct: [f32; 2]) -> RingStats {
     ms.sort_by(|a, b| b.total_cmp(a)); // slowest first
     let low = |p: f32| {
         let end = ((n as f64 * p as f64 / 100.0).round() as usize).min(n);
-        (end > 0).then(|| (1000.0 / (ms[..end].iter().map(|v| *v as f64).sum::<f64>() / end as f64)) as f32)
+        let slow = if end > 0 { ms[..end].iter().map(|v| *v as f64).sum::<f64>() / end as f64 } else { 0.0 };
+        (slow > 0.0).then(|| (1000.0 / slow) as f32)
     };
     RingStats {
         avg_fps: (mean > 0.0).then(|| (1000.0 / mean) as f32),
@@ -1087,6 +1115,10 @@ impl History {
             self.pframes.clear();
             self.lat.iter_mut().for_each(VecDeque::clear);
             self.spans_top = 0.0;
+            // A hitch of the last game must not flash red on the next one.
+            self.hitches.clear();
+            self.hitch_seen = 0;
+            self.bar_warn.clear();
         }
         // The frame graph plots present-to-present times, as Special K and RTSS do: when frames reach the
         // screen also carries the scanout's own jitter, so a steady game drew a wobbling line. The
@@ -1422,7 +1454,7 @@ unsafe fn draw(gfx: &Gfx, line: &str, hist: &mut History, w: f32, _h: f32, cfg: 
             let fg_line = match (cfg.show_framegen, rec.s("real"), rec.f("ratio")) {
                 (true, Some(real), Some(r)) if r > 1.05 => {
                     let kind = rec.s("fg_kind").unwrap_or("FG");
-                    Some((format!("{kind} {}×", multiplier(r)), real, frame_gen_color(&rec)))
+                    Some((kind.to_string(), real, frame_gen_color(&rec)))
                 }
                 _ => None,
             };
@@ -1432,7 +1464,7 @@ unsafe fn draw(gfx: &Gfx, line: &str, hist: &mut History, w: f32, _h: f32, cfg: 
                 let cy = if fg_line.is_some() { mid - 11.0 } else { mid };
                 p.value_unit(ms, "ms", right + 16.0 + vw + 3.0 + p.width("ms", &g.f_val)?, cy, th().fg)?;
             }
-            // Frame generation and its ratio in the vendor's colour, then the real frame rate.
+            // The frame generation kind in the vendor's colour, then the real frame rate.
             if let Some((kind, real, color)) = fg_line {
                 let x = p.text(&kind, &g.f_small, right + 16.0, mid + 11.0, color)?;
                 let x = p.text(real, &g.f_small, x + 10.0, mid + 11.0, th().fg)?;
@@ -1531,7 +1563,7 @@ unsafe fn draw(gfx: &Gfx, line: &str, hist: &mut History, w: f32, _h: f32, cfg: 
         let (used, total) = (rec.f(&format!("{prefix}_used")), rec.f(&format!("{prefix}_total")));
         if let (Some(used), Some(total)) = (used, total) {
             p.value_unit(&format!("{used:.1} / {total:.1}"), "GB", COLS[1], cy, th().fg)?;
-            p.bar(rect(SPARK.0, cy - 3.0, SPARK.1, cy + 3.0), used / total, color)?;
+            p.bar(rect(SPARK.0, cy - 3.0, SPARK.1, cy + 3.0), if total > 0.0 { used / total } else { 0.0 }, color)?;
         }
         if let Some(game) = rec.s(&format!("{prefix}_game")) {
             p.value_unit(game, "GB", COLS[2] + 8.0, cy, th().dim)?;
@@ -1622,22 +1654,13 @@ fn api_short(api: &str) -> &str {
     }
 }
 
-/// What frame generation is running, as a short label with its mode ("DLSS 2×", "FSR 2×", "XeSS 2×", or
-/// "FG" when the game loads no known library, as with driver-level generation), or None while
-/// no generated frames show up.
+/// What frame generation is running, as its maker's name ("DLSS", "FSR", "XeSS", or "FG" when the
+/// game loads no known library, as with driver-level generation), or None while no generated frames
+/// show up.
 fn frame_gen_label(rec: &Record) -> Option<String> {
-    let ratio = rec.f("ratio").filter(|r| *r > 1.05)?;
+    rec.f("ratio").filter(|r| *r > 1.05)?;
     rec.s("real")?;
-    Some(match rec.s("fg_kind") {
-        Some(kind) => format!("{kind} {}×", multiplier(ratio)),
-        None => format!("FG {}×", multiplier(ratio)),
-    })
-}
-
-/// The frame generation mode from the measured ratio of frames shown to frames rendered: modes are
-/// whole (2×, 3×, 4×...), and the ratio only drifts off one when a generated frame is dropped or late.
-fn multiplier(ratio: f32) -> u32 {
-    (ratio.round() as u32).max(2)
+    Some(rec.s("fg_kind").unwrap_or("FG").to_string())
 }
 
 /// The colour of the frame generation label, after its maker: DLSS in NVIDIA green, FSR in AMD red,
@@ -1706,14 +1729,21 @@ const BAR_SHRINK_AFTER: Duration = Duration::from_millis(1500);
 /// How long a Bar group takes to grow in or shrink out.
 const BAR_ANIM: Duration = Duration::from_millis(280);
 
+/// How much of the Bar's surface is on the screen (96-dpi units): all of it, unless the work area is
+/// narrower, as at a high scale on a small display.
+fn bar_view_width(work: (i32, i32, i32, i32), scale: f32) -> f32 {
+    let room = (work.2 - work.0) as f32 / scale - 2.0 * kasumi::config::PANEL_MARGIN;
+    WIDTH.min(room).max(200.0)
+}
+
 /// The Bar style: one slim strip, its groups set apart by spacing. The fps is big; frame time is
 /// bright; the GPU, CPU and memory are muted, so a warning colour stands out on them. Frame generation
 /// shows left of the fps only while it runs, with the real fps in the same badge. A hitch shows its
 /// frame time in red for a few seconds, and the part that limits the frame rate gets a tint on its
 /// label.
-/// Draws the Bar into the panel's surface, `anchor` (0 left, 1 right) of the way along it, and returns
+/// Draws the Bar into the panel's surface, `anchor` (0 left, 1 right) of the way along its first `view_w` (96-dpi units), and returns
 /// its width.
-unsafe fn draw_bar(gfx: &Gfx, line: &str, hist: &mut History, cfg: &Config, anchor: f32) -> Result<f32> {
+unsafe fn draw_bar(gfx: &Gfx, line: &str, hist: &mut History, cfg: &Config, anchor: f32, view_w: f32) -> Result<f32> {
     let rec = Record::parse(line);
     let p = Painter { gfx, shadow: gfx.dc.CreateSolidColorBrush(&rgb(0x000000, shadow_alpha(cfg.opacity)), None)? };
     let g = gfx;
@@ -1785,11 +1815,7 @@ unsafe fn draw_bar(gfx: &Gfx, line: &str, hist: &mut History, cfg: &Config, anch
             let pieces = match group {
                 BarGroup::FrameGen => match frame_gen_label(&rec) {
                     Some(label) => match rec.f("real") {
-                        // Just the generator's name on the bar, without the multiplier.
-                        Some(_) => {
-                            let label = label.rsplit_once(' ').map_or(label.as_str(), |(name, _)| name).to_string();
-                            vec![chip(&label, rec.s("fps").unwrap_or("0").into(), frame_gen_color(&rec), th().dim, 0.0)]
-                        }
+                        Some(_) => vec![chip(&label, rec.s("fps").unwrap_or("0").into(), frame_gen_color(&rec), th().dim, 0.0)],
                         None => vec![badge(&label, frame_gen_color(&rec))],
                     },
                     None => continue,
@@ -1968,7 +1994,7 @@ unsafe fn draw_bar(gfx: &Gfx, line: &str, hist: &mut History, cfg: &Config, anch
     let w = (inner.max(0.0) + 2.0 * BAR_PAD).round();
     // The surface is the widest Bar's width and never moves: the Bar sits in it where its spot puts
     // it, so its width can change every frame without moving the window.
-    let left = (anchor.clamp(0.0, 1.0) * (WIDTH - w)).round();
+    let left = (anchor.clamp(0.0, 1.0) * (view_w - w).max(0.0)).round();
 
     gfx.dc.BeginDraw();
     gfx.dc.Clear(Some(&rgb(0, 0.0)));
@@ -2194,25 +2220,39 @@ fn heat(t: f32) -> u32 {
     kasumi::theme::heat(th(), t)
 }
 
-/// The refresh rate of the primary display, read at most every 2 s.
-fn refresh_hz() -> f32 {
-    use windows::Win32::Graphics::Gdi::{EnumDisplaySettingsW, DEVMODEW, ENUM_CURRENT_SETTINGS};
+/// The refresh rate of the display the game is on (`area` is the game's window rectangle, as the
+/// collector reports it), or the primary display when that isn't known. Read at most every 2 s.
+fn refresh_hz(area: Option<(i32, i32, i32, i32)>) -> f32 {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{
+        EnumDisplaySettingsW, GetMonitorInfoW, MonitorFromPoint, DEVMODEW, ENUM_CURRENT_SETTINGS, MONITORINFO, MONITORINFOEXW,
+        MONITOR_DEFAULTTOPRIMARY,
+    };
+    type Cached = Option<(Instant, Option<(i32, i32, i32, i32)>, f32)>;
     thread_local! {
-        static CACHE: std::cell::Cell<Option<(Instant, f32)>> = const { std::cell::Cell::new(None) };
+        static CACHE: std::cell::Cell<Cached> = const { std::cell::Cell::new(None) };
     }
     CACHE.with(|c| {
-        if let Some((_, hz)) = c.get().filter(|(t, _)| t.elapsed() < Duration::from_secs(2)) {
+        if let Some((_, _, hz)) = c.get().filter(|(t, a, _)| t.elapsed() < Duration::from_secs(2) && *a == area) {
             return hz;
         }
-        let mut dm = DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, ..Default::default() };
         let hz = unsafe {
-            if EnumDisplaySettingsW(windows::core::PCWSTR::null(), ENUM_CURRENT_SETTINGS, &mut dm).as_bool() && dm.dmDisplayFrequency > 1 {
+            // The device name of the monitor under the middle of the game's window.
+            let device = area.and_then(|(l, t, r, b)| {
+                let mut info = MONITORINFOEXW::default();
+                info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+                let monitor = MonitorFromPoint(POINT { x: (l + r) / 2, y: (t + b) / 2 }, MONITOR_DEFAULTTOPRIMARY);
+                GetMonitorInfoW(monitor, &mut info as *mut MONITORINFOEXW as *mut MONITORINFO).as_bool().then_some(info.szDevice)
+            });
+            let name = device.as_ref().map_or(windows::core::PCWSTR::null(), |d| windows::core::PCWSTR(d.as_ptr()));
+            let mut dm = DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, ..Default::default() };
+            if EnumDisplaySettingsW(name, ENUM_CURRENT_SETTINGS, &mut dm).as_bool() && dm.dmDisplayFrequency > 1 {
                 dm.dmDisplayFrequency as f32
             } else {
                 60.0
             }
         };
-        c.set(Some((Instant::now(), hz)));
+        c.set(Some((Instant::now(), area, hz)));
         hz
     })
 }
@@ -2302,7 +2342,13 @@ unsafe fn draw_pacing(gfx: &Gfx, line: &str, hist: &mut History, w: f32, h: f32,
         let avg_ms = if recent.is_empty() { 0.0 } else { sum / recent.len() as f32 };
         let target = match rec.f("cap").filter(|c| *c > 0.0) {
             Some(cap) => 1000.0 / cap,
-            None => 1000.0 / refresh_hz(),
+            None => {
+                let area = rec.s("mon").and_then(|v| {
+                    let p: Vec<i32> = v.split(',').filter_map(|n| n.parse().ok()).collect();
+                    (p.len() == 4).then(|| (p[0], p[1], p[2], p[3]))
+                });
+                1000.0 / refresh_hz(area)
+            }
         };
         let spread = if recent.is_empty() { 0.0 } else { hi - lo };
         let top = 2.0 * target;
@@ -2484,8 +2530,8 @@ unsafe fn draw_latency(gfx: &Gfx, line: &str, hist: &mut History, w: f32, h: f32
     let cpu_ms = rec.f("cpu_ms").filter(|v| *v > 0.0);
     if widget_frame(&p, &rec, "", None, w, h, cfg)? {
         // Header: the GPU and CPU, each with the fps it could reach on its own (1000 / busy ms).
-        let x = chip(&p, PAD, 22.0, gpu_name(), gpu_ms.map(|ms| format!("{:.1}", 1000.0 / ms)), gpu_color())?;
-        chip(&p, x + 10.0, 22.0, cpu_name(), cpu_ms.map(|ms| format!("{:.1}", 1000.0 / ms)), cpu_color())?;
+        let x = chip(&p, PAD, 22.0, gpu_name(), gpu_ms.filter(|ms| *ms > 0.0).map(|ms| format!("{:.1}", 1000.0 / ms)), gpu_color())?;
+        chip(&p, x + 10.0, 22.0, cpu_name(), cpu_ms.filter(|ms| *ms > 0.0).map(|ms| format!("{:.1}", 1000.0 / ms)), cpu_color())?;
 
         let verdict = rec.s("bound");
         let plot = rect(PAD + 64.0, 54.0, w - PAD - 72.0, 238.0);
@@ -2850,6 +2896,45 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 return LRESULT(0);
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+    }
+}
+
+/// Takes the one-overlay-at-a-time mutex, which lives as long as the process. `Some(true)` when
+/// another copy has it, `Some(false)` when this one now does, `None` when that can't be told. The
+/// mutex lets users signed in at the PC open it, so a normal copy can see an elevated one's (with the
+/// default access it would be refused, and the second copy would start anyway).
+fn single_instance() -> Option<bool> {
+    use windows::core::w;
+    use windows::Win32::Foundation::{GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, HLOCAL};
+    use windows::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
+    use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+    use windows::Win32::System::Threading::CreateMutexW;
+    unsafe {
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        // Full access for SYSTEM, administrators and signed-in users.
+        let have_sd = ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            w!("D:(A;;0x1F0001;;;SY)(A;;0x1F0001;;;BA)(A;;0x1F0001;;;IU)"),
+            SDDL_REVISION_1,
+            &mut sd,
+            None,
+        )
+        .is_ok();
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd.0,
+            bInheritHandle: false.into(),
+        };
+        let made = CreateMutexW(have_sd.then_some(&sa as *const _), true, w!("Local\\Kasumi.Overlay.Single"));
+        let last = GetLastError();
+        if have_sd {
+            let _ = LocalFree(Some(HLOCAL(sd.0)));
+        }
+        match made {
+            Ok(_) if last == ERROR_ALREADY_EXISTS => Some(true),
+            Ok(_) => Some(false),
+            Err(_) if last == ERROR_ACCESS_DENIED => Some(true),
+            Err(_) => None,
         }
     }
 }

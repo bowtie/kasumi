@@ -36,7 +36,10 @@ impl QuitSignal {
                 lpSecurityDescriptor: sd.0,
                 bInheritHandle: false.into(),
             };
-            let h = CreateEventW(Some(&sa), true, false, NAME).ok()?;
+            let made = CreateEventW(Some(&sa), true, false, NAME);
+            // The event keeps its own copy of the descriptor.
+            let _ = windows::Win32::Foundation::LocalFree(Some(windows::Win32::Foundation::HLOCAL(sd.0)));
+            let h = made.ok()?;
             let _ = ResetEvent(h);
             Some(Self(h))
         }

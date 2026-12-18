@@ -1483,7 +1483,7 @@ impl Collector {
                     return;
                 }
                 let ts = rec.raw_timestamp();
-                let mut s = state.lock().unwrap();
+                let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
                 s.now = s.now.max(ts);
                 s.events += 1;
                 let pid = rec.process_id();
@@ -1527,7 +1527,7 @@ impl Collector {
                 return;
             };
             let ts = rec.raw_timestamp();
-            let mut s = pcl_state.lock().unwrap();
+            let mut s = pcl_state.lock().unwrap_or_else(|e| e.into_inner());
             s.now = s.now.max(ts);
             s.events += 1;
             s.pcl(rec.process_id(), marker, frame, ts);
@@ -1535,7 +1535,7 @@ impl Collector {
 
         let dxgk_state = state.clone();
         let dxgk = move |rec: &EventRecord, schemas: &SchemaLocator| {
-            let mut s = dxgk_state.lock().unwrap();
+            let mut s = dxgk_state.lock().unwrap_or_else(|e| e.into_inner());
             s.now = s.now.max(rec.raw_timestamp());
             s.events += 1;
             *s.dxgk_counts.entry(rec.event_id()).or_default() += 1;
@@ -1550,7 +1550,7 @@ impl Collector {
 
         let win32k_state = state.clone();
         let win32k = move |rec: &EventRecord, schemas: &SchemaLocator| {
-            let mut s = win32k_state.lock().unwrap();
+            let mut s = win32k_state.lock().unwrap_or_else(|e| e.into_inner());
             s.now = s.now.max(rec.raw_timestamp());
             s.events += 1;
             if let Ok(schema) = schemas.event_schema(rec) {
@@ -1559,7 +1559,7 @@ impl Collector {
         };
         let dwm_state = state.clone();
         let dwm = move |rec: &EventRecord, schemas: &SchemaLocator| {
-            let mut s = dwm_state.lock().unwrap();
+            let mut s = dwm_state.lock().unwrap_or_else(|e| e.into_inner());
             s.now = s.now.max(rec.raw_timestamp());
             s.events += 1;
             if let Ok(schema) = schemas.event_schema(rec) {
@@ -1619,7 +1619,7 @@ impl Collector {
         let thread_state = state.clone();
         std::thread::spawn(move || {
             let result = UserTrace::process_from_handle(handle);
-            thread_state.lock().unwrap().process_end = Some(format!("{result:?}"));
+            thread_state.lock().unwrap_or_else(|e| e.into_inner()).process_end = Some(format!("{result:?}"));
         });
 
         // GPU contexts created before this session started are only reported if we ask for a rundown.
@@ -1639,7 +1639,7 @@ impl Collector {
     /// Statistics for one process over the last second, or None if it has sent no frame events.
     pub fn stats(&self, pid: u32) -> Option<Stats> {
         let lost_recently = self.lost_recently();
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         s.cleanup();
         let mut st = s.stats(pid)?;
         // While Windows is throwing events away, flip events go missing and frames look undisplayed:
@@ -1653,7 +1653,7 @@ impl Collector {
     /// Whether the session lost events in the last 2 s (logged when it happens).
     fn lost_recently(&self) -> bool {
         let Some(now_lost) = self.query().ok().map(|p| p.EventsLost as u64 + p.RealTimeBuffersLost as u64) else { return false };
-        let mut lost = self.lost.lock().unwrap();
+        let mut lost = self.lost.lock().unwrap_or_else(|e| e.into_inner());
         if now_lost > lost.0 {
             startup_log("collector", &format!("events lost: {} (Windows' session buffers were full)", now_lost - lost.0));
             *lost = (now_lost, Some(std::time::Instant::now()));
@@ -1663,7 +1663,7 @@ impl Collector {
 
     /// Diagnostic lines (event counts, flip statuses, Reflex markers). Resets the per-interval counters.
     pub fn debug_text(&self, pid: u32) -> String {
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         s.debug_text(pid)
     }
 }
@@ -1706,7 +1706,7 @@ impl State {
         long.sort_by(|a, b| a.total_cmp(b));
         let pct = |q: f64| long.get(((long.len() as f64 * q) as usize).min(long.len().saturating_sub(1))).copied();
         let (low1_fps, low01_fps) = if long.len() >= 20 {
-            (pct(0.99).map(|ms| 1000.0 / ms), pct(0.999).map(|ms| 1000.0 / ms))
+            (pct(0.99).filter(|ms| *ms > 0.0).map(|ms| 1000.0 / ms), pct(0.999).filter(|ms| *ms > 0.0).map(|ms| 1000.0 / ms))
         } else {
             (None, None)
         };
@@ -1965,11 +1965,11 @@ impl Collector {
     /// last second (with its pid). For telling "no events at all" from "events, but not for this window".
     /// Why event processing stopped, if it did (it should run until the collector is dropped).
     pub fn processing_ended(&self) -> Option<String> {
-        self.state.lock().unwrap().process_end.clone()
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).process_end.clone()
     }
 
     pub fn health(&self) -> (u64, Option<(u32, usize)>) {
-        let s = self.state.lock().unwrap();
+        let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let from = s.now - WINDOW;
         let busiest = s
             .procs
@@ -2060,7 +2060,7 @@ fn start_image_trace(session: &str, state: Arc<Mutex<State>>) -> Option<KernelTr
         };
         let file = file.rsplit(['\\', '/']).next().unwrap_or(&file).to_lowercase();
         let (base, size) = (*base as u64, *size as u64);
-        let mut s = image_state.lock().unwrap();
+        let mut s = image_state.lock().unwrap_or_else(|e| e.into_inner());
         let list = s.images.entry(pid).or_default();
         list.retain(|&(_, b, _)| b != base);
         if op != 2 {
@@ -2074,7 +2074,7 @@ fn start_image_trace(session: &str, state: Arc<Mutex<State>>) -> Option<KernelTr
         }
         let Ok(schema) = schemas.event_schema(rec) else { return };
         if let Some(pid) = get!(Parser::create(rec, &schema), u32, "ProcessId") {
-            let mut s = state.lock().unwrap();
+            let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
             s.images.remove(&pid);
             // A reused pid starts clean instead of inheriting this process's counters.
             s.procs.remove(&pid);

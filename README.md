@@ -28,16 +28,17 @@ Everything is one executable, `kasumi.exe`:
 Build with `cargo build --release`; the program is `target/release/kasumi.exe`. The build embeds
 `assets/kasumi.ico` (drawn by `assets/make-icon.ps1`) when the Windows SDK's rc.exe is installed.
 
-## Background service (for an installer)
+## Background service
 
-`kasumi.exe --install-service` (run as admin, once, by an installer) copies the program to
+Install it from the **Background service** card on the Settings tab (one administrator prompt), or
+run `kasumi.exe --install-service` as admin from an installer. It copies the program to
 `C:\Program Files\Kasumi\kasumi-service.exe` and registers it as a LocalSystem service, like
 Intel PresentMon's. Program Files is used because only administrators can change it: a service
 program in a folder the user can write to would let any program running as the user take over
 the PC. The service does not start with Windows: the overlay starts it when it opens (users
-signed in at the PC may start it, nothing more), and it stops itself 30 s after the overlay
+signed in at the PC may start it, nothing more), and it stops itself 10 s after the overlay
 closes. The overlay only uses a service installed from the same build; otherwise it runs as
-admin. `kasumi.exe --uninstall-service` removes it.
+admin. The card's Remove button, or `kasumi.exe --uninstall-service`, removes it.
 
 ## Widgets
 
@@ -81,17 +82,16 @@ sit; drag a widget to move it, and it snaps to the nearest spot. The button left
 controls slides the stage out (only the settings column stays) and back in; the window remembers
 which way it was left.
 
-The settings column has two tabs:
+The settings column has two tabs, **Widgets** and **Settings**:
 
 - **Widgets**: show in game (the same switch as the show/hide hotkey and the tray menu), then a
   card per widget with its on/off switch. The selected widget's card opens up with its options:
-  for the stats panel its style (Bar is one slim line: the frame generation running (DLSS in green, FSR in
-  red, XeSS in blue) left of the fps while it runs, frame time with a small trace, lows, then
+  for the stats panel its style (Bar is one slim line: the frame generation running (its name, DLSS in green, FSR in
+  red, XeSS in blue) left of the fps while it runs, frame time, lows, then
   GPU, CPU, VRAM and RAM, muted; it stays plain until something goes wrong, when a hitch shows its frame time
-  in red and the limiting part gets a tint. Card is the full panel) and which sections it shows. With the preview hidden, each card also has a spot
-  picker: a small screen with the nine spots. With the preview showing, drag widgets instead.
-  The style changes only the stats panel.
-- **General**: background opacity shared by every widget, the hotkeys (see above), whether
+  in red and the limiting part gets a tint. Card is the full panel) and which sections it shows.
+  The style changes only the stats panel. Drag widgets on the stage to move them.
+- **Settings**: the theme, whether the background is Transparent or Opaque (shared by every widget), the hotkeys (see above), the background service, whether
   closing the settings window quits Kasumi or leaves the overlay in the tray (debug builds always
   quit, so a rebuild never finds a copy still running), and Reset to the built-in values.
 

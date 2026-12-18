@@ -101,7 +101,7 @@ fn serve() -> windows_service::Result<()> {
         ServiceControl::Stop | ServiceControl::Shutdown => {
             stop_flag.store(true, Ordering::SeqCst);
             // The accept loop waits for a client: be one, so it sees the flag.
-            let _ = std::fs::OpenOptions::new().read(true).write(true).open(PIPE);
+            wake_accept_loop();
             ServiceControlHandlerResult::NoError
         }
         ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
@@ -139,13 +139,13 @@ fn serve_pipe(stop: &Arc<AtomicBool>) {
         std::thread::spawn(move || {
             loop {
                 std::thread::sleep(Duration::from_secs(2));
-                let mut s = shared.lock().unwrap();
+                let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
                 if s.clients == 0 && s.idle_since.is_some_and(|t| t.elapsed() > IDLE_STOP) {
                     s.collector = None;
                     stop.store(true, Ordering::SeqCst);
                     drop(s);
                     // The accept loop waits for a client: be one, so it sees the flag.
-                    let _ = std::fs::OpenOptions::new().read(true).write(true).open(PIPE);
+                    wake_accept_loop();
                     return;
                 }
             }
@@ -170,11 +170,30 @@ fn serve_pipe(stop: &Arc<AtomicBool>) {
         }
         let file = unsafe { File::from_raw_handle(pipe.0) };
         // Counted before the thread starts, so the idle timer can't stop the service in between.
-        shared.lock().unwrap().clients += 1;
+        shared.lock().unwrap_or_else(|e| e.into_inner()).clients += 1;
         let shared = shared.clone();
         std::thread::spawn(move || handle_client(file, &shared));
     }
-    shared.lock().unwrap().collector = None;
+    ACCEPT_DONE.store(true, Ordering::SeqCst);
+    shared.lock().unwrap_or_else(|e| e.into_inner()).collector = None;
+}
+
+/// Set when the accept loop has ended.
+static ACCEPT_DONE: AtomicBool = AtomicBool::new(false);
+
+/// The accept loop waits in `ConnectNamedPipe` for a client: connect to the pipe so it wakes and sees
+/// the stop flag. Between two pipe instances there is a moment with nothing to connect to, so keep
+/// trying (on a thread of its own, the control handler must return at once) until the loop has ended.
+fn wake_accept_loop() {
+    std::thread::spawn(|| {
+        for _ in 0..50 {
+            if ACCEPT_DONE.load(Ordering::SeqCst) {
+                return;
+            }
+            let _ = std::fs::OpenOptions::new().read(true).write(true).open(PIPE);
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    });
 }
 
 fn pipe_security() -> Option<SECURITY_ATTRIBUTES> {
@@ -233,7 +252,7 @@ fn handle_client(file: File, shared: &Mutex<Shared>) {
             }
         }
     }
-    let mut s = shared.lock().unwrap();
+    let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
     s.clients -= 1;
     if s.clients == 0 {
         s.idle_since = Some(Instant::now());
@@ -247,7 +266,7 @@ fn answer(request: Request, shared: &Mutex<Shared>) -> Reply {
     if request.pid == 0 {
         return Reply::Stats(None);
     }
-    let mut s = shared.lock().unwrap();
+    let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
     if s.collector.is_none() {
         match Collector::start(SESSION) {
             Ok((collector, _warning)) => s.collector = Some(collector),
@@ -331,12 +350,13 @@ pub fn readiness() -> Readiness {
     let Ok(service) = manager.open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS) else {
         return Readiness::NotInstalled;
     };
+    // A copy from another build is out of date whether or not the service is running now.
+    if installed_copy_differs() {
+        return Readiness::Outdated;
+    }
     match service.query_status() {
         Ok(status) if status.current_state == ServiceState::Running => {}
         _ => return Readiness::Stopped,
-    }
-    if installed_copy_differs() {
-        return Readiness::Outdated;
     }
     match ServiceClient::connect().and_then(|mut c| c.stats(0)) {
         Ok(_) => Readiness::Ready,
@@ -351,11 +371,40 @@ fn service_process_id() -> Option<u32> {
     service.query_status().ok()?.process_id
 }
 
-/// True when the installed service program is not a copy of this one (a newer or older build).
+/// True when the installed service program is not a copy of this one (a newer or older build). The
+/// contents decide, not the file's date: an installer or an archive may not keep it.
 fn installed_copy_differs() -> bool {
+    // Read and compared at most every 2 s: waiting for the service to start asks many times.
+    static LAST: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, differs)) = *last {
+        if at.elapsed() < Duration::from_secs(2) {
+            return differs;
+        }
+    }
+    let differs = compare_installed_copy();
+    *last = Some((Instant::now(), differs));
+    differs
+}
+
+fn compare_installed_copy() -> bool {
+    use std::io::Read as _;
     let (Ok(this), Ok(installed)) = (std::env::current_exe(), install_path()) else { return true };
     let (Ok(a), Ok(b)) = (std::fs::metadata(&this), std::fs::metadata(&installed)) else { return true };
-    a.len() != b.len() || a.modified().ok() != b.modified().ok()
+    if a.len() != b.len() {
+        return true;
+    }
+    let (Ok(mut fa), Ok(mut fb)) = (File::open(&this), File::open(&installed)) else { return true };
+    let (mut xa, mut xb) = (vec![0u8; 1 << 16], vec![0u8; 1 << 16]);
+    let mut left = a.len() as usize;
+    while left > 0 {
+        let n = left.min(xa.len());
+        if fa.read_exact(&mut xa[..n]).is_err() || fb.read_exact(&mut xb[..n]).is_err() || xa[..n] != xb[..n] {
+            return true;
+        }
+        left -= n;
+    }
+    false
 }
 
 // ---- Install and uninstall (run elevated) ----
@@ -375,9 +424,61 @@ fn install_path() -> Result<PathBuf, String> {
     Ok(PathBuf::from(dir).join(INSTALL_DIR).join(INSTALL_EXE))
 }
 
+/// Held by an install or removal while it runs, so a running overlay doesn't start the service again
+/// in the middle of it.
+struct ChangeInProgress(HANDLE);
+
+const CHANGE_MUTEX: windows::core::PCWSTR = windows::core::w!("Local\\KasumiServiceChange");
+
+impl ChangeInProgress {
+    fn begin() -> Option<Self> {
+        unsafe {
+            let mut sd = PSECURITY_DESCRIPTOR::default();
+            // Signed-in users may look for it (synchronize), nothing more.
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                windows::core::w!("D:(A;;0x1F0001;;;SY)(A;;0x1F0001;;;BA)(A;;0x100000;;;IU)"),
+                SDDL_REVISION_1,
+                &mut sd,
+                None,
+            )
+            .ok()?;
+            let sa = SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: sd.0,
+                bInheritHandle: false.into(),
+            };
+            let made = windows::Win32::System::Threading::CreateMutexW(Some(&sa), false, CHANGE_MUTEX);
+            let _ = windows::Win32::Foundation::LocalFree(Some(windows::Win32::Foundation::HLOCAL(sd.0)));
+            made.ok().map(ChangeInProgress)
+        }
+    }
+}
+
+impl Drop for ChangeInProgress {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+/// Whether an install, update or removal of the service is running now (in another process).
+pub fn change_in_progress() -> bool {
+    unsafe {
+        match windows::Win32::System::Threading::OpenMutexW(windows::Win32::System::Threading::SYNCHRONIZATION_SYNCHRONIZE, false, CHANGE_MUTEX) {
+            Ok(h) => {
+                let _ = CloseHandle(h);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+}
+
 /// Copies this program to Program Files and registers it as an on-demand LocalSystem service that
 /// users signed in at this PC may start, or updates the copy and settings if it is already installed.
 pub fn install() -> Result<(), String> {
+    let _busy = ChangeInProgress::begin();
     let path = install_path()?;
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE)
         .map_err(|e| format!("could not open the service manager: {e}"))?;
@@ -480,7 +581,7 @@ pub fn run_elevated(flag: &str) -> Result<(), String> {
         nShow: SW_HIDE.0,
         ..Default::default()
     };
-    unsafe { ShellExecuteExW(&mut info) }.map_err(|_| String::from("the administrator prompt was declined"))?;
+    unsafe { ShellExecuteExW(&mut info) }.map_err(|_| String::from("The administrator prompt was declined"))?;
     let process = info.hProcess;
     let mut code = 1u32;
     unsafe {
@@ -488,12 +589,13 @@ pub fn run_elevated(flag: &str) -> Result<(), String> {
         let _ = GetExitCodeProcess(process, &mut code);
         let _ = CloseHandle(process);
     }
-    if code == 0 { Ok(()) } else { Err(String::from("it did not finish, see the message it showed")) }
+    if code == 0 { Ok(()) } else { Err(String::from("It did not finish, see the message it showed")) }
 }
 
 /// Stops and removes the service and its folder in Program Files (and the one from before the
 /// rename, if it is still there).
 pub fn uninstall() -> Result<(), String> {
+    let _busy = ChangeInProgress::begin();
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
         .map_err(|e| format!("could not open the service manager: {e}"))?;
     let dir = install_dir()?;
@@ -569,14 +671,14 @@ mod tests {
             Reply::Error(e) => assert!(e.starts_with("protocol"), "{e}"),
             Reply::Stats(_) => panic!("accepted a request from another protocol version"),
         }
-        assert!(shared.lock().unwrap().collector.is_none());
+        assert!(shared.lock().unwrap_or_else(|e| e.into_inner()).collector.is_none());
     }
 
     #[test]
     fn probe_does_not_start_tracing() {
         let shared = Mutex::new(Shared::default());
         assert!(matches!(answer(Request { v: PROTOCOL, pid: 0 }, &shared), Reply::Stats(None)));
-        assert!(shared.lock().unwrap().collector.is_none());
+        assert!(shared.lock().unwrap_or_else(|e| e.into_inner()).collector.is_none());
     }
 
     #[test]
