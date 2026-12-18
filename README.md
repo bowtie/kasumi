@@ -48,16 +48,18 @@ Each widget is its own floating window, placed on one of nine spots on the game'
   picked on its card in the settings window.
 - **Frame pacing** (laid out like Special K's): how long the session has run, its average fps, the
   1% and 0.1% lows as bars against that average, the average frame time (and the cap's when a
-  limiter holds the game), render latency, the last 2 s of frame times and their variation, and
+  limiter holds the game), render latency, the latest frame times (one point per frame, as RTSS draws) and their variation, and
   how much of each real frame the GPU and CPU are busy.
 - **Latency** (laid out like Special K's): the GPU and CPU with the fps each could reach on its own;
-  10 s of where a frame's time goes (simulation and render submit with Reflex, present to screen,
+  the latest frames of where a frame's time goes (simulation and render submit with Reflex, present to screen,
   GPU and CPU busy) on a scale in ms and fps, with the GPU and CPU busy levels as bold lines and the
   verdict on the limiting one; then simulation-to-screen latency, the frame interval, and a bar of
   the latency's parts.
 
-The session average and lows count every frame since the game appeared, from frame times kept to
-0.001 ms.
+The lows are measured as Special K measures them, everywhere they show (stats panel, Bar and frame
+pacing): over the last 1000 frames, the 1% low is the frame rate of the mean of the slowest 1% of
+those frames, and the 0.1% low that of the slowest 0.1% (it shows once 500 frames are in). The average
+fps is the mean frame time of the same 1000 frames. They are fixed at 1% and 0.1%, as in Special K.
 
 ## Hotkeys
 

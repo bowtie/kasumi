@@ -3,7 +3,7 @@
 //! last window in front that looked like a game; see `is_game`). A record is `key=value` fields joined
 //! with U+001F; the overlay draws the fields.
 //!
-//! Fields: name, status (only when there is nothing to show), mode, mode_ok (1 if the game is not
+//! Fields: name, pid, status (only when there is nothing to show), mode, mode_ok (1 if the game is not
 //! composed by DWM), fps, real, ratio, shown, p99, gpu_pct, gpu_ms, cpu_ms, limiter, verdict, lat,
 //! ft (comma-separated frame times in ms, oldest first), ft_t0 (system time in 100 ns units where the
 //! first of them starts), fg (1 while the game is in focus or still showing: at least 1/16
@@ -74,14 +74,25 @@ pub fn run(stop: &AtomicBool, use_service: bool, on_line: &mut dyn FnMut(&str) -
     let mut apis = crate::hw::ApiDetector::default();
     let mut hw_fields = String::new();
     let mut hw_read_at: Option<Instant> = None;
+    // The game picked in the settings window, if any: then only it is followed. Read once a second.
+    let mut pinned = String::new();
+    let mut pinned_at: Option<Instant> = None;
     let mut scanned_at: Option<Instant> = None;
     loop {
         std::thread::sleep(Duration::from_millis(33));
         if stop.load(Ordering::Relaxed) {
             return Ok(());
         }
+        if pinned_at.is_none_or(|t| t.elapsed() >= SCAN_INTERVAL) {
+            pinned_at = Some(Instant::now());
+            pinned = crate::config::Config::load().pinned_game;
+        }
+        let allowed = |pid: u32| pinned.is_empty() || process_name(pid).is_some_and(|n| n.eq_ignore_ascii_case(&pinned));
+        if game.is_some_and(|(pid, _)| !allowed(pid)) {
+            game = None;
+        }
         let fg = foreground_pid();
-        if fg != game.map_or(0, |(pid, _)| pid) && is_game(fg, source.stats(fg)?.as_ref()) {
+        if fg != game.map_or(0, |(pid, _)| pid) && allowed(fg) && is_game(fg, source.stats(fg)?.as_ref()) {
             game = Some((fg, Instant::now()));
         }
         // No game yet: also look for one that is on screen without focus (on another monitor, or
@@ -89,7 +100,7 @@ pub fn run(stop: &AtomicBool, use_service: bool, on_line: &mut dyn FnMut(&str) -
         if game.is_none() && scanned_at.is_none_or(|t| t.elapsed() >= SCAN_INTERVAL) {
             scanned_at = Some(Instant::now());
             for pid in crate::collector::visible_window_pids() {
-                if pid != fg && crate::collector::window_in_front(pid) && is_unfocused_game(pid, source.stats(pid)?.as_ref()) {
+                if pid != fg && allowed(pid) && crate::collector::window_in_front(pid) && is_unfocused_game(pid, source.stats(pid)?.as_ref()) {
                     game = Some((pid, Instant::now()));
                     break;
                 }
@@ -100,12 +111,12 @@ pub fn run(stop: &AtomicBool, use_service: bool, on_line: &mut dyn FnMut(&str) -
                 let stats = source.stats(pid)?;
                 if stats.as_ref().is_some_and(|s| s.presented_fps > 0) {
                     game = Some((pid, Instant::now()));
-                    record(pid, stats, &mut apis)
+                    record(pid, pid == fg, stats, &mut apis)
                 } else if last_frames.elapsed() > GAME_TIMEOUT {
                     game = None;
                     waiting()
                 } else {
-                    record(pid, stats, &mut apis)
+                    record(pid, pid == fg, stats, &mut apis)
                 }
             }
             None => waiting(),
@@ -129,6 +140,10 @@ pub fn run(stop: &AtomicBool, use_service: bool, on_line: &mut dyn FnMut(&str) -
             hw_fields = hw_record(gpu, system.read(game_pid));
         }
         line += &hw_fields;
+        if let Some(win) = game.and_then(|(pid, _)| crate::collector::game_window(pid)) {
+            line.push(SEP);
+            line += &format!("gwin={win}");
+        }
         if game.is_some_and(|(pid, _)| pid == fg || crate::collector::window_in_front(pid)) {
             line.push(SEP);
             line += "fg=1";
@@ -213,10 +228,11 @@ fn fg_log(game: &str, pid: u32, kind: Option<&str>, how: &str) {
 }
 
 /// One record for the overlay (frame data of the game).
-fn record(pid: u32, stats: Option<Stats>, apis: &mut crate::hw::ApiDetector) -> String {
+/// `focused`: the game is the foreground window.
+fn record(pid: u32, focused: bool, stats: Option<Stats>, apis: &mut crate::hw::ApiDetector) -> String {
     let name = process_name(pid).unwrap_or_else(|| format!("pid {pid}"));
     let name = name.strip_suffix(".exe").unwrap_or(&name).replace(SEP, " ");
-    let mut r = format!("name={name}");
+    let mut r = format!("name={name}{SEP}pid={pid}");
     let mut field = |k: &str, v: String| {
         let _ = write!(r, "{SEP}{k}={v}");
     };
@@ -232,7 +248,8 @@ fn record(pid: u32, stats: Option<Stats>, apis: &mut crate::hw::ApiDetector) -> 
         m if m.starts_with("composed") => ("Composed (DWM)", false),
         _ => ("Unknown", true),
     };
-    field("api", apis.api(pid, &st.runtime, &st.present_stacks));
+    let api = apis.api(pid, &st.runtime, &st.present_stacks, &st.images);
+    field("api", api.clone());
     field("mode", mode.into());
     field("mode_ok", (ok as u8).to_string());
     field("fps", st.presented_fps.to_string());
@@ -244,7 +261,7 @@ fn record(pid: u32, stats: Option<Stats>, apis: &mut crate::hw::ApiDetector) -> 
             field("fg_kind", kind.into());
         }
         if ratio > 1.05 {
-            fg_log(&name, pid, kind, &how);
+            fg_log(&name, pid, kind, &format!("{how}; render API {api}"));
         }
     }
     // Frames on screen are tracked for direct flips only. A game that DWM composes (windowed, or
@@ -270,8 +287,32 @@ fn record(pid: u32, stats: Option<Stats>, apis: &mut crate::hw::ApiDetector) -> 
     if let Some(v) = st.verdict() {
         field("verdict", v.into());
     }
+    for (k, v) in [("fs_sim", st.fast.sim), ("fs_submit", st.fast.submit), ("fs_cpu", st.fast.cpu), ("fs_gpu", st.fast.gpu), ("fs_total", st.fast.total)] {
+        if let Some(v) = v {
+            field(k, format!("{v:.3}"));
+        }
+    }
+    if let Some(b) = st.bound() {
+        field("bound", b.into());
+    }
     if let Some(cap) = st.cap_fps() {
         field("cap", format!("{cap:.0}"));
+    }
+    field("pms", format!("{:.3}", st.present_avg_ms));
+    if st.displayed_fps > 0 {
+        field("dms", format!("{:.3}", st.display_avg_ms));
+    }
+    // Figures built on when frames reach the screen (animation error, dropped frames, scanout) only
+    // while the game has focus: without it Windows handles its frames differently and screen times go
+    // missing, so shown frames read as dropped and the other figures are off.
+    if let Some(a) = st.anim_error_ms.filter(|_| focused) {
+        field("anim", format!("{a:.2}"));
+    }
+    if focused {
+        field("dropped", st.dropped.to_string());
+    }
+    if let Some(i) = st.idle_ms {
+        field("idle", format!("{i:.3}"));
     }
     if let Some(l) = st.latency_ms {
         field("lat", format!("{l:.2}"));
@@ -282,13 +323,29 @@ fn record(pid: u32, stats: Option<Stats>, apis: &mut crate::hw::ApiDetector) -> 
         field("t_submit", format!("{:.2}", c.submit));
         field("t_present", format!("{:.2}", c.present));
     }
-    if let Some(t) = st.to_screen_ms {
+    if let Some(t) = st.to_screen_ms.filter(|_| focused) {
         field("to_screen", format!("{t:.2}"));
+    }
+    if let Some(a) = st.input_age_ms {
+        field("input_age", format!("{a:.2}"));
     }
     field("ft_sd", format!("{:.3}", st.display_stddev_ms));
     let ft: Vec<String> = st.frame_times_ms.iter().map(|t| format!("{t:.3}")).collect();
     field("ft", ft.join(","));
     field("ft_t0", st.frame_times_t0.to_string());
+    let fp: Vec<String> = st.present_gaps_ms.iter().map(|t| format!("{t:.3}")).collect();
+    field("fp", fp.join(","));
+    field("fp_t0", st.present_t0.to_string());
+    // Per-frame stage times for the latency graph: offsets from `fl_t0` in ms, then the value.
+    let t0 = st.frame_pts.sim.iter().chain(&st.frame_pts.submit).chain(&st.frame_pts.scanout).chain(&st.frame_pts.cpu).chain(&st.frame_pts.gpu).map(|p| p.0).min().unwrap_or(0);
+    field("fl_t0", t0.to_string());
+    for (key, pts) in [("fl_sim", &st.frame_pts.sim), ("fl_submit", &st.frame_pts.submit), ("fl_scan", &st.frame_pts.scanout), ("fl_cpu", &st.frame_pts.cpu), ("fl_gpu", &st.frame_pts.gpu)] {
+        if key == "fl_scan" && !focused {
+            continue;
+        }
+        let v: Vec<String> = pts.iter().map(|&(t, ms)| format!("{:.1}:{ms:.3}", (t - t0) as f64 / 10_000.0)).collect();
+        field(key, v.join(","));
+    }
     r
 }
 

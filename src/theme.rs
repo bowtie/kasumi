@@ -41,8 +41,10 @@ pub struct Colors {
 
 /// Kasumi's own colours: Tokyo Night, the look before themes existed.
 const DEFAULT: Colors = Colors {
-    panel: 0x24283b,
-    section: 0x2f334d,
+    // Tokyo Night's own background (not Storm's 0x24283b); its highlight for the graph boxes inside,
+    // a step lighter (they are drawn half see-through); its gutter for dividers and bar tracks.
+    panel: 0x1a1b26,
+    section: 0x292e42,
     divider: 0x3b4261,
     fg: 0xc0caf5,
     dim: 0x9aa5ce,
@@ -74,6 +76,11 @@ fn mix(a: u32, b: u32, t: f32) -> u32 {
         (x + (y - x) * t).round().clamp(0.0, 255.0) as u32
     };
     (ch(16) << 16) | (ch(8) << 8) | ch(0)
+}
+
+/// `c` darkened towards black: `t` = 0 keeps it, 1 is black.
+pub fn darken(c: u32, t: f32) -> u32 {
+    mix(c, 0x000000, t)
 }
 
 /// Relative luminance (WCAG).
@@ -110,7 +117,8 @@ fn from_palette([neutral, ink, primary, accent, success, warning, error, info]: 
     let on_panel = |c: u32| legible(c, panel, ink, 3.5);
     Colors {
         panel,
-        section: mix(neutral, ink, 0.14),
+        // The graph boxes sit a step lighter than the panel, as in the default theme.
+        section: mix(neutral, ink, 0.16),
         divider: mix(neutral, ink, 0.22),
         fg: ink,
         dim: mix(ink, panel, 0.25),
@@ -136,7 +144,7 @@ fn from_palette([neutral, ink, primary, accent, success, warning, error, info]: 
     }
 }
 
-/// All the themes: Kasumi's own first (id ""), then the opencode ones by name.
+/// All the themes: Kasumi's own first (id ""), then the rest by name.
 fn all() -> &'static [(&'static str, &'static str, Colors)] {
     static ALL: OnceLock<Vec<(&'static str, &'static str, Colors)>> = OnceLock::new();
     ALL.get_or_init(|| {
@@ -171,6 +179,12 @@ pub fn exists(id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_theme_list_fills_its_last_row() {
+        // The picker shows two tiles to a row.
+        assert_eq!(all().len() % 2, 0, "{} themes leave the last one alone in its row", all().len());
+    }
+
 
     #[test]
     fn every_theme_reads_on_its_own_background() {
@@ -199,5 +213,17 @@ mod tests {
     fn mix_ends_are_the_inputs() {
         assert_eq!(mix(0x102030, 0xf0e0d0, 0.0), 0x102030);
         assert_eq!(mix(0x102030, 0xf0e0d0, 1.0), 0xf0e0d0);
+    }
+}
+
+/// The theme's own scale for loads and spreads, from good to bad: its green, yellow, orange and red,
+/// in steps, so every widget stays in the theme's palette. The widgets use it for the frame-time line,
+/// the load gauges, the lows bars and the variation.
+pub fn heat(colors: &Colors, t: f32) -> u32 {
+    match t {
+        t if t < 0.3 => colors.green,
+        t if t < 0.55 => colors.yellow,
+        t if t < 0.8 => colors.orange,
+        _ => colors.red,
     }
 }

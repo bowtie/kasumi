@@ -8,5 +8,6 @@ pub mod hw;
 pub mod quit;
 pub mod service;
 pub mod settings_ui;
+pub mod status;
 pub mod theme;
 pub mod themes_data;

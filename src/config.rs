@@ -8,21 +8,27 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-fn default_opacity() -> f32 { 0.94 }
+fn default_opacity() -> f32 { TRANSPARENT }
+/// The overlay's two looks: see-through, the game showing behind it while the chips stay readable
+/// over bright scenes, or solid.
+pub const TRANSPARENT: f32 = 0.88;
+pub const OPAQUE: f32 = 1.0;
+/// The config keys of some Bar groups.
+fn keys(groups: &[BarGroup]) -> Vec<String> {
+    groups.iter().map(|g| g.key().to_string()).collect()
+}
+
 fn t() -> bool { true }
 
-/// Panel geometry shared by the overlay, its preview and the blur host window (96-dpi units).
+/// Panel geometry shared by the overlay and its preview (96-dpi units).
 pub const PANEL_WIDTH: f32 = 420.0;
 pub const PANEL_RADIUS: f32 = 14.0;
-pub const GLASS_RADIUS: f32 = 8.0;
-/// The tint drawn over the blurred backdrop, as a fraction of the opacity setting.
-pub const GLASS_TINT: f32 = 0.6;
 /// Gap between the panel and the edges of the game's monitor (96-dpi units).
 pub const PANEL_MARGIN: f32 = 20.0;
 /// Size of the frame pacing widget (96-dpi units).
-pub const PACING_SIZE: (f32, f32) = (440.0, 212.0);
+pub const PACING_SIZE: (f32, f32) = (560.0, 324.0);
 /// Size of the latency widget (96-dpi units).
-pub const LATENCY_SIZE: (f32, f32) = (520.0, 288.0);
+pub const LATENCY_SIZE: (f32, f32) = (780.0, 366.0);
 
 /// A floating widget next to the main panel: whether it shows, and its spot on the game's monitor
 /// (0 = left/top edge, 0.5 = center, 1 = right/bottom edge, like the panel).
@@ -75,16 +81,17 @@ impl PanelStyle {
 /// Width of the overlay's panel window: the widest style, a bar with every section.
 pub const PANEL_WINDOW_WIDTH: f32 = 1200.0;
 /// Height of the Bar strip and its padding at each end (96-dpi units).
-pub const BAR_HEIGHT: f32 = 34.0;
-pub const BAR_PAD: f32 = 14.0;
+pub const BAR_HEIGHT: f32 = 40.0;
+pub const BAR_PAD: f32 = 9.0;
+/// The Bar's corners: the chips' own 4 px plus the 9 px of room around them, so the curves run
+/// parallel.
+pub const BAR_RADIUS: f32 = 13.0;
 /// Space between two Bar groups; spacing alone sets them apart.
-pub const BAR_SEP: f32 = 18.0;
-/// Width of the Bar's frame-time trace.
-pub const BAR_TRACE_W: f32 = 48.0;
+pub const BAR_SEP: f32 = 6.0;
 /// Advance of one character of the Bar's monospace fonts (Maple Mono, 0.6 em): the big fps
-/// number (17 px) and everything else (12 px). Used to size the Bar before it is drawn.
-pub const BAR_CH_BIG: f32 = 10.2;
-pub const BAR_CH: f32 = 7.2;
+/// number (20 px) and everything else (14 px). Used to size the Bar before it is drawn.
+pub const BAR_CH_BIG: f32 = 12.0;
+pub const BAR_CH: f32 = 8.4;
 
 /// The Bar's groups, in order. Each takes the room of its widest usual text (`template`), so the
 /// Bar keeps one width while the numbers change.
@@ -94,9 +101,9 @@ pub enum BarGroup {
     FrameGen,
     /// The fps: always shown.
     Fps,
-    /// Frame time, and the frame-time trace when the graph section is on: always shown.
+    /// Frame time.
     Frame,
-    /// 1% and 0.1% lows.
+    /// 1% and 0.1% lows, labelled. Off by default (the Card has them).
     Lows,
     /// GPU load and temperature.
     Gpu,
@@ -108,6 +115,8 @@ pub enum BarGroup {
     Ram,
     /// Latency (sim to screen).
     Latency,
+    /// The render API as a badge ("DX12", "Vulkan").
+    Api,
 }
 
 /// One piece of a Bar group's template: its text, whether it uses the big font, and the space
@@ -116,20 +125,71 @@ pub type BarToken = (&'static str, bool, f32);
 
 
 impl BarGroup {
+    /// Every group, in the default order.
+    pub const ALL: [BarGroup; 10] = [
+        BarGroup::Api,
+        BarGroup::FrameGen,
+        BarGroup::Fps,
+        BarGroup::Frame,
+        BarGroup::Lows,
+        BarGroup::Gpu,
+        BarGroup::Cpu,
+        BarGroup::Vram,
+        BarGroup::Ram,
+        BarGroup::Latency,
+    ];
+
+    /// The name the config file and the settings list use.
+    pub fn key(self) -> &'static str {
+        match self {
+            BarGroup::Api => "api",
+            BarGroup::FrameGen => "framegen",
+            BarGroup::Fps => "fps",
+            BarGroup::Frame => "frame",
+            BarGroup::Lows => "lows",
+            BarGroup::Gpu => "gpu",
+            BarGroup::Cpu => "cpu",
+            BarGroup::Vram => "vram",
+            BarGroup::Ram => "ram",
+            BarGroup::Latency => "latency",
+        }
+    }
+
+    /// What the settings list calls it.
+    pub fn name(self) -> &'static str {
+        match self {
+            BarGroup::Api => "Graphics API",
+            BarGroup::FrameGen => "Frame generation",
+            BarGroup::Fps => "FPS",
+            BarGroup::Frame => "Frame time",
+            BarGroup::Lows => "1% and 0.1% lows",
+            BarGroup::Gpu => "GPU load",
+            BarGroup::Cpu => "CPU load",
+            BarGroup::Vram => "Video memory",
+            BarGroup::Ram => "System memory",
+            BarGroup::Latency => "Latency",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<BarGroup> {
+        BarGroup::ALL.into_iter().find(|g| g.key() == key)
+    }
+
     /// The group's widest usual text, piece by piece.
     /// The frame group depends on the graph.
-    pub fn template(self, cfg: &Config) -> &'static [BarToken] {
+    pub fn template(self, _cfg: &Config) -> &'static [BarToken] {
+        // Each chip half takes 12 px of padding, counted as the space before it.
         match self {
-            BarGroup::FrameGen => &[("DLSS 4×", false, 0.0)],
-            BarGroup::Fps => &[("000", true, 0.0), ("fps", false, 3.0)],
-            BarGroup::Frame if cfg.show_graph => &[("00.0", false, 0.0), ("ms", false, 2.0), ("", false, 8.0 + BAR_TRACE_W)],
-            BarGroup::Frame => &[("00.0", false, 0.0), ("ms", false, 2.0)],
-            BarGroup::Lows => &[("low", false, 0.0), ("000", false, 5.0), ("/", false, 2.0), ("000", false, 2.0)],
-            BarGroup::Gpu => &[("GPU", false, 0.0), ("00", false, 6.0), ("%", false, 1.0), ("00", false, 6.0), ("°", false, 1.0)],
-            BarGroup::Cpu => &[("CPU", false, 0.0), ("00", false, 6.0), ("%", false, 1.0)],
-            BarGroup::Vram => &[("VRAM", false, 0.0), ("00.0", false, 5.0), ("G", false, 1.0)],
-            BarGroup::Ram => &[("RAM", false, 0.0), ("00.0", false, 5.0), ("G", false, 1.0)],
-            BarGroup::Latency => &[("LAT", false, 0.0), ("00", false, 5.0), ("ms", false, 2.0)],
+            BarGroup::FrameGen => &[("DLSS 2×", false, 12.0), ("000", false, 12.0)],
+            BarGroup::Fps => &[("FPS", false, 12.0), ("000", true, 12.0)],
+            BarGroup::Api => &[("DX12", false, 12.0)],
+            BarGroup::Frame => &[("FT", false, 12.0), ("00.0 ms", false, 12.0)],
+            BarGroup::Lows => &[("LOW", false, 12.0), ("000 / 000", false, 12.0)],
+            BarGroup::Gpu => &[("GPU", false, 12.0), ("00%", false, 12.0)],
+            BarGroup::Cpu => &[("CPU", false, 12.0), ("00%", false, 12.0)],
+            BarGroup::Vram => &[("VRAM", false, 12.0), ("00.0 GB", false, 12.0)],
+            BarGroup::Ram => &[("RAM", false, 12.0), ("00.0 GB", false, 12.0)],
+            BarGroup::Latency => &[("LAT", false, 12.0), ("00 ms", false, 12.0)],
         }
     }
 
@@ -313,11 +373,33 @@ pub struct Config {
     /// Whether the overlay shows in game. Ctrl+Shift+F11, the tray menu and the settings window
     /// all flip this one flag.
     pub enabled: bool,
-    /// Panel background opacity, 0.3 .. 1.0.
+    /// Panel background opacity, `TRANSPARENT` .. 1.0.
     pub opacity: f32,
     /// Panel position on the game's monitor: 0 = left/top edge, 0.5 = center, 1 = right/bottom edge.
     pub pos_x: f32,
     pub pos_y: f32,
+    /// Where the Bar sits (same meaning as `pos_x` / `pos_y`, which are the Card's spot): each style
+    /// keeps its own. New installs start the Bar at the top centre and the Card at the top left.
+    pub bar_x: f32,
+    pub bar_y: f32,
+    /// The Bar attached to the top or bottom edge of the screen, centred, with only its other two
+    /// corners rounded (a notch), instead of floating at its spot.
+    pub bar_notch: bool,
+    /// The notch on the bottom edge of the screen instead of the top.
+    pub notch_bottom: bool,
+    /// The groups the floating Bar shows (keys, see `BarGroup::key`; the fps always shows).
+    pub bar_shown: Vec<String>,
+    /// The groups the Notch shows: its own set, leaner by default.
+    pub notch_shown: Vec<String>,
+    /// The Bar's groups in the order the user arranged them (keys, see `BarGroup::key`). Groups missing
+    /// from the list go at the end in their default order.
+    /// VRAM in the Bar and Notch: what the whole system uses instead of the game alone.
+    pub bar_vram_system: bool,
+    /// RAM in the Bar and Notch, the same way.
+    pub bar_ram_system: bool,
+    pub bar_order: Vec<String>,
+    /// The Notch's own order, the same way.
+    pub notch_order: Vec<String>,
     pub show_graph: bool,
     pub show_lows: bool,
     pub show_framegen: bool,
@@ -342,6 +424,9 @@ pub struct Config {
     /// Whether closing the settings window quits Kasumi (the overlay too) instead of leaving it in
     /// the tray. Debug builds always quit; see `quits_on_close`.
     pub close_quits: bool,
+    /// The game the overlay follows, by file name ("Client-Win64-Shipping.exe"), or "" to follow
+    /// whichever game is in front.
+    pub pinned_game: String,
     /// The colour theme: the id of an opencode theme (see `kasumi::theme`), or "" for Kasumi's own.
     pub theme: String,
 }
@@ -353,6 +438,16 @@ impl Default for Config {
             opacity: default_opacity(),
             pos_x: 0.0,
             pos_y: 0.0,
+            bar_x: 0.5,
+            bar_y: 0.0,
+            bar_notch: false,
+            notch_bottom: false,
+            bar_shown: keys(&[BarGroup::Api, BarGroup::FrameGen, BarGroup::Frame, BarGroup::Gpu, BarGroup::Cpu, BarGroup::Vram, BarGroup::Ram, BarGroup::Latency]),
+            notch_shown: keys(&[BarGroup::FrameGen, BarGroup::Frame, BarGroup::Gpu, BarGroup::Cpu, BarGroup::Latency]),
+            bar_vram_system: false,
+            bar_ram_system: false,
+            bar_order: Vec::new(),
+            notch_order: Vec::new(),
             show_graph: t(),
             show_lows: t(),
             show_framegen: t(),
@@ -370,6 +465,7 @@ impl Default for Config {
             compact: false,
             close_quits: false,
             theme: String::new(),
+            pinned_game: String::new(),
         }
     }
 }
@@ -411,9 +507,11 @@ impl Config {
     }
 
     pub fn sanitize(&mut self) {
-        self.opacity = self.opacity.clamp(0.3, 1.0);
+        self.opacity = self.opacity.clamp(TRANSPARENT, 1.0);
         self.pos_x = self.pos_x.clamp(0.0, 1.0);
         self.pos_y = self.pos_y.clamp(0.0, 1.0);
+        self.bar_x = self.bar_x.clamp(0.0, 1.0);
+        self.bar_y = self.bar_y.clamp(0.0, 1.0);
         self.pacing.sanitize();
         self.latency.sanitize();
         if !crate::theme::exists(&self.theme) {
@@ -424,7 +522,15 @@ impl Config {
     /// Top-left of the panel in physical pixels for a work area `(left, top, right, bottom)`.
     /// `panel_w` and `panel_h` are the panel's physical pixel size; the margin is `PANEL_MARGIN`.
     pub fn panel_position(&self, work: (i32, i32, i32, i32), panel_w: i32, panel_h: i32, scale: f32) -> (i32, i32) {
-        place(self.pos_x, self.pos_y, work, panel_w, panel_h, scale)
+        match self.style {
+            PanelStyle::Card => place(self.pos_x, self.pos_y, work, panel_w, panel_h, scale),
+            // Stuck to the top or bottom edge, no margin, centred.
+            PanelStyle::Bar if self.bar_notch => {
+                let x = work.0 + (((work.2 - work.0) - panel_w).max(0) as f32 / 2.0).round() as i32;
+                (x, if self.notch_bottom { work.3 - panel_h } else { work.1 })
+            }
+            PanelStyle::Bar => place(self.bar_x, self.bar_y, work, panel_w, panel_h, scale),
+        }
     }
 
     /// Whether closing the settings window quits Kasumi: always in debug builds, so a rebuild never
@@ -436,20 +542,62 @@ impl Config {
     /// The Bar's groups for the shown sections, in order. The frame graph does not fit a strip
     /// and is left out; the verdict tints the GPU or CPU label instead of a group of its own.
     pub fn bar_groups(&self) -> Vec<BarGroup> {
-        [
-            (BarGroup::FrameGen, self.show_framegen),
-            (BarGroup::Fps, true),
-            (BarGroup::Frame, true),
-            (BarGroup::Lows, self.show_lows),
-            (BarGroup::Gpu, self.show_gpu),
-            (BarGroup::Cpu, self.show_cpu),
-            (BarGroup::Vram, self.show_vram),
-            (BarGroup::Ram, self.show_ram),
-            (BarGroup::Latency, self.show_latency),
-        ]
-        .into_iter()
-        .filter_map(|(g, on)| on.then_some(g))
-        .collect()
+        self.bar_order().into_iter().filter(|&g| self.bar_group_on(g).unwrap_or(true)).collect()
+    }
+
+    /// Every Bar group in the order the user chose (shown or not).
+    pub fn bar_order(&self) -> Vec<BarGroup> {
+        let mut order: Vec<BarGroup> = Vec::new();
+        let saved = if self.bar_notch { &self.notch_order } else { &self.bar_order };
+        for key in saved {
+            if let Some(g) = BarGroup::from_key(key).filter(|g| !order.contains(g)) {
+                order.push(g);
+            }
+        }
+        for g in BarGroup::ALL {
+            if !order.contains(&g) {
+                order.push(g);
+            }
+        }
+        order
+    }
+
+    /// The shown groups of the strip in use: the Notch keeps its own set apart from the Bar.
+    fn strip_shown(&self) -> &Vec<String> {
+        if self.bar_notch { &self.notch_shown } else { &self.bar_shown }
+    }
+
+    /// Whether a group is switched on in the strip in use, or None for the fps, which always shows.
+    pub fn bar_group_on(&self, g: BarGroup) -> Option<bool> {
+        (g != BarGroup::Fps).then(|| self.strip_shown().iter().any(|k| k == g.key()))
+    }
+
+    /// Switches a group on or off in the strip in use (the fps ignores it).
+    pub fn toggle_bar_group(&mut self, g: BarGroup) {
+        if g == BarGroup::Fps {
+            return;
+        }
+        let shown = if self.bar_notch { &mut self.notch_shown } else { &mut self.bar_shown };
+        match shown.iter().position(|k| k == g.key()) {
+            Some(i) => {
+                shown.remove(i);
+            }
+            None => shown.push(g.key().to_string()),
+        }
+    }
+
+    /// Moves group `from` to where `to` is in the Bar's order.
+    pub fn move_bar_group(&mut self, from: BarGroup, to: BarGroup) {
+        let mut order = self.bar_order();
+        let (Some(a), Some(b)) = (order.iter().position(|&g| g == from), order.iter().position(|&g| g == to)) else { return };
+        let g = order.remove(a);
+        order.insert(b, g);
+        let keys = order.into_iter().map(|g| g.key().to_string()).collect();
+        if self.bar_notch {
+            self.notch_order = keys;
+        } else {
+            self.bar_order = keys;
+        }
     }
 
     /// Estimated Bar width for the shown sections (the overlay measures the real one).
@@ -457,6 +605,34 @@ impl Config {
         let groups = self.bar_groups();
         let text: f32 = groups.iter().map(|g| g.estimate(self)).sum();
         text + (groups.len() as f32 - 1.0) * BAR_SEP + 2.0 * BAR_PAD
+    }
+
+    /// Whether the stats panel is the Bar attached to the top or bottom edge.
+    pub fn notched(&self) -> bool {
+        self.style == PanelStyle::Bar && self.bar_notch
+    }
+
+    /// The spot of the stats panel in its style (the notch: centred, at the top or bottom).
+    pub fn panel_spot(&self) -> (f32, f32) {
+        match self.style {
+            PanelStyle::Card => (self.pos_x, self.pos_y),
+            PanelStyle::Bar if self.bar_notch => (0.5, if self.notch_bottom { 1.0 } else { 0.0 }),
+            PanelStyle::Bar => (self.bar_x, self.bar_y),
+        }
+    }
+
+    /// Moves the stats panel in its style; the notch only flips between the top and bottom edges
+    /// (a spot in the middle keeps the edge it has).
+    pub fn set_panel_spot(&mut self, (x, y): (f32, f32)) {
+        match self.style {
+            PanelStyle::Card => (self.pos_x, self.pos_y) = (x, y),
+            PanelStyle::Bar if self.bar_notch => {
+                if y != 0.5 {
+                    self.notch_bottom = y > 0.5;
+                }
+            }
+            PanelStyle::Bar => (self.bar_x, self.bar_y) = (x, y),
+        }
     }
 
     /// Size of the stats panel in its style, in 96-dpi units.
@@ -533,6 +709,73 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bar_groups_follow_the_chosen_order() {
+        let mut c = Config::default();
+        assert_eq!(c.bar_order()[0], BarGroup::Api, "the API leads by default");
+        c.move_bar_group(BarGroup::Latency, BarGroup::Fps);
+        let order = c.bar_order();
+        assert_eq!(order.iter().position(|&g| g == BarGroup::Latency), Some(2));
+        assert_eq!(order.len(), BarGroup::ALL.len());
+        c.bar_order.push("nonsense".into());
+        c.bar_order.push("fps".into());
+        assert_eq!(c.bar_order().len(), BarGroup::ALL.len(), "unknown and repeated keys are ignored");
+        assert_eq!(c.bar_groups()[0], BarGroup::Api);
+    }
+
+    #[test]
+    fn the_notch_flips_between_the_top_and_bottom_edges() {
+        let mut c = Config::default();
+        c.style = PanelStyle::Bar;
+        c.bar_notch = true;
+        let work = (0, 0, 1920, 1080);
+        assert_eq!(c.panel_position(work, 800, 40, 1.0), (560, 0));
+        c.set_panel_spot((0.5, 1.0));
+        assert!(c.notch_bottom);
+        assert_eq!(c.panel_position(work, 800, 40, 1.0), (560, 1040));
+        c.set_panel_spot((1.0, 0.5));
+        assert!(c.notch_bottom, "a drop in the middle keeps the edge");
+        c.set_panel_spot((0.0, 0.0));
+        assert!(!c.notch_bottom);
+    }
+
+    #[test]
+    fn the_notch_keeps_its_own_leaner_set_of_groups() {
+        let mut c = Config::default();
+        c.style = PanelStyle::Bar;
+        assert!(!c.bar_groups().contains(&BarGroup::Lows), "lows start off: the Card has them");
+        assert!(c.bar_groups().contains(&BarGroup::Vram));
+        c.bar_notch = true;
+        assert!(!c.bar_groups().contains(&BarGroup::Vram), "the notch starts leaner");
+        c.toggle_bar_group(BarGroup::Lows);
+        assert!(c.bar_groups().contains(&BarGroup::Lows));
+        c.bar_notch = false;
+        assert!(!c.bar_groups().contains(&BarGroup::Lows), "switching in the notch leaves the bar alone");
+        assert_eq!(c.bar_group_on(BarGroup::Fps), None, "the fps always shows");
+        c.bar_notch = true;
+        c.move_bar_group(BarGroup::Latency, BarGroup::Api);
+        assert_eq!(c.bar_order()[0], BarGroup::Latency);
+        c.bar_notch = false;
+        assert_eq!(c.bar_order()[0], BarGroup::Api, "the notch keeps its own order");
+    }
+
+    #[test]
+    fn each_style_has_its_own_spot_and_the_notch_sticks_to_an_edge() {
+        let work = (0, 0, 1920, 1080);
+        let mut c = Config::default();
+        assert_eq!(c.style, PanelStyle::Card);
+        assert_eq!(c.panel_spot(), (0.0, 0.0), "the card starts top left");
+        c.style = PanelStyle::Bar;
+        assert_eq!(c.panel_spot(), (0.5, 0.0), "the bar starts top centre");
+        c.set_panel_spot((1.0, 1.0));
+        c.style = PanelStyle::Card;
+        assert_eq!(c.panel_spot(), (0.0, 0.0), "moving the bar leaves the card alone");
+        c.style = PanelStyle::Bar;
+        c.bar_notch = true;
+        c.set_panel_spot((1.0, 0.5));
+        assert_eq!(c.panel_position(work, 600, 34, 1.0), (660, 0), "centred and flush with the top edge");
+    }
+
+    #[test]
     fn missing_or_corrupt_config_falls_back_to_defaults_and_round_trips() {
         let dir = std::env::temp_dir().join(format!("kasumi-config-test-{}", std::process::id()));
         let path = dir.join("config.json");
@@ -541,7 +784,7 @@ mod tests {
 
         let mut c = Config::default();
         c.enabled = false;
-        c.opacity = 0.5;
+        c.opacity = 0.9;
         c.pos_x = 0.5;
         c.pos_y = 1.0;
         c.show_graph = false;
@@ -596,8 +839,11 @@ mod tests {
         let all = c.panel_size().0;
         assert!(all > 500.0 && all < PANEL_WINDOW_WIDTH, "every section fits the window: {all}");
         let gpu = BarGroup::Gpu.estimate(&c) + BAR_SEP;
-        c.show_gpu = false;
+        c.toggle_bar_group(BarGroup::Gpu);
         assert!((c.panel_size().0 - (all - gpu)).abs() < 0.01, "a switched-off section leaves the bar");
+        c.bar_shown = keys(&BarGroup::ALL);
+        let every = c.panel_size().0;
+        assert!(every < PANEL_WINDOW_WIDTH, "every group at once fits the window: {every}");
         assert_eq!(c.panel_size().1, BAR_HEIGHT);
         c.show_graph = false;
         assert!(c.bar_groups().contains(&BarGroup::Fps), "fps always shows");

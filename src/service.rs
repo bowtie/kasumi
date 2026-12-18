@@ -4,9 +4,9 @@
 //! it. Like Intel PresentMon's shared service it runs as LocalSystem from Program Files.
 //!
 //! - It starts on demand, not with Windows: the overlay starts it when it opens (users signed in
-//!   at this PC may start it, nothing more), and it stops itself 30 s after the last client leaves.
+//!   at this PC may start it, nothing more), and it stops itself 10 s after the last client leaves.
 //! - Clients talk to it over the named pipe `\\.\pipe\Kasumi`: one JSON request per line
-//!   (`{"v":1,"pid":1234}`), one JSON reply per line (that process's `Stats`, or an error). Nothing
+//!   (`{"v":2,"pid":1234}`), one JSON reply per line (that process's `Stats`, or an error). Nothing
 //!   else is accepted: no raw events, no commands.
 //! - The pipe accepts only local clients signed in at this PC (not network or service logons), and
 //!   the overlay checks that the pipe really belongs to the service before trusting it.
@@ -53,7 +53,9 @@ const INSTALL_DIR: &str = "Kasumi";
 const INSTALL_EXE: &str = "kasumi-service.exe";
 /// Bump when `Request`, `Reply` or `Stats` change shape.
 const PROTOCOL: u32 = 2;
-const IDLE_STOP: Duration = Duration::from_secs(30);
+/// How long the service waits with no client before it stops itself: long enough for the overlay
+/// to restart, short enough that tracing doesn't outlive it.
+const IDLE_STOP: Duration = Duration::from_secs(10);
 /// The service's access: the defaults (SYSTEM and Administrators manage it, users signed in at this
 /// PC and services may query it), plus start (RP) for users signed in at this PC, so the overlay can
 /// start it without admin rights. Stopping and changing it stay with administrators.
@@ -128,7 +130,7 @@ struct Shared {
 }
 
 fn serve_pipe(stop: &Arc<AtomicBool>) {
-    // Started on demand: when no client comes, or 30 s after the last one leaves, stop the tracing
+    // Started on demand: when no client comes, or shortly after the last one leaves, stop the tracing
     // and the service.
     let shared = Arc::new(Mutex::new(Shared { idle_since: Some(Instant::now()), ..Shared::default() }));
     {
@@ -136,7 +138,7 @@ fn serve_pipe(stop: &Arc<AtomicBool>) {
         let stop = stop.clone();
         std::thread::spawn(move || {
             loop {
-                std::thread::sleep(Duration::from_secs(5));
+                std::thread::sleep(Duration::from_secs(2));
                 let mut s = shared.lock().unwrap();
                 if s.clients == 0 && s.idle_since.is_some_and(|t| t.elapsed() > IDLE_STOP) {
                     s.collector = None;
@@ -167,6 +169,8 @@ fn serve_pipe(stop: &Arc<AtomicBool>) {
             continue;
         }
         let file = unsafe { File::from_raw_handle(pipe.0) };
+        // Counted before the thread starts, so the idle timer can't stop the service in between.
+        shared.lock().unwrap().clients += 1;
         let shared = shared.clone();
         std::thread::spawn(move || handle_client(file, &shared));
     }
@@ -207,8 +211,8 @@ fn create_pipe_instance(security: &SECURITY_ATTRIBUTES, first: bool) -> Option<H
     (!pipe.is_invalid()).then_some(pipe)
 }
 
+/// Serves one client; the caller has already counted it in `Shared::clients`.
 fn handle_client(file: File, shared: &Mutex<Shared>) {
-    shared.lock().unwrap().clients += 1;
     if let Ok(mut writer) = file.try_clone() {
         let mut reader = BufReader::new(file);
         loop {
@@ -455,6 +459,36 @@ pub fn start_on_demand() -> bool {
         std::thread::sleep(Duration::from_millis(250));
     }
     false
+}
+
+/// Runs this program again as administrator with `flag` (`--install-service` or
+/// `--uninstall-service`, one UAC prompt) and waits for it to finish.
+pub fn run_elevated(flag: &str) -> Result<(), String> {
+    use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
+    use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+    use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+    use windows::core::{w, PCWSTR};
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe: Vec<u16> = exe.as_os_str().to_string_lossy().encode_utf16().chain([0]).collect();
+    let params: Vec<u16> = flag.encode_utf16().chain([0]).collect();
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS,
+        lpVerb: w!("runas"),
+        lpFile: PCWSTR(exe.as_ptr()),
+        lpParameters: PCWSTR(params.as_ptr()),
+        nShow: SW_HIDE.0,
+        ..Default::default()
+    };
+    unsafe { ShellExecuteExW(&mut info) }.map_err(|_| String::from("the administrator prompt was declined"))?;
+    let process = info.hProcess;
+    let mut code = 1u32;
+    unsafe {
+        WaitForSingleObject(process, INFINITE);
+        let _ = GetExitCodeProcess(process, &mut code);
+        let _ = CloseHandle(process);
+    }
+    if code == 0 { Ok(()) } else { Err(String::from("it did not finish, see the message it showed")) }
 }
 
 /// Stops and removes the service and its folder in Program Files (and the one from before the

@@ -155,7 +155,7 @@ impl Nvml {
             let mut m = NvmlMemory::default();
             if f.memory_v2.is_some_and(|v2| v2(self.device, &mut m2) == NVML_SUCCESS) {
                 r.vram_used_gb = Some(m2.used as f64 / GB);
-                r.vram_total_gb = Some((m2.total - m2.reserved) as f64 / GB);
+                r.vram_total_gb = Some(m2.total.saturating_sub(m2.reserved) as f64 / GB);
             } else if (f.memory)(self.device, &mut m) == NVML_SUCCESS {
                 r.vram_used_gb = Some(m.used as f64 / GB);
                 r.vram_total_gb = Some(m.total as f64 / GB);
@@ -217,7 +217,7 @@ impl System {
                 let (idle, total) = (ft(idle), ft(kernel) + ft(user)); // kernel time includes idle time
                 if let Some((pi, pt)) = self.last_sys {
                     if total > pt {
-                        r.cpu_pct = Some(100.0 * (1.0 - (idle - pi) as f64 / (total - pt) as f64));
+                        r.cpu_pct = Some(100.0 * (1.0 - idle.saturating_sub(pi) as f64 / (total - pt) as f64));
                     }
                 }
                 self.last_sys = Some((idle, total));
@@ -226,7 +226,7 @@ impl System {
             let mut mem = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
             if GlobalMemoryStatusEx(&mut mem).is_ok() {
                 r.ram_total_gb = mem.ullTotalPhys as f64 / GB;
-                r.ram_used_gb = (mem.ullTotalPhys - mem.ullAvailPhys) as f64 / GB;
+                r.ram_used_gb = mem.ullTotalPhys.saturating_sub(mem.ullAvailPhys) as f64 / GB;
             }
 
             if self.game.as_ref().map(|g| g.pid) != game_pid {
@@ -243,7 +243,7 @@ impl System {
                     if let Some((t0, u0)) = g.last_cpu {
                         let elapsed = now.duration_since(t0).as_nanos() as f64 / 100.0;
                         if elapsed > 0.0 {
-                            r.cpu_game_pct = Some(100.0 * (used - u0) as f64 / (elapsed * self.cpus));
+                            r.cpu_game_pct = Some(100.0 * used.saturating_sub(u0) as f64 / (elapsed * self.cpus));
                         }
                     }
                     g.last_cpu = Some((now, used));
@@ -276,10 +276,14 @@ impl ApiDetector {
     /// With call stacks of DXGI presents, what the presents pass through decides: OpenGL and Vulkan
     /// presented through DXGI go through opengl32.dll or vulkan-1.dll, Direct3D through neither,
     /// however many graphics drivers the game has loaded.
-    pub fn api(&mut self, pid: u32, runtime: &str, stacks: &[Vec<u64>]) -> String {
+    /// `images` are the process's images from the kernel's load events, used when its modules can't
+    /// be listed (anti-cheat blocks that).
+    pub fn api(&mut self, pid: u32, runtime: &str, stacks: &[Vec<u64>], images: &[(String, u64, u64)]) -> String {
         let fresh = self.cache.get(&pid).is_some_and(|(t, _, _)| t.elapsed().as_secs() < 5);
         if !fresh {
-            let (names, ranges) = loaded_modules(pid).unwrap_or_default();
+            let (names, ranges) = loaded_modules(pid)
+                .filter(|(names, _)| !names.is_empty())
+                .unwrap_or_else(|| images.iter().map(|(n, b, s)| (n.clone(), (*b as usize, *s as usize))).unzip());
             self.cache.insert(pid, (Instant::now(), names, ranges));
             self.cache.retain(|_, (t, _, _)| t.elapsed().as_secs() < 60);
         }
@@ -440,12 +444,25 @@ fn api_from_modules(mods: &[String], runtime: &str) -> &'static str {
 }
 
 /// The render API of DXGI presents from the modules in their call stacks (`in_stacks`) and the
-/// modules loaded (`mods`, for which Direct3D).
+/// modules loaded (`mods`, for which Direct3D). A present that passes through a Vulkan or OpenGL
+/// driver is one of those two, even with neither runtime in the stack: NVIDIA's Vulkan driver
+/// presents from a thread of its own, so vulkan-1.dll is never on the way. Which of the two, the
+/// loaded runtimes tell; with both, Vulkan (overlays load opengl32.dll into games of any API).
 fn api_from_stacks(in_stacks: &[&str], mods: &[String]) -> &'static str {
+    let has = |m: &str| mods.iter().any(|x| x == m);
+    let gl_vk_driver = in_stacks.iter().any(|m| {
+        matches!(*m, "nvoglv64.dll" | "nvoglv32.dll" | "amdvlk64.dll" | "amdvlk32.dll" | "atio6axx.dll" | "atioglxx.dll")
+            || (m.starts_with("igvk") && m.ends_with(".dll"))
+            || (m.starts_with("ig") && m.ends_with("icd64.dll"))
+    });
     if in_stacks.contains(&"opengl32.dll") {
         "OpenGL"
     } else if in_stacks.contains(&"vulkan-1.dll") {
         "Vulkan"
+    } else if gl_vk_driver && (has("vulkan-1.dll") || !has("opengl32.dll")) {
+        "Vulkan"
+    } else if gl_vk_driver {
+        "OpenGL"
     } else {
         let d3d: Vec<String> = mods.iter().filter(|m| *m != "opengl32.dll" && *m != "vulkan-1.dll").cloned().collect();
         api_from_modules(&d3d, "DXGI")
@@ -462,6 +479,11 @@ mod tests {
         assert_eq!(api_from_stacks(&["game.exe", "dxgi.dll"], &loaded), "Direct3D 12");
         assert_eq!(api_from_stacks(&["game.exe", "opengl32.dll", "nvoglv64.dll", "dxgi.dll"], &loaded), "OpenGL");
         assert_eq!(api_from_stacks(&["game.exe", "vulkan-1.dll", "nvoglv64.dll", "dxgi.dll"], &loaded), "Vulkan");
+        // NVIDIA's Vulkan driver presents from its own thread: no vulkan-1.dll in the stack.
+        let endfield = mods(&["dxgi.dll", "d3d12.dll", "d3d11.dll", "vulkan-1.dll", "nvoglv64.dll", "sl.interposer.dll"]);
+        assert_eq!(api_from_stacks(&["ntdll.dll", "dxgi.dll", "gameoverlayrenderer64.dll", "nvoglv64.dll", "kernel32.dll"], &endfield), "Vulkan");
+        let gl = mods(&["dxgi.dll", "opengl32.dll", "nvoglv64.dll"]);
+        assert_eq!(api_from_stacks(&["dxgi.dll", "nvoglv64.dll"], &gl), "OpenGL");
     }
 
     #[test]
