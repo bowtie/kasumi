@@ -1,34 +1,70 @@
-//! The themes besides Kasumi's own: id, name, and the palette in the order neutral, ink, primary,
-//! accent, success, warning, error, info. Only those that read well in Kasumi are kept: every slot a
-//! hue of its own, so no stat is drawn in the colour that means "bad" or "good" by accident. Most are
-//! opencode's desktop themes (dark variants, from packages/ui/src/theme/themes/*.json); where two
-//! slots shared a colour, one takes another colour from the same theme. Abyss, Dusk and Ember are
-//! Polymet's "10 palettes to theme your next app" with success, warning, error and info chosen to
-//! suit them. With Kasumi's own the count stays even, so the two-column list ends on a full row.
+//! The themes besides Kasumi's own, as shadcn.io lists them (https://www.shadcn.io/theme): each one is
+//! a base colour (the shadcn palette it sits on: Neutral, Zinc, Mauve, Taupe, Olive, Mist or Stone)
+//! and a primary colour, with the name shadcn.io gives it. The values are its dark mode, in OKLCH
+//! as written there. Presets that look alike (the same base and a primary of the same hue) are
+//! left out, one of each kept.
+//! With Kasumi's own the count stays a multiple of
+//! four, so the picker's last row is full.
 
-pub const THEMES: &[(&str, &str, [u32; 8])] = &[
-    ("abyss", "Abyss", [0x06111b, 0xe7f7fb, 0x22c7ee, 0xff8a78, 0x5ee6a0, 0xffd166, 0xff4d6d, 0x8aa8ff]),
-    ("amoled", "AMOLED", [0x000000, 0xffffff, 0xb388ff, 0xff4081, 0x00ff88, 0xffea00, 0xff1744, 0x18ffff]),
-    ("aura", "Aura", [0x15141b, 0xedecee, 0xa277ff, 0xf694ff, 0x61ffca, 0xffca85, 0xff6767, 0x82e2ff]),
-    ("ayu", "Ayu", [0x0f1419, 0xd6dae0, 0x3fb7e3, 0xf2856f, 0x78d05c, 0xe4a75c, 0xf58572, 0x66c6f1]),
-    ("catppuccin", "Catppuccin", [0x1e1e2e, 0xcdd6f4, 0xb4befe, 0xf5c2e7, 0xa6e3a1, 0xf9e2af, 0xf38ba8, 0x89dceb]),
-    ("cobalt2", "Cobalt2", [0x193549, 0xffffff, 0x0088ff, 0x2affdf, 0x9eff80, 0xffc600, 0xff0088, 0xff9d00]),
-    ("cyberdream", "Cyberdream", [0x16181a, 0xffffff, 0x5ea1ff, 0xbd5eff, 0x5eff6c, 0xf1ff5e, 0xff6e5e, 0x5ef1ff]),
-    ("dracula", "Dracula", [0x1d1e28, 0xf8f8f2, 0xbd93f9, 0xff79c6, 0x50fa7b, 0xffb86c, 0xff5555, 0x8be9fd]),
-    ("dune", "Dune", [0x1b1811, 0xf0e9d6, 0xe6b450, 0xe8835c, 0x95c76f, 0xf2c45a, 0xeb6b5e, 0x73c4c9]),
-    ("dusk", "Dusk", [0x16112a, 0xf4efff, 0x9277ff, 0xff7eb8, 0x6ee7a8, 0xffd479, 0xff5468, 0x7cc8ff]),
-    ("ember", "Ember", [0x140e0b, 0xfbf1e8, 0xff6a1a, 0xffc46b, 0x9bd36a, 0xf5d547, 0xff4d5e, 0x6fc3df]),
-    ("espresso", "Espresso", [0x1e1612, 0xefe1d4, 0xe09052, 0xd98ca3, 0x8ec479, 0xe8bd70, 0xe86f61, 0x7ec2cf]),
-    ("everforest", "Everforest", [0x2d353b, 0xd3c6aa, 0x7fbbb3, 0xd699b6, 0xa7c080, 0xe69875, 0xe67e80, 0x83c092]),
-    ("gruvbox", "Gruvbox", [0x282828, 0xebdbb2, 0x83a598, 0xfe8019, 0xb8bb26, 0xfabd2f, 0xfb4934, 0xd3869b]),
-    ("kanagawa", "Kanagawa", [0x1f1f28, 0xdcd7ba, 0x7e9cd8, 0xd27e99, 0x98bb6c, 0xd7a657, 0xe82424, 0x7fb4ca]),
-    ("nightowl", "Night Owl", [0x011627, 0xd6deeb, 0x82aaff, 0xf78c6c, 0xc5e478, 0xecc48d, 0xef5350, 0x7fdbca]),
-    ("nord", "Nord", [0x2e3440, 0xe5e9f0, 0x88c0d0, 0xd57780, 0xa3be8c, 0xd08770, 0xbf616a, 0x81a1c1]),
-    ("one-dark", "One Dark", [0x282c34, 0xabb2bf, 0x61afef, 0x56b6c2, 0x98c379, 0xe5c07b, 0xe06c75, 0xd19a66]),
-    ("palenight", "Palenight", [0x292d3e, 0xa6accd, 0x82aaff, 0x89ddff, 0xc3e88d, 0xffcb6b, 0xf07178, 0xf78c6c]),
-    ("sakura", "Sakura", [0x24141f, 0xf9e8f1, 0xf26cb2, 0xd58cff, 0x7ddba6, 0xf5c77e, 0xff6b8b, 0xffa6d8]),
-    ("shadesofpurple", "Shades of Purple", [0x1a102b, 0xf5f0ff, 0xc792ff, 0xff7ac6, 0x7be0b0, 0xffd580, 0xff628c, 0x7dd4ff]),
-    ("synthwave84", "Synthwave '84", [0x262335, 0xffffff, 0x36f9f6, 0xb084eb, 0x72f1b8, 0xfede5d, 0xfe4450, 0xff8b39]),
-    ("witchhazel", "Witch Hazel", [0x282236, 0xf8f8f2, 0xceb1ff, 0xffb8d1, 0xc2ffdf, 0xfff352, 0xff6e8e, 0x1bc5e0]),
+/// An OKLCH colour: lightness, chroma, hue in degrees.
+pub type Oklch = (f32, f32, f32);
+
+/// The surfaces and text of a theme.
+pub struct Base {
+    pub background: Oklch,
+    pub foreground: Oklch,
+    pub card: Oklch,
+    pub muted: Oklch,
+    pub muted_foreground: Oklch,
+}
+
+const MAUVE: Base = Base { background: (0.145, 0.008, 326.0), foreground: (0.985, 0.0, 0.0), card: (0.212, 0.019, 322.12), muted: (0.263, 0.024, 320.12), muted_foreground: (0.711, 0.019, 323.02) };
+const TAUPE: Base = Base { background: (0.147, 0.004, 49.3), foreground: (0.986, 0.002, 67.8), card: (0.214, 0.009, 43.1), muted: (0.268, 0.011, 36.5), muted_foreground: (0.714, 0.014, 41.2) };
+const ZINC: Base = Base { background: (0.141, 0.005, 285.823), foreground: (0.985, 0.0, 0.0), card: (0.21, 0.006, 285.885), muted: (0.274, 0.006, 286.033), muted_foreground: (0.705, 0.015, 286.067) };
+const NEUTRAL: Base = Base { background: (0.145, 0.0, 0.0), foreground: (0.985, 0.0, 0.0), card: (0.205, 0.0, 0.0), muted: (0.269, 0.0, 0.0), muted_foreground: (0.708, 0.0, 0.0) };
+const OLIVE: Base = Base { background: (0.153, 0.006, 107.1), foreground: (0.988, 0.003, 106.5), card: (0.228, 0.013, 107.4), muted: (0.286, 0.016, 107.4), muted_foreground: (0.737, 0.021, 106.9) };
+const MIST: Base = Base { background: (0.148, 0.004, 228.8), foreground: (0.987, 0.002, 197.1), card: (0.218, 0.008, 223.9), muted: (0.275, 0.011, 216.9), muted_foreground: (0.723, 0.014, 214.4) };
+const STONE: Base = Base { background: (0.147, 0.004, 49.25), foreground: (0.985, 0.001, 106.423), card: (0.216, 0.006, 56.043), muted: (0.268, 0.007, 34.298), muted_foreground: (0.709, 0.01, 56.259) };
+
+// The primaries, as shadcn's dark mode has them.
+const PURPLE: Oklch = (0.438, 0.218, 303.724);
+const INDIGO: Oklch = (0.398, 0.195, 277.366);
+const PINK: Oklch = (0.459, 0.187, 3.815);
+const VIOLET: Oklch = (0.432, 0.232, 292.759);
+const FUCHSIA: Oklch = (0.452, 0.211, 324.591);
+const ORANGE: Oklch = (0.47, 0.157, 37.304);
+const RED: Oklch = (0.444, 0.177, 26.899);
+const ROSE: Oklch = (0.455, 0.188, 13.697);
+const AMBER: Oklch = (0.473, 0.137, 46.201);
+const YELLOW: Oklch = (0.795, 0.184, 86.047);
+const SKY: Oklch = (0.443, 0.11, 240.79);
+const GREEN: Oklch = (0.448, 0.119, 151.328);
+const LIME: Oklch = (0.768, 0.233, 130.85);
+const TEAL: Oklch = (0.437, 0.078, 188.216);
+const WHITE: Oklch = (0.922, 0.0, 0.0);
+
+pub const THEMES: &[(&str, &str, &Base, Oklch)] = &[
+    ("art-deco", "Art Deco", &TAUPE, YELLOW),
+    ("caffeine", "Caffeine", &TAUPE, WHITE),
+    ("catppuccin", "Catppuccin", &MAUVE, PURPLE),
+    ("claude", "Claude", &TAUPE, ORANGE),
+    ("cosmic-night", "Cosmic Night", &MAUVE, VIOLET),
+    ("cyberpunk", "Cyberpunk", &MAUVE, FUCHSIA),
+    ("dark-matter", "Dark Matter", &MIST, AMBER),
+    ("doom-64", "Doom 64", &TAUPE, RED),
+    ("ghibli-studio", "Studio Ghibli", &OLIVE, LIME),
+    ("material-design", "Material Design", &MAUVE, INDIGO),
+    ("nature", "Nature", &OLIVE, GREEN),
+    ("northern-lights", "Northern Lights", &MIST, GREEN),
+    ("perpetuity", "Perpetuity", &MIST, TEAL),
+    ("retro-arcade", "Retro Arcade", &MIST, PINK),
+    ("slack", "Slack", &ZINC, FUCHSIA),
+    ("soft-pop", "Soft Pop", &MIST, INDIGO),
+    ("spotify", "Spotify", &NEUTRAL, GREEN),
+    ("tangerine", "Tangerine", &STONE, ORANGE),
+    ("twitter", "Twitter", &ZINC, SKY),
+    ("valorant", "Valorant", &TAUPE, ROSE),
+    ("vercel", "Vercel", &NEUTRAL, WHITE),
+    ("vintage-paper", "Vintage Paper", &OLIVE, AMBER),
+    ("violet-bloom", "Violet Bloom", &ZINC, VIOLET),
 ];
-

@@ -403,13 +403,14 @@ impl Settings {
             screen: ScreenRect::default(),
             error: None,
             recording: None,
-            theme_open: false,
+            // KASUMI_OPEN=themes or games opens that picker at launch, to look at it without clicking.
+            theme_open: std::env::var("KASUMI_OPEN").is_ok_and(|v| v == "themes"),
             theme_anim: 0,
             theme_closing: false,
             game_closing: false,
             live: crate::status::Live::load(),
             exe_icons: Default::default(),
-            game_open: false,
+            game_open: std::env::var("KASUMI_OPEN").is_ok_and(|v| v == "games"),
             game_anim: 0,
             confirm_reset: false,
             service: None,
@@ -590,6 +591,7 @@ impl Settings {
         if next != now {
             self.cfg.theme = themes[next].0.to_string();
             crate::theme::set(themes[next].0);
+            apply_window_icon();
             style_scrollbar(cx);
             self.save();
         }
@@ -643,7 +645,8 @@ impl Settings {
         let themes = crate::theme::list();
         let (scrolled, room) = (-self.theme_scroll.offset().y.as_f32(), self.theme_scroll.max_offset().y.as_f32());
         let (fade_top, fade_bottom) = (scrolled > 1.0, room - scrolled > 1.0);
-        let panel_bg = th().surface;
+        // Darker than the window behind it, so the dialog reads as sunk in front of the dimmed page.
+        let panel_bg = th().bg_deep;
         let fade = |angle: f32| {
             div().absolute().left_0().right_0().h(px(18.0)).bg(gpui::linear_gradient(
                 angle,
@@ -701,7 +704,7 @@ impl Settings {
             .rounded(px(RADIUS + 2.0))
             .bg(rgb(panel_bg))
             .border_1()
-            .border_color(rgb(th().line))
+            .border_color(rgb(crate::theme::lighten(th().line, 0.08)))
             .shadow_lg()
             .child(
                 h_flex()
@@ -729,7 +732,7 @@ impl Settings {
                     .occlude()
                     .absolute()
                     .inset_0()
-                    .bg(rgb(th().bg_deep).opacity(0.72))
+                    .bg(rgb(0x000000).opacity(0.62))
                     .on_click(cx.listener(|this: &mut Settings, _: &ClickEvent, _, cx| this.close_themes(cx)))
                     .with_animation(("theme-backdrop-in", theme_anim), Animation::new(if closing { MODAL_OUT } else { Duration::from_millis(220) }), move |d, t| {
                         d.opacity(if closing { 1.0 - t } else { t })
@@ -1610,11 +1613,38 @@ fn preview_bar(cfg: &Config, notch: Option<bool>) -> Div {
         .font_family("Maple Mono NF")
 }
 
-/// Kasumi's icon (assets/kasumi.png, drawn by assets/make-icon.ps1), loaded once.
+/// Kasumi's icon in the current theme's colours, drawn as SVG.
 fn app_icon() -> std::sync::Arc<gpui::Image> {
-    static ICON: std::sync::OnceLock<std::sync::Arc<gpui::Image>> = std::sync::OnceLock::new();
-    ICON.get_or_init(|| std::sync::Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, include_bytes!("../assets/kasumi.png").to_vec())))
-        .clone()
+    static ICON: std::sync::Mutex<Option<((u32, u32), std::sync::Arc<gpui::Image>)>> = std::sync::Mutex::new(None);
+    let key = crate::icon::colors();
+    let mut slot = ICON.lock().unwrap();
+    match &*slot {
+        Some((k, image)) if *k == key => image.clone(),
+        _ => {
+            let image = std::sync::Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Svg, crate::icon::svg().into_bytes()));
+            *slot = Some((key, image.clone()));
+            image
+        }
+    }
+}
+
+/// Gives the settings window (title bar and taskbar) the icon in the current theme's colours.
+fn apply_window_icon() {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DestroyIcon, GetSystemMetrics, SendMessageW, ICON_BIG, ICON_SMALL, SM_CXICON, SM_CXSMICON, WM_SETICON,
+    };
+    let Some(hwnd) = settings_hwnd() else { return };
+    unsafe {
+        for (kind, metric) in [(ICON_SMALL, SM_CXSMICON), (ICON_BIG, SM_CXICON)] {
+            if let Some(icon) = crate::icon::hicon(GetSystemMetrics(metric)) {
+                let old = SendMessageW(hwnd, WM_SETICON, Some(WPARAM(kind as usize)), Some(LPARAM(icon.0 as isize)));
+                if old.0 != 0 {
+                    let _ = DestroyIcon(windows::Win32::UI::WindowsAndMessaging::HICON(old.0 as _));
+                }
+            }
+        }
+    }
 }
 
 /// One caption button. Windows runs the click itself through the control area.
@@ -2283,7 +2313,7 @@ struct DragChip(&'static str);
 
 impl Render for DragChip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div().px(px(12.0)).py(px(6.0)).rounded(px(6.0)).bg(rgb(th().accent)).text_color(rgb(th().bg_deep)).text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).child(self.0)
+        div().px(px(12.0)).py(px(6.0)).rounded(px(6.0)).bg(rgb(th().primary)).text_color(rgb(th().on_primary)).text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).child(self.0)
     }
 }
 
@@ -2335,6 +2365,7 @@ impl Render for Settings {
                     let jump = self.revealed && (want - now).abs() > 40.0;
                     let first = !self.revealed;
                     self.revealed = true;
+                    apply_window_icon();
                     let first_w = (if compact_view { COMPACT_W } else { WINDOW_SIZE.0 } * scale).round() as i32;
                     self._fit = Some(cx.spawn_in(window, async move |_, cx| {
                         // A window that opened hidden has its saved width to take first.
@@ -2360,6 +2391,7 @@ impl Render for Settings {
                     }));
                 } else if !self.revealed {
                     self.revealed = true;
+                    apply_window_icon();
                     let first_w = (if compact_view { COMPACT_W } else { WINDOW_SIZE.0 } * window.scale_factor()).round() as i32;
                     self._fit = Some(cx.spawn_in(window, async move |_, cx| {
                         fit_window(first_w);
@@ -2370,6 +2402,7 @@ impl Render for Settings {
         } else if !self.revealed {
             // Maximised, or mid-slide: there is no height to fit, show it as it is.
             self.revealed = true;
+            apply_window_icon();
             window.activate_window();
         }
         // At rest the stage fills the rest of the window; while sliding it keeps its full width,
@@ -2410,7 +2443,7 @@ impl Render for Settings {
             .h(px(STYLE_H - 2.0 * STYLE_PAD))
             .w(px(STYLE_SEG_W))
             .rounded(px(6.0))
-            .bg(rgb(th().accent))
+            .bg(rgb(th().primary))
             .shadow_sm()
             .with_animation(
                 ("style-indicator", target),
@@ -2431,9 +2464,9 @@ impl Render for Settings {
                 .text_size(px(12.0))
                 .font_weight(FontWeight::SEMIBOLD)
 
-                .text_color(rgb(if active { th().bg_deep } else { th().text_2 }))
+                .text_color(rgb(if active { th().on_primary } else { th().text_2 }))
                 .when(!active, |d| d.hover(|s| s.text_color(rgb(th().text))))
-                .child(style_glyph(symbol, if active { th().bg_deep } else { th().muted }))
+                .child(style_glyph(symbol, if active { th().on_primary } else { th().muted }))
                 .child(label)
                 .on_click(cx.listener(move |this: &mut Settings, _: &ClickEvent, _, cx| {
                     this.style_slide_from = style_option(&this.cfg);
@@ -2543,7 +2576,7 @@ impl Render for Settings {
         let tab_index = |p: Page| Page::ALL.iter().position(|q| *q == p).unwrap_or(0) as f32;
         let tab_w = 1.0 / Page::ALL.len() as f32;
         let (tab_from, tab_to) = (slide.map_or(tab_index(page), tab_index) * tab_w, tab_index(page) * tab_w);
-        let tab_mark = div().absolute().top_0().bottom_0().w(gpui::relative(tab_w)).rounded(px(6.0)).bg(rgb(th().accent));
+        let tab_mark = div().absolute().top_0().bottom_0().w(gpui::relative(tab_w)).rounded(px(6.0)).bg(rgb(th().primary));
         let tab_mark = if slide.is_some() {
             tab_mark
                 .with_animation(
@@ -2575,9 +2608,9 @@ impl Render for Settings {
                         .cursor_pointer()
                         .text_size(px(13.0))
                         .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
-                        .when(active, |d| d.text_color(rgb(th().bg_deep)))
+                        .when(active, |d| d.text_color(rgb(th().on_primary)))
                         .when(!active, |d| d.text_color(rgb(th().text_2)).hover(|s| s.text_color(rgb(th().text))))
-                        .child(icon(p.icon(), 15.0, if active { th().bg_deep } else { th().muted }))
+                        .child(icon(p.icon(), 15.0, if active { th().on_primary } else { th().muted }))
                         .child(p.tab())
                         .on_click(cx.listener(move |this: &mut Settings, _: &ClickEvent, _, cx| {
                             this.set_page(p);
@@ -2818,8 +2851,8 @@ impl Render for Settings {
                         solid as usize,
                         self.switch_moved[0],
                         32.0,
-                        rgb(th().accent),
-                        th().bg_deep,
+                        rgb(th().primary),
+                        th().on_primary,
                         |this, i| this.cfg.opacity = if i == 1 { crate::config::OPAQUE } else { crate::config::TRANSPARENT },
                         cx,
                         Some(["opacity", "square"]),
@@ -2831,8 +2864,8 @@ impl Render for Settings {
                         (!quits) as usize,
                         self.switch_moved[3],
                         32.0,
-                        rgb(th().accent),
-                        th().bg_deep,
+                        rgb(th().primary),
+                        th().on_primary,
                         |this, i| this.cfg.close_quits = i == 0,
                         cx,
                         Some(["power", "minimize"]),
@@ -3520,7 +3553,6 @@ fn theme_tile(i: usize, id: &'static str, name: &'static str, c: crate::theme::C
         .bg(rgb(c.panel))
         .border_2()
         .border_color(if active { rgb(th().accent) } else { rgb(c.divider).opacity(0.6) })
-        .when(!active, |d| d.hover(|s| s.border_color(rgb(th().faint))))
         .child(
             div()
                 .text_size(px(12.0))
@@ -3531,11 +3563,12 @@ fn theme_tile(i: usize, id: &'static str, name: &'static str, c: crate::theme::C
                 .text_ellipsis()
                 .child(name),
         )
-        .child(h_flex().h(px(4.0)).gap(px(2.0)).children([c.blue, c.green, c.yellow, c.red, c.magenta].map(|x| div().flex_1().h_full().rounded(px(2.0)).bg(rgb(x)))))
+        .child(h_flex().h(px(4.0)).gap(px(2.0)).children([c.surface, c.line, c.faint, c.text_2, c.accent].map(|x| div().flex_1().h_full().rounded(px(2.0)).bg(rgb(x)))))
         .on_click(cx.listener(move |this: &mut Settings, _: &ClickEvent, window, cx| {
             this.cfg.theme = id.to_string();
             window.focus(&this.focus, cx);
             crate::theme::set(id);
+            apply_window_icon();
             style_scrollbar(cx);
             this.save();
             cx.notify();
@@ -3753,9 +3786,9 @@ impl Settings {
             .p(px(MODAL_PAD))
             .gap(px(MODAL_HEAD_GAP))
             .rounded(px(RADIUS + 2.0))
-            .bg(rgb(th().surface))
+            .bg(rgb(crate::theme::lighten(th().surface, 0.04)))
             .border_1()
-            .border_color(rgb(th().line))
+            .border_color(rgb(crate::theme::lighten(th().line, 0.08)))
             .shadow_lg()
             .child(
                 h_flex()
@@ -3782,7 +3815,7 @@ impl Settings {
                     .occlude()
                     .absolute()
                     .inset_0()
-                    .bg(rgb(th().bg_deep).opacity(0.72))
+                    .bg(rgb(0x000000).opacity(0.62))
                     .on_click(cx.listener(|this: &mut Settings, _: &ClickEvent, _, cx| this.close_games(cx)))
                     .with_animation(("game-backdrop-in", anim), Animation::new(if closing { MODAL_OUT } else { Duration::from_millis(220) }), move |d, t| {
                         d.opacity(if closing { 1.0 - t } else { t })

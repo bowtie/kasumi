@@ -11,7 +11,8 @@
 //! Event tracing runs in a background thread of this process (see src/collector_loop.rs). The settings
 //! window runs as a child process of this same exe (`kasumi.exe --settings`), tied to this process's
 //! lifetime by a job object. A tray icon offers Settings, Show/hide and Quit.
-//! Needs administrator rights for event tracing; it asks for them (UAC) when started without.
+//! Needs administrator rights for event tracing; it asks for them (UAC) when started without,
+//! unless the background service is installed (see `kasumi::service`), which reads frame data instead.
 //! `kasumi.exe --settings` opens only the settings window; `kasumi.exe --frametest` runs the frame
 //! statistics diagnostic (add `--load-gfx` to test with the graphics stack loaded).
 
@@ -619,6 +620,7 @@ unsafe fn run(text: &Mutex<String>, settings: &mut Option<SettingsProcess>) -> R
                 cfg = fresh;
                 cfg.opacity = shown;
                 kasumi::theme::set(&cfg.theme);
+                unsafe { refresh_tray_icon(hwnd) };
                 hotkeys.apply(&cfg.hotkeys, settings_in_front());
                 for s in [&mut panel, &mut pacing, &mut latency] {
                     s.last_pos = None;
@@ -2751,21 +2753,35 @@ fn tray_data(hwnd: HWND) -> windows::Win32::UI::Shell::NOTIFYICONDATAW {
     nid
 }
 
-/// The Kasumi icon (resource 1, embedded by build.rs) at the tray's size, or the
-/// stock application icon when the exe was built without it.
+/// The Kasumi icon in the current theme's colours at the tray's size, or the exe's own icon
+/// (resource 1, embedded by build.rs) when it cannot be drawn. The one made before is freed.
 fn app_icon() -> Option<windows::Win32::UI::WindowsAndMessaging::HICON> {
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetSystemMetrics, HICON, IDI_APPLICATION, IMAGE_ICON, LR_SHARED, LoadIconW, LoadImageW, SM_CXSMICON,
+        DestroyIcon, GetSystemMetrics, HICON, IDI_APPLICATION, IMAGE_ICON, LR_SHARED, LoadIconW, LoadImageW, SM_CXSMICON,
         SM_CYSMICON,
     };
+    static MADE: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
     unsafe {
-        let module = GetModuleHandleW(None).ok()?;
         let (w, h) = (GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON));
+        if let Some(icon) = kasumi::icon::hicon(w.max(h)) {
+            let old = MADE.swap(icon.0 as isize, Ordering::Relaxed);
+            if old != 0 {
+                let _ = DestroyIcon(HICON(old as _));
+            }
+            return Some(icon);
+        }
+        let module = GetModuleHandleW(None).ok()?;
         match LoadImageW(Some(module.into()), windows::core::PCWSTR(1 as _), IMAGE_ICON, w, h, LR_SHARED) {
             Ok(handle) => Some(HICON(handle.0)),
             Err(_) => LoadIconW(None, IDI_APPLICATION).ok(),
         }
     }
+}
+
+/// Draws the tray icon again, after the theme changed.
+unsafe fn refresh_tray_icon(hwnd: HWND) {
+    use windows::Win32::UI::Shell::{Shell_NotifyIconW, NIM_MODIFY};
+    let _ = Shell_NotifyIconW(NIM_MODIFY, &tray_data(hwnd));
 }
 
 unsafe fn add_tray_icon(hwnd: HWND) -> bool {
