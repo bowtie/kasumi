@@ -302,6 +302,20 @@ struct Settings {
     service: Option<crate::service::Readiness>,
     service_busy: bool,
     service_error: Option<String>,
+    /// The page the window came from while it slides to the current one, when it changed, and how
+    /// many times it has changed (the id of the slide).
+    prev_page: Option<Page>,
+    /// The service card's state last frame and how many times it has changed: the card fades in on a change.
+    svc_shown: (u8, bool),
+    svc_turn: usize,
+    /// Each switch's last state and when it changed: a switch animates only for a moment after it
+    /// flips, not when the window or a page first draws it.
+    /// The window opens hidden and shows once it is the height its page needs, so it never opens at
+    /// one size and jumps to another.
+    revealed: bool,
+    switch_seen: std::cell::RefCell<std::collections::HashMap<(&'static str, usize), (bool, std::time::Instant)>>,
+    page_changed: std::time::Instant,
+    page_turn: usize,
     /// Scroll position of the theme list, kept so the arrow keys can bring the chosen row into view.
     theme_scroll: gpui::ScrollHandle,
     /// Scroll position of the open page.
@@ -401,6 +415,13 @@ impl Settings {
             service: None,
             service_busy: false,
             service_error: None,
+            prev_page: None,
+            svc_shown: (0, false),
+            svc_turn: 0,
+            revealed: false,
+            switch_seen: Default::default(),
+            page_changed: std::time::Instant::now(),
+            page_turn: 0,
             theme_scroll: gpui::ScrollHandle::new(),
             page_scroll: gpui::ScrollHandle::new(),
             focus: cx.focus_handle(),
@@ -451,8 +472,32 @@ impl Settings {
         .detach();
     }
 
+    /// Goes to a page: the old one slides out as the new one slides in.
+    /// Whether the switch `id`/`n` flipped to `on` a moment ago, so it should still be moving.
+    fn switch_moving(&self, id: &'static str, n: usize, on: bool) -> bool {
+        let now = std::time::Instant::now();
+        let mut seen = self.switch_seen.borrow_mut();
+        let long_ago = now.checked_sub(Duration::from_secs(5)).unwrap_or(now);
+        let entry = seen.entry((id, n)).or_insert((on, long_ago));
+        if entry.0 != on {
+            *entry = (on, now);
+        }
+        now.duration_since(entry.1) < Duration::from_millis(300)
+    }
+
+    fn set_page(&mut self, page: Page) {
+        if page == self.page {
+            return;
+        }
+        self.prev_page = Some(self.page);
+        self.page_changed = std::time::Instant::now();
+        self.page_turn += 1;
+        self.page_scroll.set_offset(gpui::point(px(0.0), px(0.0)));
+        self.page = page;
+    }
+
     fn save(&mut self) {
-        self.error = self.cfg.save_to(&self.path).err().map(|e| format!("Couldn't save settings: {e}"));
+        self.error =self.cfg.save_to(&self.path).err().map(|e| format!("Couldn't save settings: {e}"));
     }
 
     fn reset(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
@@ -1664,9 +1709,31 @@ impl Settings {
         let mut order: Vec<Part> = Part::ALL.into_iter().filter(|&p| p != self.selected).collect();
         order.push(self.selected);
         let mut parts: Vec<gpui::AnyElement> = Vec::new();
+        let make_preview = |part: Part| {
+            with_preview_scale(k, || match part {
+                Part::Panel => match cfg.style {
+                    PanelStyle::Card => preview_panel(&cfg),
+                    PanelStyle::Bar => preview_bar(&cfg, cfg.notched().then_some(cfg.notch_bottom)),
+                },
+                Part::Pacing => preview_pacing(&cfg),
+                Part::Latency => preview_latency(&cfg),
+            })
+        };
+        // The frame that follows a widget's shape: a notch is flush with its edge of the screen, so
+        // its frame has no edge there and only the other two corners are round.
+        let frame_for = |part: Part, color: gpui::Hsla| {
+            let notch = part == Part::Panel && cfg.notched();
+            let frame = div().absolute().left(px(-3.0)).right(px(-3.0)).border_color(color);
+            if notch && cfg.notch_bottom {
+                frame.top(px(-3.0)).bottom_0().rounded_t(px(BAR_RADIUS * k + 3.0)).border_l_2().border_r_2().border_t_2()
+            } else if notch {
+                frame.top_0().bottom(px(-3.0)).rounded_b(px(BAR_RADIUS * k + 3.0)).border_l_2().border_r_2().border_b_2()
+            } else {
+                frame.top(px(-3.0)).bottom(px(-3.0)).rounded(px(BAR_RADIUS * k + 3.0)).border_2()
+            }
+        };
         // Switched-off widgets stay on the stage, faded, so they can still be clicked and placed.
         for part in order {
-            let (w, h) = part.size(&cfg);
             let dragged = self.drag.as_ref().filter(|d| d.part == part);
             if let Some(d) = dragged {
                 // Where it will land.
@@ -1674,17 +1741,14 @@ impl Settings {
                 let mut landing = cfg.clone();
                 part.set_spot(&mut landing, screen.nearest_spot(part, &cfg, origin));
                 let (lx, ly) = screen.part_origin(part, &landing);
+                // The widget itself, drawn again, so the outline is exactly as big as it is.
                 parts.push(
                     div()
                         .absolute()
                         .left(px(lx))
                         .top(px(ly - TITLEBAR_H))
-                        .w(px(w * k))
-                        .h(px(h * k))
-                        .rounded(px(PANEL_RADIUS * k))
-                        .border_1()
-                        .border_color(rgb(th().accent).opacity(0.7))
-                        .bg(rgb(th().accent).opacity(0.12))
+                        .child(div().opacity(0.3).child(make_preview(part)))
+                        .child(frame_for(part, rgb(th().accent).opacity(0.7).into()))
                         .into_any_element(),
                 );
             }
@@ -1692,31 +1756,9 @@ impl Settings {
                 Some(d) => (d.at.0 - d.grab.0, d.at.1 - d.grab.1),
                 None => screen.part_origin(part, &cfg),
             };
-            let preview = with_preview_scale(k, || match part {
-                Part::Panel => match cfg.style {
-                    PanelStyle::Card => preview_panel(&cfg),
-                    PanelStyle::Bar => preview_bar(&cfg, cfg.notched().then_some(cfg.notch_bottom)),
-                },
-                Part::Pacing => preview_pacing(&cfg),
-                Part::Latency => preview_latency(&cfg),
-            });
+            let preview = make_preview(part);
             let selected = self.page == Page::Widgets && self.selected == part;
-            // The selection follows the widget's shape: a notch is flush with its edge of the screen,
-            // so its frame has no edge there and only the other two corners are round.
-            let notch = part == Part::Panel && cfg.notched();
-            // Round the preview as drawn (its own width, which the estimate only approximates).
-            let frame = div()
-                .absolute()
-                .left(px(-3.0))
-                .right(px(-3.0))
-                .border_color(if selected { rgb(th().accent) } else { rgb(th().accent).opacity(0.0) });
-            let frame = if notch && cfg.notch_bottom {
-                frame.top(px(-3.0)).bottom_0().rounded_t(px(BAR_RADIUS * k + 3.0)).border_l_2().border_r_2().border_t_2()
-            } else if notch {
-                frame.top_0().bottom(px(-3.0)).rounded_b(px(BAR_RADIUS * k + 3.0)).border_l_2().border_r_2().border_b_2()
-            } else {
-                frame.top(px(-3.0)).bottom(px(-3.0)).rounded(px(BAR_RADIUS * k + 3.0)).border_2()
-            };
+            let frame = frame_for(part, if selected { rgb(th().accent).into() } else { rgb(th().accent).opacity(0.0).into() });
             parts.push(
                 div()
                     .id(("part", part as usize))
@@ -1734,7 +1776,7 @@ impl Settings {
                             let o = this.screen.part_origin(part, &this.cfg);
                             let at = (ev.position.x.as_f32(), ev.position.y.as_f32());
                             this.selected = part;
-                            this.page = Page::Widgets;
+                            this.set_page(Page::Widgets);
                             if part == Part::Panel && this.open != Some(part) {
                                 this.toggle_card(part);
                             }
@@ -1832,7 +1874,7 @@ impl Settings {
                 .hover(move |s| s.bg(rgb(tone).opacity(0.14)))
                 .child(chip("power", tone))
                 .child(div().flex_1().min_w(px(0.0)).text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(th().text)).child(label))
-                .child(switch_in("enabled", 0, enabled, th().green))
+                .child(switch_in("enabled", 0, enabled, th().green, self.switch_moving("enabled", 0, enabled)))
         } else {
             // In the preview's top bar: a slim pill.
             base.h(px(28.0))
@@ -1843,7 +1885,7 @@ impl Settings {
                 .hover(move |s| s.bg(rgb(tone).opacity(0.2)))
                 .child(icon("power", 14.0, tone))
                 .child(div().text_size(px(12.0)).font_weight(FontWeight::MEDIUM).text_color(rgb(tone)).child(label))
-                .child(switch_in("enabled", 0, enabled, th().green))
+                .child(switch_in("enabled", 0, enabled, th().green, self.switch_moving("enabled", 0, enabled)))
         }
     }
 
@@ -1909,7 +1951,7 @@ fn settings_hwnd() -> Option<windows::Win32::Foundation::HWND> {
     use windows::Win32::Foundation::{HWND, LPARAM};
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
-    use windows::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, GetWindowTextW, IsWindowVisible};
+    use windows::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, GetWindowTextW};
     unsafe {
         let active = GetActiveWindow();
         if !active.0.is_null() {
@@ -1918,7 +1960,7 @@ fn settings_hwnd() -> Option<windows::Win32::Foundation::HWND> {
         unsafe extern "system" fn each(hwnd: HWND, found: LPARAM) -> BOOL {
             let mut title = [0u16; 16];
             let n = unsafe { GetWindowTextW(hwnd, &mut title) } as usize;
-            if unsafe { IsWindowVisible(hwnd) }.as_bool() && String::from_utf16_lossy(&title[..n]) == "Kasumi" {
+            if String::from_utf16_lossy(&title[..n]) == "Kasumi" {
                 unsafe { *(found.0 as *mut isize) = hwnd.0 as isize };
                 return BOOL(0);
             }
@@ -2095,7 +2137,7 @@ const SLIDE: Duration = Duration::from_millis(260);
 /// out. The overlay's own switch (`id` "enabled") is red while off and carries a check while on.
 /// A click passes through to the row around it, which toggles the setting; `id` and `n` tell the
 /// switches apart.
-fn switch_in(id: &'static str, n: usize, on: bool, color: u32) -> Div {
+fn switch_in(id: &'static str, n: usize, on: bool, color: u32, moving: bool) -> Div {
     const TRACK_W: f32 = 34.0;
     const KNOB: f32 = 14.0;
     const INSET: f32 = 3.0;
@@ -2114,8 +2156,8 @@ fn switch_in(id: &'static str, n: usize, on: bool, color: u32) -> Div {
         // The on colour, fading in or out over the off track.
         .child(div().absolute().inset_0().rounded_full().bg(rgb(color)).with_animation(
             key("track"),
-            Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()),
-            move |d, t| d.opacity(if on { t } else { 1.0 - t }),
+            Animation::new(Duration::from_millis(if moving { 180 } else { 1 })).with_easing(ease_out_quint()),
+            move |d, t| d.opacity(if !moving || t >= 1.0 { if on { 1.0 } else { 0.0 } } else if on { t } else { 1.0 - t }),
         ))
         .child(
             div()
@@ -2128,8 +2170,8 @@ fn switch_in(id: &'static str, n: usize, on: bool, color: u32) -> Div {
                 .justify_center()
                 .bg(rgb(if on { th().bg_deep } else { off_knob }))
                 .when(on && power, |d| d.child(icon("check", 10.0, color)))
-                .with_animation(key("knob"), Animation::new(Duration::from_millis(220)).with_easing(ease_out_quint()), move |d, t| {
-                    let k = if on { t } else { 1.0 - t };
+                .with_animation(key("knob"), Animation::new(Duration::from_millis(if moving { 220 } else { 1 })).with_easing(ease_out_quint()), move |d, t| {
+                    let k = if !moving || t >= 1.0 { if on { 1.0 } else { 0.0 } } else if on { t } else { 1.0 - t };
                     d.left(px(INSET + k * travel))
                 }),
         )
@@ -2290,8 +2332,15 @@ impl Render for Settings {
                     // A small change follows what drives it (a card sliding open) frame by frame; a
                     // jump (the picker opening, another tab) eases there. Outside the render: the
                     // window procedure runs inside the resize and needs the app free.
-                    let jump = (want - now).abs() > 40.0;
+                    let jump = self.revealed && (want - now).abs() > 40.0;
+                    let first = !self.revealed;
+                    self.revealed = true;
+                    let first_w = (if compact_view { COMPACT_W } else { WINDOW_SIZE.0 } * scale).round() as i32;
                     self._fit = Some(cx.spawn_in(window, async move |_, cx| {
+                        // A window that opened hidden has its saved width to take first.
+                        if first {
+                            fit_window(first_w);
+                        }
                         if jump {
                             let began = std::time::Instant::now();
                             loop {
@@ -2305,9 +2354,23 @@ impl Render for Settings {
                         } else {
                             fit_height((want * scale).round() as i32);
                         }
+                        if first {
+                            let _ = cx.update(|window, _| window.activate_window());
+                        }
+                    }));
+                } else if !self.revealed {
+                    self.revealed = true;
+                    let first_w = (if compact_view { COMPACT_W } else { WINDOW_SIZE.0 } * window.scale_factor()).round() as i32;
+                    self._fit = Some(cx.spawn_in(window, async move |_, cx| {
+                        fit_window(first_w);
+                        let _ = cx.update(|window, _| window.activate_window());
                     }));
                 }
             }
+        } else if !self.revealed {
+            // Maximised, or mid-slide: there is no height to fit, show it as it is.
+            self.revealed = true;
+            window.activate_window();
         }
         // At rest the stage fills the rest of the window; while sliding it keeps its full width,
         // pinned against the settings column, and the window's right edge cuts it off, so nothing in
@@ -2472,14 +2535,34 @@ impl Render for Settings {
 
         // Tabs across the top: a dark pill with the chosen page filled in the accent.
         let page = self.page;
+        let slide = self.prev_page.filter(|_| self.page_changed.elapsed() < Duration::from_millis(PAGE_SLIDE_MS + 60));
+        if slide.is_none() {
+            self.prev_page = None;
+        }
+        let turn = self.page_turn;
+        let tab_index = |p: Page| Page::ALL.iter().position(|q| *q == p).unwrap_or(0) as f32;
+        let tab_w = 1.0 / Page::ALL.len() as f32;
+        let (tab_from, tab_to) = (slide.map_or(tab_index(page), tab_index) * tab_w, tab_index(page) * tab_w);
+        let tab_mark = div().absolute().top_0().bottom_0().w(gpui::relative(tab_w)).rounded(px(6.0)).bg(rgb(th().accent));
+        let tab_mark = if slide.is_some() {
+            tab_mark
+                .with_animation(
+                    ("tab-mark", turn),
+                    Animation::new(Duration::from_millis(PAGE_SLIDE_MS)).with_easing(ease_out_quint()),
+                    move |d, t| d.left(gpui::relative(tab_from + (tab_to - tab_from) * t)),
+                )
+                .into_any_element()
+        } else {
+            tab_mark.left(gpui::relative(tab_to)).into_any_element()
+        };
         let nav = div().flex_none().px(px(12.0)).pt(px(12.0)).pb(px(4.0)).child(
-            h_flex()
+            div()
                 .w_full()
                 .h(px(34.0))
                 .p(px(3.0))
                 .rounded(px(RADIUS))
                 .bg(rgb(th().bg_deep))
-                .children(Page::ALL.into_iter().enumerate().map(|(i, p)| {
+                .child(div().relative().size_full().child(tab_mark).child(h_flex().relative().size_full().children(Page::ALL.into_iter().enumerate().map(|(i, p)| {
                     let active = page == p;
                     h_flex()
                         .id(("tab", i))
@@ -2492,17 +2575,17 @@ impl Render for Settings {
                         .cursor_pointer()
                         .text_size(px(13.0))
                         .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
-                        .when(active, |d| d.bg(rgb(th().accent)).text_color(rgb(th().bg_deep)))
+                        .when(active, |d| d.text_color(rgb(th().bg_deep)))
                         .when(!active, |d| d.text_color(rgb(th().text_2)).hover(|s| s.text_color(rgb(th().text))))
                         .child(icon(p.icon(), 15.0, if active { th().bg_deep } else { th().muted }))
                         .child(p.tab())
                         .on_click(cx.listener(move |this: &mut Settings, _: &ClickEvent, _, cx| {
-                            this.page = p;
+                            this.set_page(p);
                             this.recording = None;
                             this.style_slide_from = style_option(&this.cfg);
                             cx.notify();
                         }))
-                })),
+                })))),
         );
 
         // The widgets as cards: a header with the switch, and the selected one opened up with its
@@ -2546,7 +2629,7 @@ impl Render for Settings {
                 .child(
                     div()
                         .id(("part-switch", i))
-                        .child(switch_in("part", i, on, part.color()))
+                        .child(switch_in("part", i, on, part.color(), self.switch_moving("part", i, on)))
                         .on_click(cx.listener(move |this: &mut Settings, _: &ClickEvent, _, cx| {
                             part.toggle(&mut this.cfg);
                             this.selected = part;
@@ -2802,6 +2885,22 @@ impl Render for Settings {
         };
         // Yellow while there is something to do, green once it is installed.
         let svc_color = if installed { th().green } else { th().yellow };
+        let svc_state = (
+            match &self.service {
+                None => 0,
+                Some(Readiness::NotInstalled) => 1,
+                Some(Readiness::Stopped | Readiness::Ready) => 2,
+                Some(Readiness::Outdated) => 3,
+                Some(Readiness::Broken(_)) => 4,
+            },
+            self.service_busy,
+        );
+        if svc_state != self.svc_shown {
+            // The first reading replaces "Checking": it fades in like any other change.
+            self.svc_shown = svc_state;
+            self.svc_turn += 1;
+        }
+        let svc_turn = self.svc_turn;
         let service_card = v_flex()
             .px(px(12.0))
             .py(px(10.0))
@@ -2839,17 +2938,30 @@ impl Render for Settings {
             .child(div().text_size(px(12.0)).line_height(px(17.0)).text_color(rgb(th().text_2)).child(svc_text))
             .children(self.service_error.clone().map(|e| {
                 div().text_size(px(11.5)).text_color(rgb(th().red)).child(format!("Couldn't finish. {e}"))
-            }));
-        let body = match page {
-
-            Page::Widgets => v_flex().gap(px(10.0)).children(cards),
-            Page::General => v_flex()
-                .gap(px(10.0))
-                .child(general)
-                .child(group("Hotkeys", hotkey_rows))
-                .child(service_card)
-                .child(reset_row),
+            }))
+            .with_animation(
+                ("service-state", svc_turn),
+                Animation::new(Duration::from_millis(280)).with_easing(ease_out_quint()),
+                move |d, t| if svc_turn == 0 { d } else { d.opacity(0.3 + 0.7 * t) },
+            );
+        // Both pages are built (each from its own pieces) so the old one can slide out while the new
+        // one slides in.
+        let mut widgets_body = Some(v_flex().gap(px(10.0)).children(cards));
+        let mut general_body = Some(
+            v_flex().gap(px(10.0)).child(general).child(group("Hotkeys", hotkey_rows)).child(service_card).child(reset_row),
+        );
+        let mut take = |p: Page| match p {
+            Page::Widgets => widgets_body.take().unwrap_or_else(v_flex),
+            Page::General => general_body.take().unwrap_or_else(v_flex),
         };
+        let body = take(page);
+        let old_body = slide.map(&mut take);
+        // Later tabs enter from the right and the earlier page leaves to the left, and the other way back.
+        let dir = match slide {
+            Some(old) if tab_index(old) > tab_index(page) => -1.0,
+            _ => 1.0,
+        };
+        let travel = INSPECTOR_W;
         // With the preview closed, the overlay switch leaves its footer for the top of the column.
         let top_pill = compact_view.then(|| div().flex_none().px(px(12.0)).pt(px(12.0)).child(self.overlay_pill(true, cx)));
         let page_view = v_flex()
@@ -2868,14 +2980,29 @@ impl Render for Settings {
                         v_flex().id("page").size_full().overflow_y_scroll().track_scroll(&self.page_scroll).pl(px(16.0)).pr(px(PAGE_PAD_RIGHT)).py(px(16.0)).child(
                             // A page slides in from the side of its tab: the later tab from the right, the
                             // earlier from the left, so moving between tabs reads as moving along them.
-                            div().w_full().flex_none().relative().overflow_hidden().child(measure(self.page_content_h.clone())).child(div().w_full().relative().child(body).with_animation(
-                                ("page-body", page as usize),
-                                Animation::new(Duration::from_millis(260)).with_easing(ease_out_quint()),
-                                move |d, t| {
-                                    let from = if page == Page::ALL[0] { -1.0 } else { 1.0 };
-                                    d.opacity(t).left(px(from * (1.0 - t) * 48.0))
-                                },
-                            )),
+                            div()
+                                .w_full()
+                                .flex_none()
+                                .relative()
+                                .overflow_hidden()
+                                .child(measure(self.page_content_h.clone()))
+                                .children(old_body.map(|old| {
+                                    div().absolute().top_0().left_0().w_full().child(old).with_animation(
+                                        ("page-out", turn),
+                                        Animation::new(Duration::from_millis(PAGE_SLIDE_MS)).with_easing(ease_out_quint()),
+                                        move |d, t| d.left(px(-dir * t * travel)).opacity((1.0 - t * 1.6).max(0.0)),
+                                    )
+                                }))
+                                .child(div().w_full().relative().child(body).with_animation(
+                                    ("page-body", turn),
+                                    Animation::new(Duration::from_millis(PAGE_SLIDE_MS)).with_easing(ease_out_quint()),
+                                    move |d, t| {
+                                        if slide.is_none() {
+                                            return d;
+                                        }
+                                        d.left(px(dir * (1.0 - t) * travel)).opacity((t * 1.6).min(1.0))
+                                    },
+                                )),
                         ),
                     )
                     .child(scrollbar_overlay("page-scrollbar", &self.page_scroll)),
@@ -2926,6 +3053,8 @@ impl Render for Settings {
 
 /// Padding on the right of the settings page, the same as on its left: the scrollbar floats over it.
 const PAGE_PAD_RIGHT: f32 = 16.0;
+/// How long the page slide between the tabs takes.
+const PAGE_SLIDE_MS: u64 = 300;
 
 /// The colour that marks a Bar item in the order list.
 fn bar_group_color(g: BarGroup) -> u32 {
@@ -3146,6 +3275,8 @@ pub fn run() {
             cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    // Shown once it has its height (see `Settings::revealed`).
+                    show: false,
                     window_min_size: Some(size(px(WINDOW_MIN_SIZE.0), px(WINDOW_MIN_SIZE.1))),
                     // The title stays for the taskbar and Alt+Tab; the bar itself is drawn by title_bar().
                     titlebar: Some(TitlebarOptions {
@@ -3163,6 +3294,12 @@ pub fn run() {
                         }
                         true
                     });
+                    // Should nothing be measured, show it anyway.
+                    window.spawn(cx, async move |cx| {
+                        cx.background_executor().timer(Duration::from_millis(900)).await;
+                        let _ = cx.update(|window, _| window.activate_window());
+                    })
+                    .detach();
                     let view = cx.new(Settings::new);
                     cx.new(|cx| Root::new(view, window, cx))
                 },
