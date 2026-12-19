@@ -591,6 +591,8 @@ unsafe fn run(text: &Mutex<String>, settings: &mut Option<SettingsProcess>) -> R
     let mut msg = MSG::default();
     // Nothing on screen last round: wait for a short while instead of one display refresh at a time.
     let mut idle = false;
+    let mut last_draw = Instant::now();
+    let mut claim_top = false;
     loop {
         if quit.as_ref().is_some_and(|q| q.requested()) {
             kasumi::collector::startup_log("overlay", "quit requested, stopping");
@@ -689,6 +691,15 @@ unsafe fn run(text: &Mutex<String>, settings: &mut Option<SettingsProcess>) -> R
         let visible = forced || (cfg.enabled && game_in_front);
         idle = !visible;
         let work = game_mon.unwrap_or_else(primary_work_area);
+        // Drawing 144 or 360 times a second adds nothing to the eye over about 70, but costs the overlay
+        // (and DWM composing it) that much more: draw at most every 12 ms, and remember a new record
+        // that arrives in between for the next draw.
+        claim_top |= new_record;
+        if visible && last_draw.elapsed() < Duration::from_millis(12) {
+            continue;
+        }
+        last_draw = Instant::now();
+        let new_record = std::mem::take(&mut claim_top);
 
         // The main panel.
         panel.set_shown(visible && cfg.show_panel);
