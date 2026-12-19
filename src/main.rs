@@ -1677,6 +1677,10 @@ impl History {
     /// Records frames newer than the last check that took over twice the typical frame time, and
     /// forgets hitches older than a minute.
     fn note_hitches(&mut self) {
+        // Nothing new since the last look: the answer would be the same.
+        if self.frames.back().is_none_or(|f| f.0 <= self.hitch_seen) {
+            return;
+        }
         let recent: Vec<f32> = self.frames.iter().rev().take(240).map(|f| f.1).collect();
         if recent.len() < 30 {
             return;
