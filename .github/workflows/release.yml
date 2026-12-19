@@ -58,5 +58,8 @@ jobs:
           sha256sum Kasumi.exe > Kasumi.exe.sha256
           flags=""
           case "$GITHUB_REF_NAME" in *-*) flags="--prerelease" ;; esac
+          # The notes are this version's section of CHANGELOG.md; without one, GitHub writes them.
+          awk -v v="${GITHUB_REF_NAME#v}" '$0 == "## " v { on = 1; next } /^## / { on = 0 } on' CHANGELOG.md > notes.md
+          if [ -s notes.md ]; then notes="--notes-file notes.md"; else notes="--generate-notes"; fi
           gh release create "$GITHUB_REF_NAME" Kasumi.exe Kasumi.exe.sha256 \
-            --title "Kasumi ${GITHUB_REF_NAME#v}" --generate-notes $flags
+            --title "Kasumi ${GITHUB_REF_NAME#v}" $notes $flags

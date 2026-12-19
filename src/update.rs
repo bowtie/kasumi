@@ -70,10 +70,30 @@ fn parse_release(body: &str) -> Option<Release> {
 /// The newest release, or `None` when the repository has none yet; an error when GitHub can't be
 /// reached. For the "Check now" button, which says which.
 pub fn check() -> Result<Option<Release>, String> {
+    // Development builds: a `fake-update.txt` beside the program (the version, then the path of a program to
+    // install) stands in for the environment variables below, which do not survive the administrator prompt.
+    if cfg!(debug_assertions) {
+        if let Some(text) = std::env::current_exe().ok().and_then(|p| std::fs::read_to_string(p.with_file_name("fake-update.txt")).ok()) {
+            let mut lines = text.lines().map(str::trim);
+            if let Some(version) = lines.next().filter(|v| !v.is_empty()) {
+                let (exe_url, sha_url) = match lines.next().filter(|f| !f.is_empty()) {
+                    Some(f) => (Some(format!("file:{f}")), Some(format!("file:{f}.sha256"))),
+                    None => (None, None),
+                };
+                return Ok(Some(Release { version: version.to_string(), url: "https://github.com/".into(), exe_url, sha_url }));
+            }
+        }
+    }
     if let Ok(v) = std::env::var("KASUMI_FAKE_UPDATE") {
         // Development builds only: shows the notice without a release.
         if cfg!(debug_assertions) {
-            return Ok(Some(Release { version: v, url: "https://github.com/".into(), exe_url: None, sha_url: None }));
+            // KASUMI_FAKE_UPDATE_FILE: a local program to install, with its checksum beside it (`<file>.sha256`).
+            let file = std::env::var("KASUMI_FAKE_UPDATE_FILE").ok();
+            let (exe_url, sha_url) = match file {
+                Some(f) => (Some(format!("file:{f}")), Some(format!("file:{f}.sha256"))),
+                None => (None, None),
+            };
+            return Ok(Some(Release { version: v, url: "https://github.com/".into(), exe_url, sha_url }));
         }
     }
     if REPO.is_empty() {
@@ -152,9 +172,54 @@ unsafe fn read_body(request: *mut core::ffi::c_void) -> Option<String> {
     }
 }
 
+/// How far an install has got, for the update card: the stage (see `Stage`) and the bytes of the program
+/// downloaded so far and in all (0 until the server says).
+pub static STAGE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+pub static DONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// What an install is doing, in order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    Downloading = 1,
+    Checking = 2,
+    Saving = 3,
+    Restarting = 4,
+}
+
+pub fn stage() -> Option<Stage> {
+    use std::sync::atomic::Ordering::Relaxed;
+    match STAGE.load(Relaxed) {
+        1 => Some(Stage::Downloading),
+        2 => Some(Stage::Checking),
+        3 => Some(Stage::Saving),
+        4 => Some(Stage::Restarting),
+        _ => None,
+    }
+}
+
+fn set_stage(s: Option<Stage>) {
+    STAGE.store(s.map_or(0, |s| s as u8), std::sync::atomic::Ordering::Relaxed);
+}
+
 /// The bytes at a github.com address (a release's files redirect to GitHub's download servers), at
 /// most `limit` of them.
 fn download(url: &str, limit: usize) -> Result<Vec<u8>, String> {
+    // Development builds: a `file:` address reads a local file, for trying the update without a release.
+    if cfg!(debug_assertions) {
+        if let Some(path) = url.strip_prefix("file:") {
+            let bytes = std::fs::read(path).map_err(|e| format!("Couldn't read {path}: {e}"))?;
+            if limit > 4096 {
+                TOTAL.store(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                // Slowed down on purpose, so the card's bar can be watched.
+                for step in 1..=10u64 {
+                    DONE.store(bytes.len() as u64 * step / 10, std::sync::atomic::Ordering::Relaxed);
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                }
+            }
+            return Ok(bytes);
+        }
+    }
     let rest = url.strip_prefix("https://github.com/").ok_or_else(|| String::from("Not a GitHub address."))?;
     let path = format!("/{rest}");
     unsafe {
@@ -209,6 +274,15 @@ unsafe fn read_all(request: *mut core::ffi::c_void, limit: usize) -> Result<Vec<
         if status != 200 {
             return Err(format!("GitHub answered {status}."));
         }
+        // The size, when the server says; the card shows a bar from it. The small checksum file goes by too.
+        let mut total = 0u32;
+        let mut tl = std::mem::size_of::<u32>() as u32;
+        if WinHttpQueryHeaders(request, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER, PCWSTR::null(), Some(&mut total as *mut u32 as *mut core::ffi::c_void), &mut tl, std::ptr::null_mut()).is_err() {
+            total = 0;
+        }
+        if limit > 4096 {
+            TOTAL.store(total as u64, std::sync::atomic::Ordering::Relaxed);
+        }
         let mut body = Vec::new();
         let mut chunk = vec![0u8; 64 * 1024];
         loop {
@@ -218,6 +292,9 @@ unsafe fn read_all(request: *mut core::ffi::c_void, limit: usize) -> Result<Vec<
                 break;
             }
             body.extend_from_slice(&chunk[..read as usize]);
+            if limit > 4096 {
+                DONE.store(body.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            }
             if body.len() > limit {
                 return Err(String::from("The download is larger than expected."));
             }
@@ -243,46 +320,161 @@ fn parse_sha(text: &str) -> Option<String> {
     (first.len() == 64 && first.bytes().all(|b| b.is_ascii_hexdigit())).then(|| first.to_ascii_lowercase())
 }
 
-/// Downloads the release's `Kasumi.exe`, checks it against the release's `Kasumi.exe.sha256`, swaps
-/// the running program's file for it, and starts it (`--restart`: it waits for this copy to end). The
-/// caller then asks the running copies to quit. The old file stays as `Kasumi.exe.old` until the new
-/// copy removes it. An error leaves the running file as it was, unless the swap itself had finished.
-pub fn install(release: &Release) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+/// Where a downloaded program waits for the restart: `<name>.new` beside the running one.
+fn staged_path(this: &std::path::Path) -> std::path::PathBuf {
+    let name = this.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| String::from("Kasumi.exe"));
+    this.with_file_name(format!("{name}.new"))
+}
+
+/// Swaps the staged program (`<name>.new`) in for the program file at `this`. A running program's file
+/// can be renamed but not overwritten, so the old one is renamed to `<name>.old` and the new one takes
+/// its name. An error leaves `this` as it was.
+fn swap_files(this: &std::path::Path) -> Result<(), String> {
+    let new = staged_path(this);
+    let old = this.with_file_name(format!("{}.old", this.file_name().unwrap_or_default().to_string_lossy()));
+    let _ = std::fs::remove_file(&old);
+    if let Err(e) = std::fs::rename(this, &old) {
+        return Err(format!("Couldn't replace the program: {e}"));
+    }
+    if let Err(e) = std::fs::rename(&new, this) {
+        let _ = std::fs::rename(&old, this);
+        return Err(format!("Couldn't replace the program: {e}"));
+    }
+    Ok(())
+}
+
+/// Saves `bytes` as the staged program beside `this`.
+fn stage_bytes(this: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    let new = staged_path(this);
+    std::fs::write(&new, bytes).map_err(|e| {
+        let _ = std::fs::remove_file(&new);
+        format!("Couldn't save the update: {e}")
+    })
+}
+
+/// Puts `bytes` in place of the program file at `this` (stage, then swap).
+fn swap_in(this: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    stage_bytes(this, bytes)?;
+    swap_files(this).inspect_err(|_| {
+        let _ = std::fs::remove_file(staged_path(this));
+    })
+}
+
+/// The hash of the program `download_update` staged, which `restart_update` checks it against again.
+static STAGED_HASH: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Removes the leftovers of an update from beside the running program: the old program an update set aside,
+/// and a downloaded one that was never restarted into.
+pub fn clean_up() {
+    if let Ok(this) = std::env::current_exe() {
+        let _ = std::fs::remove_file(staged_path(&this));
+        let _ = std::fs::remove_file(this.with_file_name(format!("{}.old", this.file_name().unwrap_or_default().to_string_lossy())));
+    }
+}
+
+/// Downloads the release's `Kasumi.exe` and checks it against the release's `Kasumi.exe.sha256`. Only a
+/// program that matches is returned.
+fn fetch_verified(release: &Release) -> Result<Vec<u8>, String> {
     let (Some(exe_url), Some(sha_url)) = (&release.exe_url, &release.sha_url) else {
         return Err(String::from("This release has no download."));
     };
+    DONE.store(0, std::sync::atomic::Ordering::Relaxed);
+    TOTAL.store(0, std::sync::atomic::Ordering::Relaxed);
+    set_stage(Some(Stage::Downloading));
     let sha = parse_sha(&String::from_utf8_lossy(&download(sha_url, 4096)?)).ok_or_else(|| String::from("The release's checksum file is unreadable."))?;
     let bytes = download(exe_url, 256 << 20)?;
+    set_stage(Some(Stage::Checking));
     if bytes.len() < 1 << 20 || !bytes.starts_with(b"MZ") {
         return Err(String::from("The download isn't a program."));
     }
     if sha256_hex(&bytes) != sha {
         return Err(String::from("The download doesn't match its checksum, so it wasn't installed."));
     }
+    Ok(bytes)
+}
+
+/// Runs the downloaded program once (`--version`, which exits at once). Windows scans a program the first time
+/// it runs, which took seconds; doing it here keeps that wait out of the restart. It also shows the file runs.
+fn warm_up(path: &std::path::Path) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    crate::collector::startup_log("update", "warm-up: started");
+    let _ = std::process::Command::new(path).arg("--version").creation_flags(CREATE_NO_WINDOW).status();
+    crate::collector::startup_log("update", "warm-up: done");
+}
+
+/// Downloads the release, checks it against its checksum, and saves it beside the running program as
+/// `<name>.new`. Nothing is replaced: that waits for `restart_update`, when the person says so.
+pub fn download_update(release: &Release) -> Result<(), String> {
+    let bytes = fetch_verified(release)?;
     let this = std::env::current_exe().map_err(|e| e.to_string())?;
-    let name = this.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| String::from("Kasumi.exe"));
-    let (new, old) = (this.with_file_name(format!("{name}.new")), this.with_file_name(format!("{name}.old")));
-    std::fs::write(&new, &bytes).map_err(|e| format!("Couldn't save the update: {e}"))?;
-    let _ = std::fs::remove_file(&old);
-    // A running program's file can be renamed but not overwritten.
-    if let Err(e) = std::fs::rename(&this, &old) {
-        let _ = std::fs::remove_file(&new);
-        return Err(format!("Couldn't replace the program: {e}"));
+    set_stage(Some(Stage::Saving));
+    stage_bytes(&this, &bytes)?;
+    warm_up(&staged_path(&this));
+    *STAGED_HASH.lock().unwrap_or_else(|e| e.into_inner()) = Some(sha256_hex(&bytes));
+    // The stage stays "saving" until the card moves on, so its text doesn't fall back to "downloading".
+    Ok(())
+}
+
+/// Swaps in the program `download_update` saved and starts it (`--restart`: it waits for this copy to
+/// end). The caller then asks the running copies to quit. The old program stays as `<name>.old` until the
+/// new copy removes it. The saved file is checked against its hash once more first.
+pub fn restart_update() -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+    crate::collector::startup_log("update", "restart: clicked");
+    let this = std::env::current_exe().map_err(|e| e.to_string())?;
+    let expected = STAGED_HASH.lock().unwrap_or_else(|e| e.into_inner()).clone().ok_or_else(|| String::from("There is no update downloaded."))?;
+    let staged = std::fs::read(staged_path(&this)).map_err(|_| String::from("The downloaded update is gone. Download it again."))?;
+    if sha256_hex(&staged) != expected {
+        let _ = std::fs::remove_file(staged_path(&this));
+        return Err(String::from("The downloaded update changed on disk, so it wasn't installed. Download it again."));
     }
-    if let Err(e) = std::fs::rename(&new, &this) {
-        let _ = std::fs::rename(&old, &this);
-        let _ = std::fs::remove_file(&new);
-        return Err(format!("Couldn't replace the program: {e}"));
-    }
+    crate::collector::startup_log("update", "restart: staged file checked");
+    drop(staged);
+    set_stage(Some(Stage::Restarting));
+    swap_files(&this)?;
+    crate::collector::startup_log("update", "restart: files swapped");
     std::process::Command::new(&this)
         .arg("--restart")
         .creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB)
         .spawn()
         .map_err(|e| format!("Updated, but Kasumi couldn't restart ({e}). Start it again."))?;
+    crate::collector::startup_log("update", "restart: new copy started");
     Ok(())
+}
+
+/// The update test (development builds): run from a copy of the program, it asks GitHub for the latest
+/// release, downloads and checks it, swaps it in for the copy and reports each step to `log`. It does
+/// not start the new program.
+pub fn selftest(log: &mut dyn FnMut(&str)) {
+    let release = match check() {
+        Ok(Some(r)) => r,
+        Ok(None) => return log("FAIL no release found"),
+        Err(e) => return log(&format!("FAIL check: {e}")),
+    };
+    log(&format!("release {} exe={:?} sha={:?}", release.version, release.exe_url, release.sha_url));
+    let this = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => return log(&format!("FAIL current_exe: {e}")),
+    };
+    let before = std::fs::read(&this).map(|b| sha256_hex(&b)).unwrap_or_default();
+    log(&format!("before {} {before}", this.display()));
+    let bytes = match fetch_verified(&release) {
+        Ok(b) => b,
+        Err(e) => return log(&format!("FAIL download: {e}")),
+    };
+    log(&format!("downloaded {} bytes, checksum matches {}", bytes.len(), sha256_hex(&bytes)));
+    if let Err(e) = swap_in(&this, &bytes) {
+        return log(&format!("FAIL swap: {e}"));
+    }
+    let after = std::fs::read(&this).map(|b| sha256_hex(&b)).unwrap_or_default();
+    let old = this.with_file_name(format!("{}.old", this.file_name().unwrap_or_default().to_string_lossy()));
+    let old_hash = std::fs::read(&old).map(|b| sha256_hex(&b)).unwrap_or_default();
+    log(&format!("after  {after}"));
+    log(&format!("old kept as {} {old_hash}", old.display()));
+    log(if after == sha256_hex(&bytes) && old_hash == before { "PASS" } else { "FAIL files don't match" });
 }
 
 /// Opens a release page in the browser.
@@ -348,6 +540,32 @@ mod tests {
         let hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
         assert_eq!(parse_sha(&format!("{}  Kasumi.exe\n", hash.to_uppercase())).as_deref(), Some(hash));
         assert_eq!(parse_sha("not a hash"), None);
+    }
+
+    #[test]
+    fn swapping_in_a_program_keeps_the_old_one_aside() {
+        let dir = std::env::temp_dir().join(format!("kasumi-swap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("Kasumi.exe");
+        std::fs::write(&exe, b"old program").unwrap();
+        swap_in(&exe, b"new program").unwrap();
+        assert_eq!(std::fs::read(&exe).unwrap(), b"new program");
+        assert_eq!(std::fs::read(dir.join("Kasumi.exe.old")).unwrap(), b"old program");
+        assert!(!dir.join("Kasumi.exe.new").exists());
+        // A second update replaces the leftover old file.
+        swap_in(&exe, b"newer program").unwrap();
+        assert_eq!(std::fs::read(dir.join("Kasumi.exe.old")).unwrap(), b"new program");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_swap_leaves_the_program_as_it_was() {
+        let dir = std::env::temp_dir().join(format!("kasumi-swap-missing-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // No program file to move aside: the swap fails and leaves nothing behind.
+        assert!(swap_in(&dir.join("Kasumi.exe"), b"new").is_err());
+        assert!(!dir.join("Kasumi.exe.new").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]
     fn replies_that_are_not_releases_or_point_elsewhere_are_refused() {

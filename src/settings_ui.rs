@@ -346,6 +346,10 @@ struct Settings {
     /// The notice about it is showing; closing it leaves the title bar icon.
     update_toast: bool,
     update_state: UpdateState,
+    /// How full the update bar is drawn (0 to 1): it eases toward the real progress instead of jumping.
+    bar_shown: f32,
+    /// Set when the download has finished: the bar runs to full and holds a moment before "ready" shows.
+    bar_full: bool,
     /// Whether the pointer is over each element that fades on hover (see `hover_fade`), once it has touched it.
     hovers: std::collections::HashMap<&'static str, Hover>,
 }
@@ -365,8 +369,6 @@ struct Hover {
     on: bool,
     from: f32,
     since: std::time::Instant,
-    /// How many times it has turned; names the animation, so each turn starts a new one.
-    n: usize,
 }
 
 fn smooth(t: f32) -> f32 {
@@ -384,33 +386,18 @@ impl Hover {
 
     /// The state after the pointer enters (`on`) or leaves, given the one before.
     fn turned(prev: Option<Hover>, on: bool) -> Hover {
-        Hover { on, from: prev.map_or(0.0, |p| p.level()), since: std::time::Instant::now(), n: prev.map_or(0, |p| p.n + 1) }
+        Hover { on, from: prev.map_or(0.0, |p| p.level()), since: std::time::Instant::now() }
     }
 }
 
 /// A colour that fades between `rest` and `hot` as the pointer enters and leaves `el`, `apply` setting it
 /// (its background, an icon's colour). `hover` is what `Settings::hovers` holds for the element: None until
-/// the pointer has first touched it, so nothing animates when the window opens. `key` and `salt` name the
-/// animation.
-fn hover_fade<E: IntoElement + 'static>(
-    el: E,
-    key: &'static str,
-    salt: usize,
-    hover: Option<Hover>,
-    rest: Rgba,
-    hot: Rgba,
-    apply: impl Fn(E, Rgba) -> E + 'static,
-) -> gpui::AnyElement {
-    match hover {
-        None => apply(el, rest).into_any_element(),
-        Some(h) => el
-            .with_animation(
-                (key, h.n * 2 + salt),
-                Animation::new(Duration::from_millis(HOVER_MS)),
-                move |e, t| apply(e, mix(rest, hot, h.from + (h.on as u8 as f32 - h.from) * smooth(t))),
-            )
-            .into_any_element(),
-    }
+/// the pointer has first touched it, so nothing animates when the window opens. The colour is worked out
+/// from the clock on every draw (see `Settings::render`, which keeps drawing while a fade runs): an
+/// animation element keyed per hover would restart the element's state, and with it the click, each time.
+fn hover_fade<E: IntoElement + 'static>(el: E, hover: Option<Hover>, rest: Rgba, hot: Rgba, apply: impl Fn(E, Rgba) -> E) -> gpui::AnyElement {
+    let level = hover.map_or(0.0, |h| h.level());
+    apply(el, mix(rest, hot, level)).into_any_element()
 }
 
 /// Where the update card stands.
@@ -420,6 +407,8 @@ enum UpdateState {
     Checking,
     UpToDate,
     Installing,
+    Ready,
+    Restarting,
     Failed(String),
 }
 
@@ -560,6 +549,8 @@ impl Settings {
             update: None,
             update_toast: false,
             update_state: UpdateState::Idle,
+            bar_shown: 0.0,
+            bar_full: false,
             hovers: Default::default(),
         };
         settings
@@ -581,14 +572,16 @@ impl Settings {
 
     /// The "Check now" button: asks GitHub and shows the answer on the update card.
     fn check_now(&mut self, cx: &mut Context<Self>) {
-        if matches!(self.update_state, UpdateState::Checking | UpdateState::Installing) {
+        if matches!(self.update_state, UpdateState::Checking | UpdateState::Installing | UpdateState::Restarting) {
             return;
         }
+        crate::collector::startup_log("settings", "check now: started");
         self.update_state = UpdateState::Checking;
         cx.notify();
         cx.spawn(async move |this, cx| {
             let started = std::time::Instant::now();
             let found = cx.background_executor().spawn(async { crate::update::check() }).await;
+            crate::collector::startup_log("settings", &format!("check now: answer {:?}", found.as_ref().map(|r| r.as_ref().map(|r| r.version.clone()))));
             if let Some(rest) = std::time::Duration::from_millis(600).checked_sub(started.elapsed()) {
                 cx.background_executor().timer(rest).await;
             }
@@ -610,21 +603,50 @@ impl Settings {
         .detach();
     }
 
-    /// The "Update" button: downloads the release, checks it, swaps the program and restarts.
-    fn install_update(&mut self, cx: &mut Context<Self>) {
+    /// The "Update" button: downloads the release and checks it, then waits for the person to restart.
+    fn download_update(&mut self, cx: &mut Context<Self>) {
         let Some(release) = self.update.clone() else { return };
         if release.exe_url.is_none() {
             crate::update::open(&release.url);
             return;
         }
-        if matches!(self.update_state, UpdateState::Checking | UpdateState::Installing) {
+        if matches!(self.update_state, UpdateState::Checking | UpdateState::Installing | UpdateState::Restarting) {
             return;
         }
         self.update_state = UpdateState::Installing;
         self.update_toast = false;
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let done = cx.background_executor().spawn(async move { crate::update::install(&release) }).await;
+            let done = cx.background_executor().spawn(async move { crate::update::download_update(&release) }).await;
+            if done.is_ok() {
+                // Run the bar to full and let it rest a beat, then show the result.
+                let _ = this.update(cx, |t: &mut Settings, cx| {
+                    t.bar_full = true;
+                    cx.notify();
+                });
+                cx.background_executor().timer(Duration::from_millis(650)).await;
+            }
+            let _ = this.update(cx, |t: &mut Settings, cx| {
+                t.bar_full = false;
+                t.update_state = match done {
+                    Ok(()) => UpdateState::Ready,
+                    Err(e) => UpdateState::Failed(e),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The "Restart" button, once the update is downloaded: swaps the program in and starts it.
+    fn restart_update(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.update_state, UpdateState::Ready) {
+            return;
+        }
+        self.update_state = UpdateState::Restarting;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let done = cx.background_executor().spawn(async { crate::update::restart_update() }).await;
             let _ = this.update(cx, |t: &mut Settings, cx| {
                 match done {
                     // The new copy waits for this one to end, so ask every copy to quit.
@@ -703,10 +725,16 @@ impl Settings {
                 make_room((to * scale).round() as i32);
             }
             let began = std::time::Instant::now();
+            let mut last = i32::MIN;
             loop {
-                cx.background_executor().timer(std::time::Duration::from_millis(1)).await;
+                // About 4 ms a step: each step resizes and repaints the window, so a 1 ms timer only spun.
+                cx.background_executor().timer(std::time::Duration::from_millis(4)).await;
                 let (w, over) = slide_at(began, from, to);
-                fit_window((w * scale).round() as i32);
+                let px = (w * scale).round() as i32;
+                if px != last {
+                    last = px;
+                    fit_window(px);
+                }
                 if over {
                     break;
                 }
@@ -792,7 +820,7 @@ impl Settings {
     /// A close button: a faint square that fills in and brightens its cross while the pointer is over it.
     fn x_button(&self, id: &'static str, size: f32, glyph: f32, hot: Rgba, cx: &mut Context<Self>, click: fn(&mut Settings, &mut Context<Settings>)) -> gpui::AnyElement {
         let state = self.hovers.get(id).copied();
-        let cross = hover_fade(icon("close", glyph, th().muted), id, 1, state, rgb(th().muted), rgb(th().text), |s, c| s.text_color(c));
+        let cross = hover_fade(icon("close", glyph, th().muted), state, rgb(th().muted), rgb(th().text), |s, c| s.text_color(c));
         let button = h_flex()
             .id(id)
             .debug_selector(move || id.to_string())
@@ -809,7 +837,7 @@ impl Settings {
                 cx.notify();
             }))
             .on_click(cx.listener(move |this: &mut Settings, _: &ClickEvent, _, cx| click(this, cx)));
-        hover_fade(button, id, 0, state, hot.opacity(0.45), hot, |e, c| e.bg(c))
+        hover_fade(button, state, hot.opacity(0.45), hot, |e, c| e.bg(c))
     }
 
     /// The theme picker: a panel over the whole window, every theme as a tile in its own colours,
@@ -2494,7 +2522,7 @@ macro_rules! lucide {
 const ICON_FILES: &[(&str, &[u8])] = lucide![
     "layout-dashboard", "sliders-horizontal", "chart-line", "activity", "timer", "droplet", "palette",
     "keyboard", "monitor", "rotate-ccw", "panel-right-open", "panel-right-close", "power", "chevron-up",
-    "chevron-down", "chevron-right", "download", "check", "minus", "x", "grip-vertical", "gamepad-2", "pin", "square", "server",
+    "chevron-down", "chevron-right", "check", "minus", "x", "grip-vertical", "gamepad-2", "pin", "square", "server", "package", "package-plus", "package-x", "package-open", "package-question-mark", "refresh-cw",
 ];
 
 impl gpui::AssetSource for Icons {
@@ -2528,7 +2556,12 @@ fn icon_path(name: &'static str) -> &'static str {
         "chevron_right" => "icons/chevron-right.svg",
         "square" => "icons/square.svg",
         "check" => "icons/check.svg",
-        "download" => "icons/download.svg",
+        "package" => "icons/package.svg",
+        "package-plus" => "icons/package-plus.svg",
+        "package-x" => "icons/package-x.svg",
+        "package-open" => "icons/package-open.svg",
+        "package-question" => "icons/package-question-mark.svg",
+        "refresh" => "icons/refresh-cw.svg",
         "minimize" => "icons/minus.svg",
         "close" => "icons/x.svg",
         "grip" => "icons/grip-vertical.svg",
@@ -2595,6 +2628,14 @@ impl Render for DragChip {
 impl Render for Settings {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         set_recording_hotkey(self.recording.is_some());
+        // The update bar follows the download, which runs on another thread.
+        if matches!(self.update_state, UpdateState::Installing | UpdateState::Restarting) {
+            window.request_animation_frame();
+        }
+        // Keep drawing while a hover fade runs, one draw past its end so it settles on the final colour.
+        if self.hovers.values().any(|h| h.since.elapsed() < Duration::from_millis(HOVER_MS + 40)) {
+            window.request_animation_frame();
+        }
         let viewport = window.viewport_size();
         // Compact: only the settings column, on the left, shows (the window is its width). A maximised window always
         // shows everything.
@@ -2652,10 +2693,15 @@ impl Render for Settings {
                         }
                         if jump {
                             let began = std::time::Instant::now();
+                            let mut last = i32::MIN;
                             loop {
-                                cx.background_executor().timer(Duration::from_millis(1)).await;
+                                cx.background_executor().timer(Duration::from_millis(4)).await;
                                 let (h, over) = slide_at(began, now, want);
-                                fit_height((h * scale).round() as i32);
+                                let px = (h * scale).round() as i32;
+                                if px != last {
+                                    last = px;
+                                    fit_height(px);
+                                }
                                 if over {
                                     break;
                                 }
@@ -2856,7 +2902,7 @@ impl Render for Settings {
                 .justify_center()
                 .cursor_pointer()
                 .hover(|s| s.bg(rgb(th().surface)))
-                .child(icon("download", 16.0, th().accent))
+                .child(icon("package-plus", 16.0, th().accent))
                 .on_click(move |_, _, _| crate::update::open(&r.url))
         });
         // Tabs across the top: a dark pill with the chosen page filled in the accent.
@@ -3180,38 +3226,93 @@ impl Render for Settings {
         // The update card: the running version, whether a newer one exists, and the button for the step
         // that comes next (check, or download and install).
         let running = env!("CARGO_PKG_VERSION");
-        let busy = matches!(self.update_state, UpdateState::Checking | UpdateState::Installing);
+        // What an install is doing, short enough for one line, and how far along it is (0 to 1) for the bar.
+        let (install_text, install_fraction) = {
+            use std::sync::atomic::Ordering::Relaxed;
+            let (done, total) = (crate::update::DONE.load(Relaxed), crate::update::TOTAL.load(Relaxed));
+            match crate::update::stage() {
+                Some(crate::update::Stage::Downloading) if total > 0 => {
+                    let f = (done as f32 / total as f32).clamp(0.0, 1.0);
+                    (String::from("Downloading…"), f * 0.9)
+                }
+                Some(crate::update::Stage::Downloading) | None => (String::from("Downloading…"), 0.0),
+                Some(crate::update::Stage::Checking) => (String::from("Checking…"), 0.92),
+                Some(crate::update::Stage::Saving) => (String::from("Saving…"), 0.96),
+                Some(crate::update::Stage::Restarting) => (String::from("Restarting…"), 1.0),
+            }
+        };
+        // Ease the drawn bar toward the real progress; one animation frame at a time (see the request below).
+        if matches!(self.update_state, UpdateState::Installing | UpdateState::Restarting) {
+            let target = if self.bar_full { 1.0 } else { install_fraction };
+            let gap = target - self.bar_shown;
+            self.bar_shown = if gap.abs() < 0.002 { target } else { self.bar_shown + gap * 0.16 };
+        } else {
+            self.bar_shown = 0.0;
+        }
+        let install_fraction = self.bar_shown;
+        let busy = matches!(self.update_state, UpdateState::Checking | UpdateState::Installing | UpdateState::Restarting);
         let (u_symbol, u_color, u_title, u_sub, u_sub_color) = match (&self.update, &self.update_state) {
-            (_, UpdateState::Installing) => ("download", th().accent, "Updating".to_string(), "Downloading and checking it".to_string(), th().muted),
-            (_, UpdateState::Checking) => ("reset", th().accent, format!("Kasumi {running}"), "Checking…".to_string(), th().muted),
+            (_, UpdateState::Installing) => ("package-plus", th().accent, "Updating".to_string(), install_text.clone(), th().muted),
+            (_, UpdateState::Restarting) => ("package-open", th().yellow, "Updating".to_string(), "Restarting…".to_string(), th().muted),
+            (r, UpdateState::Ready) => ("package-open", th().yellow, r.as_ref().map_or_else(|| String::from("Update ready"), |r| format!("Kasumi {} ready", r.version)), "Restart to finish".to_string(), th().muted),
+            (_, UpdateState::Checking) => ("refresh", th().accent, format!("Kasumi {running}"), "Checking…".to_string(), th().muted),
             (_, UpdateState::Failed(e)) => ("close", th().danger, format!("Kasumi {running}"), e.clone(), th().danger),
-            (Some(r), _) => ("download", th().accent, format!("Kasumi {} is available", r.version), format!("You have {running}"), th().muted),
-            (None, UpdateState::UpToDate) => ("check", th().green, format!("Kasumi {running}"), "You're up to date".to_string(), th().muted),
-            (None, UpdateState::Idle) => ("check", th().muted, format!("Kasumi {running}"), "Not checked yet".to_string(), th().muted),
+            (Some(r), _) => ("package-plus", th().accent, format!("Kasumi {} available", r.version), format!("You have {running}"), th().muted),
+            (None, UpdateState::UpToDate) => ("package-x", th().muted, format!("Kasumi {running}"), "You're up to date".to_string(), th().muted),
+            (None, UpdateState::Idle) => ("package-question", th().muted, format!("Kasumi {running}"), "Not checked yet".to_string(), th().muted),
         };
         // The button stays put while it works, greyed out and saying what is going on, so the row doesn't change shape.
-        let update_action = Some({
+        let btn_key = match &self.update_state {
+            UpdateState::Idle | UpdateState::UpToDate => 0,
+            UpdateState::Checking => 1,
+            UpdateState::Installing => 2,
+            UpdateState::Ready => 3,
+            UpdateState::Restarting => 4,
+            UpdateState::Failed(_) => 5,
+        } + self.update.is_some() as usize * 10;
+        let btn_inner = {
             let (label, primary) = match (&self.update, &self.update_state) {
                 (_, UpdateState::Checking) => ("Checking…", false),
                 (_, UpdateState::Installing) => ("Updating…", false),
+                (_, UpdateState::Restarting) => ("Restarting…", false),
+                (_, UpdateState::Ready) => ("Restart", true),
                 (Some(r), UpdateState::Idle | UpdateState::UpToDate) => (if r.exe_url.is_some() { "Update" } else { "Open page" }, true),
                 (_, UpdateState::Failed(_)) => ("Try again", false),
                 _ => ("Check now", false),
             };
+            let progress = matches!(self.update_state, UpdateState::Installing);
+            // While an update downloads, the button is its bar: the fill grows across it and the label says how far.
+            let label = label.to_string();
             let button = div()
                 .id("update-action")
                 .debug_selector(|| "update-action".to_string())
                 .flex_none()
-                .px(px(12.0))
-                .h(px(28.0))
+                .relative()
+                .overflow_hidden()
+                .min_w(px(84.0))
+                .px(px(10.0))
+                .h(px(if progress { 8.0 } else { 28.0 }))
                 .flex()
                 .items_center()
-                .rounded(px(6.0))
+                .justify_center()
+                .rounded(px(if progress { 4.0 } else { 6.0 }))
                 .text_size(px(12.0))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(if busy { th().muted } else if primary { th().on_primary } else { th().text }))
-                .bg(if busy { rgb(th().line).opacity(0.5) } else if primary { rgb(th().primary) } else { rgb(th().line) })
-                .child(label);
+                .text_color(rgb(if progress { if install_fraction > 0.5 { th().on_primary } else { th().text } } else if busy { th().muted } else if primary { th().on_primary } else { th().text }))
+                .bg(if progress { rgb(th().line) } else if busy { rgb(th().line).opacity(0.5) } else if primary { rgb(th().primary) } else { rgb(th().line) })
+                .when(progress, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top_0()
+                            .bottom_0()
+                            .w(gpui::relative(install_fraction))
+                            .rounded(px(4.0))
+                            .bg(rgb(th().green)),
+                    )
+                })
+                .when(!progress, |d| d.child(label));
             if busy {
                 button.into_any_element()
             } else {
@@ -3224,23 +3325,32 @@ impl Render for Settings {
                         cx.notify();
                     }))
                     .on_click(cx.listener(move |this: &mut Settings, _: &ClickEvent, _, cx| {
-                            if this.update.is_some() && !matches!(this.update_state, UpdateState::Failed(_)) {
-                                this.install_update(cx);
-                            } else {
-                                this.check_now(cx);
+                        crate::collector::startup_log("settings", "update button clicked");
+                            match (&this.update_state, this.update.is_some()) {
+                                (UpdateState::Ready, _) => this.restart_update(cx),
+                                (UpdateState::Failed(_), _) => this.check_now(cx),
+                                (_, true) => this.download_update(cx),
+                                _ => this.check_now(cx),
                             }
                     }));
-                hover_fade(button, "update-action", 0, self.hovers.get("update-action").copied(), rest, mix(rest, rgb(th().text), 0.14), |e, c| e.bg(c))
+                hover_fade(button, self.hovers.get("update-action").copied(), rest, mix(rest, rgb(th().text), 0.14), |e, c| e.bg(c)).into_any_element()
             }
-        });
-        let spinning = busy;
+        };
+        let update_action = Some(div().flex_none().child(btn_inner).with_animation(
+            ("update-btn", btn_key),
+            Animation::new(Duration::from_millis(240)).with_easing(ease_out_quint()),
+            |d, t| d.opacity(0.25 + 0.75 * t),
+        ));
+        let spinning = matches!(self.update_state, UpdateState::Checking);
         let state_key = match &self.update_state {
             UpdateState::Idle => 0,
             UpdateState::Checking => 1,
             UpdateState::UpToDate => 2,
             UpdateState::Installing => 3,
             UpdateState::Failed(_) => 4,
-        } + self.update.is_some() as usize * 5;
+            UpdateState::Ready => 5,
+            UpdateState::Restarting => 6,
+        } + self.update.is_some() as usize * 10;
         let u_icon = if spinning {
             icon(u_symbol, 16.0, u_color)
                 .with_animation(
@@ -3262,7 +3372,7 @@ impl Render for Settings {
                 v_flex()
                     .flex_1()
                     .min_w(px(0.0))
-                    .child(div().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(rgb(th().text)).child(u_title))
+                    .child(div().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(rgb(th().text)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(u_title))
                     .child(div().text_size(px(11.0)).text_color(rgb(u_sub_color)).child(u_sub)),
             )
             .children(update_action)
@@ -3277,7 +3387,7 @@ impl Render for Settings {
             .px(px(12.0))
             .py(px(4.0))
             .child(setting_row(
-                "download",
+                "refresh",
                 th().green,
                 "Check for updates",
                 div().w(px(100.0)).flex_none().child(slide_switch(
@@ -3420,7 +3530,7 @@ impl Render for Settings {
                 .rounded(px(RADIUS))
                 .bg(rgb(th().bg_deep))
                 .shadow_md()
-                .child(chip("download", th().accent))
+                .child(chip("package-plus", th().accent))
                 .child(
                     v_flex()
                         .flex_1()
@@ -3449,12 +3559,10 @@ impl Render for Settings {
                             cx.notify();
                         }))
                         .on_click(cx.listener(move |this: &mut Settings, _: &ClickEvent, _, cx| {
-                            if this.update.as_ref().is_some_and(|r| r.exe_url.is_some()) { this.install_update(cx); } else { crate::update::open(&url); }
+                            if this.update.as_ref().is_some_and(|r| r.exe_url.is_some()) { this.download_update(cx); } else { crate::update::open(&url); }
                             this.update_toast = false;
                             cx.notify();
                         })),
-                    "update-download",
-                    0,
                     self.hovers.get("update-download").copied(),
                     rgb(th().primary),
                     mix(rgb(th().primary), rgb(th().text), 0.14),
@@ -3817,6 +3925,26 @@ mod tests {
         draw(cx);
     }
 
+
+    #[gpui::test]
+    fn the_check_now_button_starts_a_check(cx: &mut TestAppContext) {
+        let _one_at_a_time = serial();
+        // A made-up release, so the check does not reach for the network.
+        // SAFETY: the test holds `serial()`.
+        unsafe { std::env::set_var("KASUMI_FAKE_UPDATE", "9.9.9") };
+        let (settings, cx) = open_settings(cx, (1280.0, 780.0), false, Page::General, false);
+        let button = cx.debug_bounds("update-action").expect("the update button");
+        // The pointer arrives first, which starts the hover fade and redraws the button.
+        cx.simulate_mouse_move(button.center(), None, gpui::Modifiers::none());
+        draw(cx);
+        cx.executor().advance_clock(Duration::from_millis(50));
+        draw(cx);
+        cx.simulate_click(button.center(), gpui::Modifiers::none());
+        draw(cx);
+        let state = settings.read_with(cx, |s, _| s.update_state.clone());
+        assert_eq!(state, UpdateState::Checking, "clicking Check now did not start a check");
+        unsafe { std::env::remove_var("KASUMI_FAKE_UPDATE") };
+    }
     #[gpui::test]
     fn theme_picker_shows_every_theme_with_the_preview(cx: &mut TestAppContext) {
         let _one_at_a_time = serial();

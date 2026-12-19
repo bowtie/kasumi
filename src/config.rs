@@ -242,7 +242,7 @@ pub enum HotkeyAction {
 
 impl HotkeyAction {
     pub const ALL: [HotkeyAction; 4] =
-        [HotkeyAction::Toggle, HotkeyAction::Panel, HotkeyAction::Pacing, HotkeyAction::Latency];
+        [HotkeyAction::Toggle, HotkeyAction::Panel, HotkeyAction::Latency, HotkeyAction::Pacing];
 
     pub fn name(self) -> &'static str {
         match self {

@@ -105,9 +105,31 @@ fn focus_running_window() {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--version") {
+        // Does nothing else: an update runs the downloaded program once this way, so the first-run
+        // virus scan happens while it downloads instead of when it restarts.
+        println!("Kasumi {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
     if args.iter().any(|a| a == "--quit") {
         // Closes running copies, admin ones too (see src/quit.rs).
         std::process::exit(if kasumi::quit::ask_all() { 0 } else { 1 });
+    }
+    if cfg!(debug_assertions) && args.iter().any(|a| a == "--update-test") {
+        // Development builds: the update check, download, checksum and swap against the real latest release,
+        // from a copy of the program (see `update::selftest`). The report goes next to it in update-test.log.
+        attach_parent_console();
+        let log_path = std::env::current_exe().ok().map(|p| p.with_file_name("update-test.log"));
+        let mut report = String::new();
+        kasumi::update::selftest(&mut |line| {
+            println!("{line}");
+            report.push_str(line);
+            report.push('\n');
+        });
+        if let Some(p) = log_path {
+            let _ = std::fs::write(p, report);
+        }
+        return;
     }
     if args.iter().any(|a| a == "--settings") {
         kasumi::settings_ui::run();
@@ -127,12 +149,14 @@ fn main() {
     // Started by an update (--restart): the copy that installed it is still ending. Wait for it to
     // let go of the single-instance lock, then remove the old program file it left behind.
     if args.iter().any(|a| a == "--restart") {
-        for _ in 0..100 {
+        kasumi::collector::startup_log("restart", "new copy waiting for the old one");
+        for _ in 0..500 {
             if !already_running() {
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            std::thread::sleep(std::time::Duration::from_millis(20));
         }
+        kasumi::collector::startup_log("restart", "old copy gone");
         if let Ok(exe) = std::env::current_exe() {
             let _ = std::fs::remove_file(exe.with_file_name(format!("{}.old", exe.file_name().unwrap_or_default().to_string_lossy())));
         }
@@ -179,6 +203,7 @@ fn main() {
     }
     kasumi::collector::startup_log("overlay", "process started");
     std::thread::spawn(remove_old_service);
+    std::thread::spawn(kasumi::update::clean_up);
     if frametest {
         kasumi::frame_test::run(load_gfx);
         return;
