@@ -7,7 +7,7 @@ use windows::Win32::Networking::WinHttp::*;
 
 /// The GitHub repository whose releases are checked, as `owner/name`. Empty until the repository
 /// exists: nothing is checked then.
-pub const REPO: &str = "";
+pub const REPO: &str = "bowtie/kasumi";
 
 /// A published release.
 #[derive(Clone, Debug, PartialEq)]
