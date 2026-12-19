@@ -17,7 +17,14 @@ jobs:
   release:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      # actions/checkout cannot fetch from a SHA-256 repository, so fetch the tag with git directly.
+      - name: Check out the tag
+        shell: bash
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}"
+          git fetch --depth=1 origin "refs/tags/${GITHUB_REF_NAME}"
+          git checkout --force FETCH_HEAD
 
       - name: Check that the tag matches Cargo.toml
         shell: bash
