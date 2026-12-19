@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  <img src="assets/preview.png" alt="Kasumi's settings window, full and mini" width="880">
+  <img src="assets/preview.png" alt="The Kasumi overlay: the stats card, frame pacing and the Bar" width="880">
 </p>
 
 <p align="center">
