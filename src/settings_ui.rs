@@ -703,8 +703,6 @@ impl Settings {
             .gap(px(MODAL_HEAD_GAP))
             .rounded(px(RADIUS + 2.0))
             .bg(rgb(panel_bg))
-            .border_1()
-            .border_color(rgb(crate::theme::lighten(th().line, 0.08)))
             .shadow_lg()
             .child(
                 h_flex()
@@ -1827,9 +1825,7 @@ impl Settings {
             .w(px(sw))
             .h(px(sh))
             .rounded(px(10.0))
-            .bg(rgb(th().bg_deep))
-            .border_1()
-            .border_color(rgb(th().line));
+            .bg(rgb(th().bg_deep));
 
         let pill = self.overlay_pill(false, cx);
         let game = self.game_button(cx);
@@ -2527,10 +2523,9 @@ impl Render for Settings {
                             .text_size(px(11.0))
                             .when(active, |d| d.border_color(rgb(th().accent)).bg(rgb(th().accent).opacity(0.15)).text_color(rgb(th().accent)))
                             .when(!active, |d| {
-                                d.border_color(rgb(th().line))
+                                d.border_color(rgb(th().bg_deep))
                                     .bg(rgb(th().bg_deep))
                                     .text_color(rgb(if key.is_empty() { th().faint } else { th().text_2 }))
-                                    .hover(|s| s.border_color(rgb(th().faint)))
                             })
                             .child(if active {
                                 "Press keys…".to_string()
@@ -2756,8 +2751,6 @@ impl Render for Settings {
             .items_center()
             .rounded(px(RADIUS))
             .bg(rgb(th().red).opacity(0.08))
-            .border_1()
-            .border_color(rgb(th().red).opacity(0.2))
             .child(chip("restart_alt", th().red))
             .child(
                 div()
@@ -2940,8 +2933,6 @@ impl Render for Settings {
             .gap(px(8.0))
             .rounded(px(RADIUS))
             .bg(rgb(svc_color).opacity(0.08))
-            .border_1()
-            .border_color(rgb(svc_color).opacity(0.2))
             .child(
                 h_flex()
                     .gap(px(10.0))
@@ -3552,7 +3543,7 @@ fn theme_tile(i: usize, id: &'static str, name: &'static str, c: crate::theme::C
         .cursor_pointer()
         .bg(rgb(c.panel))
         .border_2()
-        .border_color(if active { rgb(th().accent) } else { rgb(c.divider).opacity(0.6) })
+        .border_color(if active { rgb(th().accent) } else { rgb(c.panel) })
         .child(
             div()
                 .text_size(px(12.0))
@@ -3674,8 +3665,7 @@ impl Settings {
             .cursor_pointer()
             .bg(rgb(th().surface))
             .border_1()
-            .border_color(rgb(if self.game_open { th().accent } else { th().line }))
-            .hover(|s| s.border_color(rgb(th().accent).opacity(0.6)))
+            .border_color(rgb(if self.game_open { th().accent } else { th().surface }))
             .child(match &path {
                 Some(p) => self.game_icon(p, 22.0),
                 None => self.game_icon("", 22.0),
@@ -3786,9 +3776,7 @@ impl Settings {
             .p(px(MODAL_PAD))
             .gap(px(MODAL_HEAD_GAP))
             .rounded(px(RADIUS + 2.0))
-            .bg(rgb(crate::theme::lighten(th().surface, 0.04)))
-            .border_1()
-            .border_color(rgb(crate::theme::lighten(th().line, 0.08)))
+            .bg(rgb(th().bg_deep))
             .shadow_lg()
             .child(
                 h_flex()
