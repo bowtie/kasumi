@@ -431,6 +431,8 @@ pub struct Config {
     /// Whether closing the settings window quits Kasumi (the overlay too) instead of leaving it in
     /// the tray. Debug builds always quit; see `quits_on_close`.
     pub close_quits: bool,
+    /// Whether Kasumi asks GitHub once a day if a newer release exists. It only shows a notice.
+    pub check_updates: bool,
     /// The game the overlay follows, by file name ("Client-Win64-Shipping.exe"), or "" to follow
     /// whichever game is in front.
     pub pinned_game: String,
@@ -471,6 +473,7 @@ impl Default for Config {
             hotkeys: Hotkeys::default(),
             compact: false,
             close_quits: false,
+            check_updates: t(),
             theme: String::new(),
             pinned_game: String::new(),
         }

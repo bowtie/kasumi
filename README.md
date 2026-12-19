@@ -30,9 +30,6 @@ Download the newest `kasumi.exe` from the [releases page](../../releases/latest)
 `Alt+K` in a game to show or hide the overlay. Windows asks for administrator rights once per start. Install the
 background service from the Settings tab and it stops asking.
 
-The stats panel, frame pacing and latency widgets, the hotkeys, the themes, the command line and
-how the lows are measured are in [docs/details.md](docs/details.md).
-
 <p align="center">
   <img src="assets/footer.svg" alt="" width="100%">
 </p>

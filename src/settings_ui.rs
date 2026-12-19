@@ -271,7 +271,7 @@ struct Settings {
     style_slide_from: usize,
     /// Which two-way switches have been flipped since the window opened (the look, VRAM, RAM, close): only
     /// those slide, so none plays its slide on opening.
-    switch_moved: [bool; 4],
+    switch_moved: [bool; 5],
     /// The settings page shown beside the sidebar.
     page: Page,
     drag: Option<Drag>,
@@ -346,6 +346,11 @@ struct Settings {
     theme_cols: usize,
     _subs: Vec<Subscription>,
     _poll: gpui::Task<()>,
+    _update_check: gpui::Task<()>,
+    /// A newer release than this build, once the check found one.
+    update: Option<crate::update::Release>,
+    /// The notice about it is showing; closing it leaves the title bar icon.
+    update_toast: bool,
 }
 
 /// Colours the scrollbar from the theme and keeps it visible instead of hiding it when idle.
@@ -388,6 +393,35 @@ impl Settings {
                 break;
             }
         });
+        // Asks GitHub for a newer release at startup and then once a day, while the setting is on. Off, it
+        // looks again every half minute so switching it on does not wait a day.
+        let update_check = cx.spawn(async move |this, cx| loop {
+            let on = match this.update(cx, |t: &mut Settings, _| t.cfg.check_updates) {
+                Ok(on) => on,
+                Err(_) => break,
+            };
+            if !on {
+                cx.background_executor().timer(std::time::Duration::from_secs(30)).await;
+                continue;
+            }
+            let found = cx
+                .background_executor()
+                .spawn(async { crate::update::latest().filter(|r| crate::update::is_newer(&r.version, env!("CARGO_PKG_VERSION"))) })
+                .await;
+            let alive = this.update(cx, |t: &mut Settings, cx| {
+                if let Some(r) = found {
+                    if t.update.as_ref() != Some(&r) {
+                        t.update_toast = true;
+                        t.update = Some(r);
+                        cx.notify();
+                    }
+                }
+            });
+            if alive.is_err() {
+                break;
+            }
+            cx.background_executor().timer(std::time::Duration::from_secs(24 * 3600)).await;
+        });
         let style_slide_from = style_option(&cfg);
         let mut settings = Settings {
             cfg,
@@ -397,7 +431,7 @@ impl Settings {
             card_anim: [0; 3],
             body_h: Default::default(),
             style_slide_from,
-            switch_moved: [false; 4],
+            switch_moved: [false; 5],
             page: Page::Widgets,
             drag: None,
             screen: ScreenRect::default(),
@@ -439,6 +473,9 @@ impl Settings {
             theme_cols: 2,
             _subs: Vec::new(),
             _poll: poll,
+            _update_check: update_check,
+            update: None,
+            update_toast: false,
         };
         settings.check_service(None, cx);
         settings
@@ -2243,7 +2280,7 @@ macro_rules! lucide {
 const ICON_FILES: &[(&str, &[u8])] = lucide![
     "layout-dashboard", "sliders-horizontal", "chart-line", "activity", "timer", "droplet", "palette",
     "keyboard", "monitor", "rotate-ccw", "panel-right-open", "panel-right-close", "power", "chevron-up",
-    "chevron-down", "chevron-right", "check", "minus", "x", "grip-vertical", "gamepad-2", "pin", "square", "server",
+    "chevron-down", "chevron-right", "download", "check", "minus", "x", "grip-vertical", "gamepad-2", "pin", "square", "server",
 ];
 
 impl gpui::AssetSource for Icons {
@@ -2277,6 +2314,7 @@ fn icon_path(name: &'static str) -> &'static str {
         "chevron_right" => "icons/chevron-right.svg",
         "square" => "icons/square.svg",
         "check" => "icons/check.svg",
+        "download" => "icons/download.svg",
         "minimize" => "icons/minus.svg",
         "close" => "icons/x.svg",
         "grip" => "icons/grip-vertical.svg",
@@ -2588,6 +2626,22 @@ impl Render for Settings {
                 this.set_compact(!compact, window, cx);
             }));
 
+        // A newer release exists: a download icon beside the preview toggle opens its page.
+        let update_button = self.update.clone().map(|r| {
+            div()
+                .id("update-button")
+                .debug_selector(|| "update-button".to_string())
+                .flex_none()
+                .w(px(40.0))
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(th().surface)))
+                .child(icon("download", 16.0, th().accent))
+                .on_click(move |_, _, _| crate::update::open(&r.url))
+        });
         // Tabs across the top: a dark pill with the chosen page filled in the accent.
         let page = self.page;
         let slide = self.prev_page.filter(|_| self.page_changed.elapsed() < Duration::from_millis(PAGE_SLIDE_MS + 60));
@@ -2892,6 +2946,25 @@ impl Render for Settings {
                         cx,
                         Some(["power", "minimize"]),
                         forced.then_some(1),
+                    ))
+                    .child(slide_switch(
+                        4,
+                        ["Check for updates", "Don't check"],
+                        (!self.cfg.check_updates) as usize,
+                        self.switch_moved[4],
+                        32.0,
+                        rgb(th().primary),
+                        th().on_primary,
+                        |this, i| {
+                            this.cfg.check_updates = i == 0;
+                            if i == 1 {
+                                this.update = None;
+                                this.update_toast = false;
+                            }
+                        },
+                        cx,
+                        Some(["download", "close"]),
+                        None,
                     )),
             );
         // The background service: one admin prompt to install it, and Kasumi then never asks again.
@@ -3103,7 +3176,7 @@ impl Render for Settings {
             .font_family("Inter Variable Text")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this: &mut Settings, ev: &KeyDownEvent, _, cx| this.record_key(ev, cx)))
-            .child(title_bar(preview_toggle))
+            .child(title_bar(h_flex().h_full().flex_none().children(update_button).child(preview_toggle)))
             .child(h_flex().flex_1().min_h(px(0.0)).w_full().overflow_hidden().child(inspector).children(stage))
 ;
         // The theme picker opens over everything but the title bar, centred: half the window wide
@@ -3112,7 +3185,70 @@ impl Render for Settings {
         let modal_max_w = (viewport.width.as_f32() / 2.0).max(COMPACT_W - 2.0 * MODAL_MARGIN);
         let modal = self.theme_open.then(|| self.theme_modal(self.theme_cols, modal_max_w, modal_max_h, cx));
         let games = self.game_open.then(|| self.game_modal(modal_max_w, modal_max_h, cx));
-        div().relative().size_full().bg(rgb(th().bg)).child(content).children(modal).children(games)
+        // The notice about a newer release, over the bottom of the settings column.
+        let toast = self.update.clone().filter(|_| self.update_toast).map(|r| {
+            let url = r.url.clone();
+            h_flex()
+                .absolute()
+                .left(px(12.0))
+                .bottom(px(12.0))
+                .w(px(INSPECTOR_W - 2.0 * 12.0))
+                .gap(px(10.0))
+                .items_center()
+                .px(px(12.0))
+                .py(px(10.0))
+                .rounded(px(RADIUS))
+                .bg(rgb(th().bg_deep))
+                .shadow_md()
+                .child(chip("download", th().accent))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(div().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(th().text)).child(format!("Kasumi {} is out", r.version)))
+                        .child(div().text_size(px(11.0)).text_color(rgb(th().muted)).child("A newer version is on GitHub")),
+                )
+                .child(
+                    div()
+                        .id("update-download")
+                        .flex_none()
+                        .px(px(12.0))
+                        .h(px(30.0))
+                        .flex()
+                        .items_center()
+                        .rounded(px(6.0))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(th().on_primary))
+                        .bg(rgb(th().primary))
+                        .cursor_pointer()
+                        .hover(|s| s.opacity(0.85))
+                        .child("Download")
+                        .on_click(cx.listener(move |this: &mut Settings, _: &ClickEvent, _, cx| {
+                            crate::update::open(&url);
+                            this.update_toast = false;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    div()
+                        .id("update-dismiss")
+                        .flex_none()
+                        .size(px(26.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(6.0))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(th().surface)))
+                        .child(icon("close", 14.0, th().muted))
+                        .on_click(cx.listener(|this: &mut Settings, _: &ClickEvent, _, cx| {
+                            this.update_toast = false;
+                            cx.notify();
+                        })),
+                )
+        });
+        div().relative().size_full().bg(rgb(th().bg)).child(content).children(modal).children(games).children(toast)
     }
 }
 
@@ -3137,7 +3273,7 @@ fn bar_group_color(g: BarGroup) -> u32 {
 
 /// The panel's sections as one list of tick rows: the Card's in its fixed order, the Bar's in the
 /// order they show, reordered by dragging.
-fn section_toggles(cfg: &Config, switch_moved: [bool; 4], cx: &mut Context<Settings>) -> Div {
+fn section_toggles(cfg: &Config, switch_moved: [bool; 5], cx: &mut Context<Settings>) -> Div {
     type Toggle = fn(&mut Config);
     if cfg.style != PanelStyle::Bar {
         // The Card's sections, in the order the panel shows them.
