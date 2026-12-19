@@ -3512,7 +3512,8 @@ pub fn run() {
         });
 }
 
-#[cfg(test)]
+// The tests read element bounds with debug_bounds, which records nothing without debug_assertions.
+#[cfg(all(test, debug_assertions))]
 mod tests {
     use super::*;
     use gpui::{ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point, size};
@@ -3564,7 +3565,6 @@ mod tests {
         (view, cx)
     }
 
-    #[cfg(debug_assertions)]
     fn scroll_at(cx: &mut VisualTestContext, position: gpui::Point<gpui::Pixels>, dy: f32) {
         cx.simulate_event(ScrollEvent {
             position,
@@ -3574,8 +3574,6 @@ mod tests {
         draw(cx);
     }
 
-    // debug_bounds records nothing without debug_assertions, so this only runs in debug builds.
-    #[cfg(debug_assertions)]
     #[gpui::test]
     fn theme_picker_shows_every_theme_with_the_preview(cx: &mut TestAppContext) {
         let _one_at_a_time = serial();
@@ -3591,8 +3589,6 @@ mod tests {
         assert!(b.top() > a.top() && cx.debug_bounds("theme-row-3").unwrap().top() == a.top(), "not four to a row");
     }
 
-    // debug_bounds records nothing without debug_assertions, so this only runs in debug builds.
-    #[cfg(debug_assertions)]
     #[gpui::test]
     fn theme_picker_scrolls_when_the_window_is_short(cx: &mut TestAppContext) {
         let _one_at_a_time = serial();
@@ -3607,8 +3603,6 @@ mod tests {
         assert!(offset.y < px(0.0), "the theme grid scroll position did not change: {offset:?}");
     }
 
-    // debug_bounds records nothing without debug_assertions, so this only runs in debug builds.
-    #[cfg(debug_assertions)]
     #[gpui::test]
     fn compact_title_bar_fits_the_column_without_overlap(cx: &mut TestAppContext) {
         let _one_at_a_time = serial();
