@@ -17,18 +17,14 @@
 </p>
 
 <p align="center">
-  <img src="assets/preview.png" alt="The Kasumi overlay: the stats card, frame pacing and the Bar" width="880">
-</p>
-
-<p align="center">
-  <img src="assets/footer.svg" alt="" width="100%">
+  <img src="assets/app.svg" alt="The Kasumi settings window" width="880">
 </p>
 
 ## Use it
 
-Download the newest `kasumi.exe` from the [releases page](../../releases/latest) and run it. Press
-`Alt+K` in a game to show or hide the overlay. Windows asks for administrator rights once per start. Install the
-background service from the Settings tab and it stops asking.
+1. Download the newest `kasumi.exe` from the [releases page](../../releases/latest) and run it.
+2. Press `Alt+K` in a game to show or hide the overlay.
+3. Windows asks for administrator rights each time Kasumi starts. To stop that, install the background service from the Settings tab.
 
 <p align="center">
   <img src="assets/footer.svg" alt="" width="100%">
@@ -46,3 +42,14 @@ layout for RivaTuner Statistics Server.
 1. Copy `rtss/kasumi.ovl` to `C:\Program Files (x86)\RivaTuner Statistics Server\Plugins\Client\Overlays`.
 2. In RivaTuner, click Setup, enable OverlayEditor.dll on the Plugins tab and double-click it.
 3. In the Overlay Editor, open Layouts, choose Load and pick `kasumi.ovl`.
+
+## Credits
+
+- [PresentMon](https://github.com/GameTechDev/PresentMon) by Intel, for the present, flip and vsync event tracking.
+- [Special K](https://github.com/SpecialKO/SpecialK) by Kaldaien, whose latency and frame pacing widgets Kasumi's are modelled on.
+- [Tokyo Night](https://github.com/enkia/tokyo-night-vscode-theme) by enkia, the default theme.
+- [Lucide](https://lucide.dev) icons, [Inter](https://rsms.me/inter/) by Rasmus Andersson and [Maple Mono](https://github.com/subframe7536/maple-font) by subframe7536.
+
+## License
+
+[MIT](LICENSE)
