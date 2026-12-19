@@ -296,6 +296,11 @@ impl ApiDetector {
             let (names, ranges) = loaded_modules(pid)
                 .filter(|(names, _)| !names.is_empty())
                 .unwrap_or_else(|| images.iter().map(|(n, b, s)| (n.clone(), (*b as usize, *s as usize))).unzip());
+            // Sorted by address, so the stacks' addresses are found by search, not by a pass over every module.
+            let mut both: Vec<(usize, usize, String)> = ranges.into_iter().zip(names).map(|((b, s), n)| (b, s, n)).collect();
+            both.sort_unstable_by_key(|m| m.0);
+            let ranges: Vec<(usize, usize)> = both.iter().map(|m| (m.0, m.1)).collect();
+            let names: Vec<String> = both.into_iter().map(|m| m.2).collect();
             self.cache.insert(pid, (Instant::now(), names, ranges));
             self.cache.retain(|_, (t, _, _)| t.elapsed().as_secs() < 60);
         }
@@ -304,7 +309,7 @@ impl ApiDetector {
             let in_stacks: Vec<&str> = stacks
                 .iter()
                 .flatten()
-                .filter_map(|&a| ranges.iter().position(|&(base, size)| (a as usize) >= base && (a as usize) < base + size))
+                .filter_map(|&a| range_at(ranges, a as usize))
                 .map(|i| names[i].as_str())
                 .collect();
             return api_from_stacks(&in_stacks, names).into();
@@ -319,7 +324,7 @@ impl ApiDetector {
     /// they hold only one kind. Call after `api`, which reads the modules.
     pub fn frame_gen(&mut self, pid: u32, present_threads: &[u32], stacks: &[Vec<u64>]) -> (Option<&'static str>, String) {
         let Some((_, names, ranges)) = self.cache.get(&pid) else { return (None, String::new()) };
-        let module_at = |a: u64| ranges.iter().position(|&(base, size)| (a as usize) >= base && (a as usize) < base + size).map(|i| names[i].as_str());
+        let module_at = |a: u64| range_at(ranges, a as usize).map(|i| names[i].as_str());
         // The call stacks of presents: the frame generation library nearest the present call is the
         // one presenting (a library further out only passes the call on). Most stacks decide.
         let mut votes: Vec<(&'static str, &str, usize)> = Vec::new();
@@ -341,7 +346,7 @@ impl ApiDetector {
                 .entry((pid, tid))
                 .or_insert_with(|| {
                     let start = thread_start(tid)?;
-                    ranges.iter().position(|&(base, size)| start >= base && start < base + size).map(|i| names[i].clone())
+                    range_at(ranges, start).map(|i| names[i].clone())
                 })
                 .clone();
             if let Some(m) = &module {
@@ -650,4 +655,11 @@ impl Drop for GpuProcessMemory {
             windows::Win32::System::Performance::PdhCloseQuery(self.query);
         }
     }
+}
+
+/// The module whose address range holds `addr`, from ranges sorted by their start.
+fn range_at(ranges: &[(usize, usize)], addr: usize) -> Option<usize> {
+    let after = ranges.partition_point(|&(base, _)| base <= addr);
+    let i = after.checked_sub(1)?;
+    (addr < ranges[i].0 + ranges[i].1).then_some(i)
 }
