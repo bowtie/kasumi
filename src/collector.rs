@@ -1430,9 +1430,12 @@ impl Stats {
         let gpu_idle = frame_ms > 0.0 && self.gpu_ms < frame_ms * 0.75;
         // With vsync on (a sync interval of 1 or more) an idle GPU is the display's pacing: say so.
         let vsync = self.sync_interval.is_some_and(|i| i > 0) && !self.allow_tearing;
+        // Frame generation takes the frame rate out of any cap's hands: the real frames land on a round
+        // number by chance (72 of 144), and a CPU-bound game must not read as limited.
+        let framegen = self.frame_gen_ratio().is_some_and(|r| r > 1.05);
         Some(if gpu_idle && vsync {
             "vsync"
-        } else if gpu_idle && (cpu < frame_ms * 0.75 || on_common_cap(1000.0 / frame_ms)) {
+        } else if gpu_idle && !framegen && (cpu < frame_ms * 0.75 || on_common_cap(1000.0 / frame_ms)) {
             "frame cap"
         } else if self.gpu_ms > cpu * 1.15 {
             "GPU bound"
@@ -2327,6 +2330,15 @@ mod tests {
         // Measured in Hollow Knight Silksong: 144 fps cap, GPU 2 ms, CPU busy fills the frame.
         assert_eq!(stats(6.99, 2.2, 6.89).verdict(), Some("frame cap"));
         assert_eq!(stats(6.99, 2.2, 6.89).cap_fps(), Some(144.0));
+    }
+
+    #[test]
+    fn frame_generation_is_never_a_frame_cap() {
+        // 144 presented from 72 real frames: the real rate sits on a common cap by chance, the CPU is the limit.
+        let mut st = stats(6.94, 3.0, 13.0);
+        st.real_fps = Some(72);
+        assert_eq!(st.verdict(), Some("CPU bound"));
+        assert_eq!(st.cap_fps(), None);
     }
 
     #[test]
