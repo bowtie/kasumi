@@ -169,7 +169,7 @@ fn main() {
             ""
         };
         // An installed copy has the service (installed by its installer): use it, starting it if it
-        // is not running. A portable or development copy, or a service from another build, runs as
+        // is not running. A portable or development copy, or a service that speaks another protocol, runs as
         // admin instead. The frame test always runs as admin.
         use_service = !frametest
             && match kasumi::service::readiness() {
@@ -212,7 +212,7 @@ fn main() {
                     Readiness::Stopped => {
                         kasumi::service::start_on_demand();
                     }
-                    // Removed or replaced by another build while this copy runs: only a restart,
+                    // Removed, or replaced by one that speaks another protocol, while this copy runs: only a restart,
                     // which picks the way to read frames again, helps.
                     Readiness::NotInstalled | Readiness::Outdated if !kasumi::service::change_in_progress() => {
                         *collector_text.lock().unwrap_or_else(|e| e.into_inner()) =

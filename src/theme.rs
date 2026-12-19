@@ -83,16 +83,6 @@ fn mix(a: u32, b: u32, t: f32) -> u32 {
     (ch(16) << 16) | (ch(8) << 8) | ch(0)
 }
 
-/// `c` lightened towards white: `t` = 0 keeps it, 1 is white.
-pub fn lighten(c: u32, t: f32) -> u32 {
-    mix(c, 0xffffff, t)
-}
-
-/// `c` darkened towards black: `t` = 0 keeps it, 1 is black.
-pub fn darken(c: u32, t: f32) -> u32 {
-    mix(c, 0x000000, t)
-}
-
 /// Relative luminance (WCAG).
 fn luminance(c: u32) -> f32 {
     let lin = |shift: u32| {

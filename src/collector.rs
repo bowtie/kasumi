@@ -232,7 +232,6 @@ struct State {
     procs: HashMap<u32, Proc>,
     pcl_events: u64,
     events: u64, // all events received (diagnostics)
-    process_end: Option<String>, // set if the event processing thread returned
     /// The images (exe and DLLs) each process has loaded, as (lower-case file name, base, size), from
     /// the kernel's image load events: a game whose anti-cheat stops Kasumi from listing its modules
     /// still shows them here.
@@ -1615,11 +1614,9 @@ impl Collector {
             .start()
             .map_err(|e| format!("could not start event tracing: {e:?} (needs admin rights or the Performance Log Users group)"))?;
         let (trace, handle) = trace;
-        // Process events on our own thread so that, if processing ends, the reason is kept.
-        let thread_state = state.clone();
+        // Process events on our own thread; it runs until the collector is dropped.
         std::thread::spawn(move || {
-            let result = UserTrace::process_from_handle(handle);
-            thread_state.lock().unwrap_or_else(|e| e.into_inner()).process_end = Some(format!("{result:?}"));
+            let _ = UserTrace::process_from_handle(handle);
         });
 
         // GPU contexts created before this session started are only reported if we ask for a rundown.
@@ -1963,11 +1960,6 @@ impl State {
 impl Collector {
     /// Total events received since the start, and how many presents the busiest process made in the
     /// last second (with its pid). For telling "no events at all" from "events, but not for this window".
-    /// Why event processing stopped, if it did (it should run until the collector is dropped).
-    pub fn processing_ended(&self) -> Option<String> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).process_end.clone()
-    }
-
     pub fn health(&self) -> (u64, Option<(u32, usize)>) {
         let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let from = s.now - WINDOW;
