@@ -122,7 +122,8 @@ fn main() {
         }
         return;
     }
-    let frametest = args.iter().any(|a| a == "--frametest");
+    // The frame timing diagnostic is for development builds only.
+    let frametest = cfg!(debug_assertions) && args.iter().any(|a| a == "--frametest");
     let load_gfx = args.iter().any(|a| a == "--load-gfx");
     // Install and remove come first: run elevated by the settings window or an installer, they must
     // work while the overlay is open. They report by exit code.

@@ -403,14 +403,14 @@ impl Settings {
             screen: ScreenRect::default(),
             error: None,
             recording: None,
-            // KASUMI_OPEN=themes or games opens that picker at launch, to look at it without clicking.
-            theme_open: std::env::var("KASUMI_OPEN").is_ok_and(|v| v == "themes"),
+            // KASUMI_OPEN=themes or games opens that picker at launch (development builds only).
+            theme_open: cfg!(debug_assertions) && std::env::var("KASUMI_OPEN").is_ok_and(|v| v == "themes"),
             theme_anim: 0,
             theme_closing: false,
             game_closing: false,
             live: crate::status::Live::load(),
             exe_icons: Default::default(),
-            game_open: std::env::var("KASUMI_OPEN").is_ok_and(|v| v == "games"),
+            game_open: cfg!(debug_assertions) && std::env::var("KASUMI_OPEN").is_ok_and(|v| v == "games"),
             game_anim: 0,
             confirm_reset: false,
             service: None,

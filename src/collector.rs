@@ -2115,8 +2115,11 @@ pub fn stop_session(session: &str) {
 static STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 
 /// Prints "[tag +1.23 s] step" to stderr, timed from the first call in this process. For finding
-/// which startup step is slow.
+/// which startup step is slow. Development builds only.
 pub fn startup_log(tag: &str, step: &str) {
+    if !cfg!(debug_assertions) {
+        return;
+    }
     let t0 = *STARTED.get_or_init(std::time::Instant::now);
     eprintln!("[{tag} +{:.2} s] {step}", t0.elapsed().as_secs_f64());
 }
