@@ -887,9 +887,10 @@ unsafe fn create_graphics(hwnd: HWND, w: u32, h: u32, scale: f32) -> Result<Gfx>
 
     kasumi::collector::startup_log("overlay", "  composition ready");
     let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+    // Maple Mono NF comes with the program; the system font of that name is the fallback.
+    let maple = kasumi::fonts::maple_mono_collection(&dw);
     let format = |size: f32, weight: DWRITE_FONT_WEIGHT, align: DWRITE_TEXT_ALIGNMENT| -> Result<IDWriteTextFormat> {
-        // Maple Mono NF (the user's font); DirectWrite falls back to another font if it is missing.
-        let f = dw.CreateTextFormat(w!("Maple Mono NF"), None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("en-us"))?;
+        let f = dw.CreateTextFormat(w!("Maple Mono NF"), maple.as_ref(), weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("en-us"))?;
         f.SetTextAlignment(align)?;
         f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
         f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;

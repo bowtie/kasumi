@@ -4,6 +4,7 @@ pub mod collector;
 pub mod collector_loop;
 pub mod config;
 pub mod frame_test;
+pub mod fonts;
 pub mod hw;
 pub mod icon;
 pub mod quit;

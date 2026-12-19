@@ -3324,11 +3324,13 @@ pub fn run() {
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(|cx: &mut App| {
             gpui_component::init(cx);
-            // Inter (SIL Open Font License, assets/fonts/Inter-LICENSE.txt), bundled: it is not a
+            // Inter and Maple Mono NF (SIL Open Font License, licences in assets/fonts), bundled: neither is a
             // Windows font.
             let inter: &'static [u8] = include_bytes!("../assets/fonts/InterVariable.ttf");
-            if let Err(e) = cx.text_system().add_fonts(vec![std::borrow::Cow::Borrowed(inter)]) {
-                eprintln!("could not load Inter: {e}");
+            let mut fonts = vec![std::borrow::Cow::Borrowed(inter)];
+            fonts.extend(crate::fonts::MAPLE_MONO.iter().map(|b| std::borrow::Cow::Borrowed(*b)));
+            if let Err(e) = cx.text_system().add_fonts(fonts) {
+                eprintln!("could not load the bundled fonts: {e}");
             }
             Theme::change(ThemeMode::Dark, None, cx);
             // Where the full layout would sit, centred; left compact, just its left part, the
