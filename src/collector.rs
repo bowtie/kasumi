@@ -1435,7 +1435,7 @@ impl Stats {
         let framegen = self.frame_gen_ratio().is_some_and(|r| r > 1.05);
         Some(if gpu_idle && vsync {
             "vsync"
-        } else if gpu_idle && !framegen && (cpu < frame_ms * 0.75 || on_common_cap(1000.0 / frame_ms)) {
+        } else if gpu_idle && !framegen && (cpu < frame_ms * 0.75 || (on_common_cap(1000.0 / frame_ms) && self.pinned())) {
             "frame cap"
         } else if self.gpu_ms > cpu * 1.15 {
             "GPU bound"
@@ -1444,6 +1444,20 @@ impl Stats {
         } else {
             "balanced"
         })
+    }
+
+    /// Whether the last second's present gaps look held by a limiter: steady, and almost none shorter than
+    /// the typical one (a ceiling). A rate that merely lands near a round number says nothing: a game
+    /// that keeps going above it, or varies freely around it, has no cap there.
+    fn pinned(&self) -> bool {
+        let mut gaps: Vec<f64> = self.present_gaps_ms.iter().copied().filter(|g| *g > 0.0).collect();
+        if gaps.len() < 20 {
+            return false;
+        }
+        let mean = avg(&gaps);
+        gaps.sort_by(f64::total_cmp);
+        let fast_end = gaps[gaps.len() / 50];
+        stddev(&gaps) <= mean * 0.06 && fast_end >= mean * 0.9
     }
 
     /// Special K's rule alone: "GPU bound" if GPU ms > CPU ms x 1.15, "CPU bound" for the reverse,
@@ -1465,8 +1479,11 @@ impl Stats {
     /// The frame rate the game is held to, when the verdict is "frame cap" and the rate sits on a
     /// common cap (a refresh rate or a usual limiter setting).
     pub fn cap_fps(&self) -> Option<f64> {
-        if !matches!(self.verdict(), Some("frame cap") | Some("vsync")) {
-            return None;
+        // Vsync is told by the sync interval; a limiter must also look held (see `pinned`).
+        match self.verdict() {
+            Some("vsync") => {}
+            Some("frame cap") if self.pinned() => {}
+            _ => return None,
         }
         let fps = match self.real_fps {
             Some(real) if real > 0 => real as f64,
@@ -2328,8 +2345,21 @@ mod tests {
     #[test]
     fn capped_unity_game_is_not_cpu_bound() {
         // Measured in Hollow Knight Silksong: 144 fps cap, GPU 2 ms, CPU busy fills the frame.
-        assert_eq!(stats(6.99, 2.2, 6.89).verdict(), Some("frame cap"));
-        assert_eq!(stats(6.99, 2.2, 6.89).cap_fps(), Some(144.0));
+        let mut st = stats(6.99, 2.2, 6.89);
+        st.present_gaps_ms = (0..140).map(|i| 6.99 + if i % 2 == 0 { 0.05 } else { -0.05 }).collect();
+        assert_eq!(st.verdict(), Some("frame cap"));
+        assert_eq!(st.cap_fps(), Some(144.0));
+    }
+
+    #[test]
+    fn a_round_rate_alone_is_no_cap() {
+        // 144 fps on average but loose, with frames far faster than the average: nothing holds it there.
+        let mut st = stats(6.99, 2.2, 6.89);
+        st.present_gaps_ms = (0..140).map(|i| if i % 2 == 0 { 4.5 } else { 9.5 }).collect();
+        assert_eq!(st.verdict(), Some("CPU bound"));
+        assert_eq!(st.cap_fps(), None);
+        // No gaps to judge by: the same.
+        assert_eq!(stats(6.99, 2.2, 6.89).verdict(), Some("CPU bound"));
     }
 
     #[test]
