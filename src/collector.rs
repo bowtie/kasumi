@@ -1275,15 +1275,25 @@ pub fn process_name(pid: u32) -> Option<String> {
 /// The file names (lower case) of every running process's executable, for telling which listed games
 /// are running now. Processes Windows won't describe are left out.
 pub fn running_exes() -> Vec<String> {
-    use windows::Win32::System::ProcessStatus::EnumProcesses;
-    let mut pids = vec![0u32; 4096];
-    let mut bytes = 0u32;
-    let ok = unsafe { EnumProcesses(pids.as_mut_ptr(), (pids.len() * 4) as u32, &mut bytes).is_ok() };
-    if !ok {
-        return Vec::new();
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+    };
+    // One snapshot holds every process's executable name: no process has to be opened one by one.
+    let mut names: Vec<String> = Vec::new();
+    unsafe {
+        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return names };
+        let mut entry = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut more = Process32FirstW(snapshot, &mut entry).is_ok();
+        while more {
+            if entry.th32ProcessID != 0 {
+                let n = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+                names.push(String::from_utf16_lossy(&entry.szExeFile[..n]).to_ascii_lowercase());
+            }
+            more = Process32NextW(snapshot, &mut entry).is_ok();
+        }
+        let _ = CloseHandle(snapshot);
     }
-    pids.truncate(bytes as usize / 4);
-    let mut names: Vec<String> = pids.into_iter().filter(|&p| p != 0).filter_map(process_name).map(|n| n.to_ascii_lowercase()).collect();
     names.sort();
     names.dedup();
     names

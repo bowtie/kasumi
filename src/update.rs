@@ -283,7 +283,7 @@ unsafe fn read_all(request: *mut core::ffi::c_void, limit: usize) -> Result<Vec<
         if limit > 4096 {
             TOTAL.store(total as u64, std::sync::atomic::Ordering::Relaxed);
         }
-        let mut body = Vec::new();
+        let mut body = Vec::with_capacity((total as usize).min(limit));
         let mut chunk = vec![0u8; 64 * 1024];
         loop {
             let mut read = 0u32;
@@ -311,7 +311,13 @@ pub fn sha256_hex(data: &[u8]) -> String {
     unsafe {
         let _ = BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, data, &mut out);
     }
-    out.iter().map(|b| format!("{b:02x}")).collect()
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(64);
+    for b in out {
+        s.push(HEX[(b >> 4) as usize] as char);
+        s.push(HEX[(b & 15) as usize] as char);
+    }
+    s
 }
 
 /// The hash in a `sha256sum` line ("<64 hex digits>  Kasumi.exe"), lower-cased.
@@ -374,7 +380,8 @@ pub fn clean_up() {
 
 /// Downloads the release's `Kasumi.exe` and checks it against the release's `Kasumi.exe.sha256`. Only a
 /// program that matches is returned.
-fn fetch_verified(release: &Release) -> Result<Vec<u8>, String> {
+/// The verified program and its SHA-256, so the caller need not hash it again.
+fn fetch_verified(release: &Release) -> Result<(Vec<u8>, String), String> {
     let (Some(exe_url), Some(sha_url)) = (&release.exe_url, &release.sha_url) else {
         return Err(String::from("This release has no download."));
     };
@@ -390,7 +397,7 @@ fn fetch_verified(release: &Release) -> Result<Vec<u8>, String> {
     if sha256_hex(&bytes) != sha {
         return Err(String::from("The download doesn't match its checksum, so it wasn't installed."));
     }
-    Ok(bytes)
+    Ok((bytes, sha))
 }
 
 /// Runs the downloaded program once (`--version`, which exits at once). Windows scans a program the first time
@@ -406,12 +413,12 @@ fn warm_up(path: &std::path::Path) {
 /// Downloads the release, checks it against its checksum, and saves it beside the running program as
 /// `<name>.new`. Nothing is replaced: that waits for `restart_update`, when the person says so.
 pub fn download_update(release: &Release) -> Result<(), String> {
-    let bytes = fetch_verified(release)?;
+    let (bytes, sha) = fetch_verified(release)?;
     let this = std::env::current_exe().map_err(|e| e.to_string())?;
     set_stage(Some(Stage::Saving));
     stage_bytes(&this, &bytes)?;
     warm_up(&staged_path(&this));
-    *STAGED_HASH.lock().unwrap_or_else(|e| e.into_inner()) = Some(sha256_hex(&bytes));
+    *STAGED_HASH.lock().unwrap_or_else(|e| e.into_inner()) = Some(sha);
     // The stage stays "saving" until the card moves on, so its text doesn't fall back to "downloading".
     Ok(())
 }
@@ -461,11 +468,11 @@ pub fn selftest(log: &mut dyn FnMut(&str)) {
     };
     let before = std::fs::read(&this).map(|b| sha256_hex(&b)).unwrap_or_default();
     log(&format!("before {} {before}", this.display()));
-    let bytes = match fetch_verified(&release) {
+    let (bytes, bytes_sha) = match fetch_verified(&release) {
         Ok(b) => b,
         Err(e) => return log(&format!("FAIL download: {e}")),
     };
-    log(&format!("downloaded {} bytes, checksum matches {}", bytes.len(), sha256_hex(&bytes)));
+    log(&format!("downloaded {} bytes, checksum matches {}", bytes.len(), bytes_sha));
     if let Err(e) = swap_in(&this, &bytes) {
         return log(&format!("FAIL swap: {e}"));
     }
@@ -474,7 +481,7 @@ pub fn selftest(log: &mut dyn FnMut(&str)) {
     let old_hash = std::fs::read(&old).map(|b| sha256_hex(&b)).unwrap_or_default();
     log(&format!("after  {after}"));
     log(&format!("old kept as {} {old_hash}", old.display()));
-    log(if after == sha256_hex(&bytes) && old_hash == before { "PASS" } else { "FAIL files don't match" });
+    log(if after == bytes_sha && old_hash == before { "PASS" } else { "FAIL files don't match" });
 }
 
 /// Opens a release page in the browser.

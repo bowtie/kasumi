@@ -446,7 +446,9 @@ impl Settings {
         // The hotkeys and the tray menu switch the overlay and its parts on or off in the config
         // file: pick that up.
         let poll = cx.spawn(async move |this, cx| loop {
-            cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
+            // Hidden in the tray, nobody is looking: check a quarter as often.
+            let hidden = settings_hwnd().is_some_and(|h| !unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(h).as_bool() });
+            cx.background_executor().timer(std::time::Duration::from_millis(if hidden { 2000 } else { 500 })).await;
             // Read the files off the window's thread: a slow disk must not stall the window.
             let (file, live) = cx.background_executor().spawn(async { (Config::load(), crate::status::Live::load()) }).await;
             let alive = this.update(cx, |this: &mut Settings, cx| {

@@ -3110,11 +3110,28 @@ fn already_running() -> bool {
 
 /// Kasumi 0.1 could install a background service, which is gone: Kasumi runs as administrator itself.
 /// Removes one left behind (and its copy in Program Files), once, if it is there.
+fn old_service_exists() -> bool {
+    use windows::Win32::System::Services::{CloseServiceHandle, OpenSCManagerW, OpenServiceW, SC_MANAGER_CONNECT, SERVICE_QUERY_STATUS};
+    unsafe {
+        let Ok(manager) = OpenSCManagerW(None, None, SC_MANAGER_CONNECT) else { return false };
+        let found = match OpenServiceW(manager, w!("Kasumi"), SERVICE_QUERY_STATUS) {
+            Ok(service) => {
+                let _ = CloseServiceHandle(service);
+                true
+            }
+            Err(_) => false,
+        };
+        let _ = CloseServiceHandle(manager);
+        found
+    }
+}
+
 fn remove_old_service() {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let sc = |args: &[&str]| Command::new("sc.exe").args(args).creation_flags(CREATE_NO_WINDOW).output().ok();
-    if !sc(&["query", "Kasumi"]).is_some_and(|o| o.status.success()) {
+    // Asked of the service manager directly: no process is started on a launch with nothing to remove.
+    if !old_service_exists() {
         return;
     }
     let _ = sc(&["stop", "Kasumi"]);
