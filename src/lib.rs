@@ -8,7 +8,6 @@ pub mod fonts;
 pub mod hw;
 pub mod icon;
 pub mod quit;
-pub mod service;
 pub mod update;
 pub mod settings_ui;
 pub mod status;

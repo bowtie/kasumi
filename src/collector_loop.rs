@@ -16,47 +16,34 @@
 //! gpu_util, gpu_temp, gpu_power, vram_used, vram_total, vram_game, cpu_pct, cpu_game, ram_used,
 //! ram_total, ram_game (GB, %, degrees C, W; sent even while waiting for a game).
 //!
-//! Tracing runs in the overlay process on a background thread when it runs as administrator, or in
-//! the background service otherwise (see `crate::service`).
+//! Tracing runs in the overlay process on a background thread; it runs as administrator.
 
 use crate::collector::{foreground_pid, process_name, Collector, Stats};
-use crate::service::ServiceClient;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const SEP: char = '\u{1f}';
 
-/// Where frame statistics come from.
-enum Source {
-    /// Tracing in this process (it runs as administrator).
-    Local(Collector),
-    /// The background service (see `crate::service`).
-    Service(ServiceClient),
-}
+/// Where frame statistics come from: event tracing in this process.
+struct Source(Collector);
 
 impl Source {
     fn stats(&mut self, pid: u32) -> Result<Option<Stats>, String> {
-        match self {
-            Source::Local(c) => Ok(c.stats(pid)),
-            Source::Service(s) => s.stats(pid),
-        }
+        Ok(self.0.stats(pid))
     }
 }
 
-/// Starts event tracing (in this process, or through the background service when `use_service`)
-/// and calls `on_line` with one record per tick until `stop` is set or `on_line` returns false.
-/// Returns an error when tracing cannot start or the service stops answering.
-pub fn run(stop: &AtomicBool, use_service: bool, on_line: &mut dyn FnMut(&str) -> bool) -> Result<(), String> {
+/// Starts event tracing and calls `on_line` with one record per tick until `stop` is set or `on_line`
+/// returns false. Returns an error when tracing cannot start.
+pub fn run(stop: &AtomicBool, on_line: &mut dyn FnMut(&str) -> bool) -> Result<(), String> {
     crate::collector::startup_log("collector", "process started");
-    let mut source = if use_service {
-        Source::Service(ServiceClient::connect()?)
-    } else {
+    let mut source = {
         let (c, warning) = Collector::start("Kasumi")?;
         if let Some(w) = warning {
             eprintln!("[collector] {w}");
         }
-        Source::Local(c)
+        Source(c)
     };
     // The game being shown and when it last made frames. The overlay sticks to it while other windows
     // (Snipping Tool, a browser, the terminal) are in front, and only switches to another game.
@@ -239,7 +226,7 @@ fn fg_log(game: &str, pid: u32, kind: Option<&str>, how: &str) {
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     if *last != line {
         crate::collector::startup_log("framegen", &line);
-        // Also kept in a file: the collector may run in the service, whose output goes nowhere.
+        // Also kept in a file: the overlay runs without a console.
         let dir = std::path::PathBuf::from(std::env::var_os("ProgramData").unwrap_or_else(|| "C:\\ProgramData".into())).join("Kasumi");
         let _ = std::fs::create_dir_all(&dir);
         // Past 1 MB the old log is replaced by a fresh one, keeping the last as framegen.old.log.

@@ -225,8 +225,8 @@ impl Default for Hotkeys {
         Hotkeys {
             toggle: "Alt+K".into(),
             panel: "Alt+1".into(),
-            pacing: "Alt+2".into(),
-            latency: "Alt+3".into(),
+            pacing: "Alt+3".into(),
+            latency: "Alt+2".into(),
         }
     }
 }
@@ -404,6 +404,8 @@ pub struct Config {
     pub bar_vram_system: bool,
     /// RAM in the Bar and Notch, the same way.
     pub bar_ram_system: bool,
+    /// Frame time in the Bar and Notch: a recent hitch shows in red (true), or only the current frame time (the default).
+    pub bar_frame_hitch: bool,
     pub bar_order: Vec<String>,
     /// The Notch's own order, the same way.
     pub notch_order: Vec<String>,
@@ -429,7 +431,7 @@ pub struct Config {
     /// The settings window without the preview stage (only the settings column).
     pub compact: bool,
     /// Whether closing the settings window quits Kasumi (the overlay too) instead of leaving it in
-    /// the tray. Debug builds always quit; see `quits_on_close`.
+    /// the tray.
     pub close_quits: bool,
     /// Whether Kasumi asks GitHub once a day if a newer release exists. It only shows a notice.
     pub check_updates: bool,
@@ -455,6 +457,7 @@ impl Default for Config {
             notch_shown: keys(&[BarGroup::FrameGen, BarGroup::Frame, BarGroup::Gpu, BarGroup::Cpu, BarGroup::Latency]),
             bar_vram_system: false,
             bar_ram_system: false,
+            bar_frame_hitch: false,
             bar_order: Vec::new(),
             notch_order: Vec::new(),
             show_graph: t(),
@@ -473,7 +476,7 @@ impl Default for Config {
             hotkeys: Hotkeys::default(),
             compact: false,
             close_quits: false,
-            check_updates: t(),
+            check_updates: false,
             theme: String::new(),
             pinned_game: String::new(),
         }
@@ -544,10 +547,9 @@ impl Config {
         }
     }
 
-    /// Whether closing the settings window quits Kasumi: always in debug builds, so a rebuild never
-    /// finds a copy left running in the tray.
+    /// Whether closing the settings window quits Kasumi (the overlay too) instead of leaving it in the tray.
     pub fn quits_on_close(&self) -> bool {
-        cfg!(debug_assertions) || self.close_quits
+        self.close_quits
     }
 
     /// The Bar's groups for the shown sections, in order. The frame graph does not fit a strip

@@ -1,5 +1,5 @@
-//! Kasumi's settings window, drawn with GPUI. It runs in its own process, started by `kasumi.exe`
-//! with `--settings` (or directly with `kasumi.exe --settings`).
+//! Kasumi's settings window, drawn with GPUI. It runs in its own process, started by `Kasumi.exe`
+//! with `--settings` (or directly with `Kasumi.exe --settings`).
 //!
 //! Layout: a stage on the left shows the overlay panel with sample data where it will sit on the
 //! game's monitor; the inspector on the right holds the settings. Changes are written to the shared
@@ -271,7 +271,7 @@ struct Settings {
     style_slide_from: usize,
     /// Which two-way switches have been flipped since the window opened (the look, VRAM, RAM, close): only
     /// those slide, so none plays its slide on opening.
-    switch_moved: [bool; 5],
+    switch_moved: [bool; 6],
     /// The settings page shown beside the sidebar.
     page: Page,
     drag: Option<Drag>,
@@ -294,20 +294,14 @@ struct Settings {
     exe_icons: std::collections::HashMap<String, Option<std::sync::Arc<gpui::Image>>>,
     /// The game picker, over the window like the theme picker.
     game_open: bool,
+    /// Executables of the processes running now, refreshed while the game picker is open.
+    running_exes: Vec<String>,
     game_anim: usize,
     /// Whether the Reset card is asking to confirm.
     confirm_reset: bool,
-    /// The background service as last checked (None until the first check), whether an install or
-    /// removal is waiting on the administrator prompt, and why the last one failed.
-    service: Option<crate::service::Readiness>,
-    service_busy: bool,
-    service_error: Option<String>,
     /// The page the window came from while it slides to the current one, when it changed, and how
     /// many times it has changed (the id of the slide).
     prev_page: Option<Page>,
-    /// The service card's state last frame and how many times it has changed: the card fades in on a change.
-    svc_shown: (u8, bool),
-    svc_turn: usize,
     /// Each switch's last state and when it changed: a switch animates only for a moment after it
     /// flips, not when the window or a page first draws it.
     /// The window opens hidden and shows once it is the height its page needs, so it never opens at
@@ -351,6 +345,98 @@ struct Settings {
     update: Option<crate::update::Release>,
     /// The notice about it is showing; closing it leaves the title bar icon.
     update_toast: bool,
+    update_state: UpdateState,
+    /// Whether the pointer is over each element that fades on hover (see `hover_fade`), once it has touched it.
+    hovers: std::collections::HashMap<&'static str, Hover>,
+}
+
+/// `a` mixed with `b`: all of `a` at 0, all of `b` at 1.
+fn mix(a: Rgba, b: Rgba, t: f32) -> Rgba {
+    Rgba { r: a.r + (b.r - a.r) * t, g: a.g + (b.g - a.g) * t, b: a.b + (b.b - a.b) * t, a: a.a + (b.a - a.a) * t }
+}
+
+/// How long a hover takes to fade in or out.
+const HOVER_MS: u64 = 150;
+
+/// An element the pointer has touched: which way it is fading, where from, and since when. A fade that
+/// is turned round part way starts from where it had got to, so the colour never jumps.
+#[derive(Clone, Copy)]
+struct Hover {
+    on: bool,
+    from: f32,
+    since: std::time::Instant,
+    /// How many times it has turned; names the animation, so each turn starts a new one.
+    n: usize,
+}
+
+fn smooth(t: f32) -> f32 {
+    // Ease-out: most of the change comes at once, then it settles. An ease-in-out starts slowly and reads as lag.
+    let t = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - t * t * t
+}
+
+impl Hover {
+    /// How far into the hot colour it is now, 0 to 1.
+    fn level(&self) -> f32 {
+        let t = self.since.elapsed().as_secs_f32() / (HOVER_MS as f32 / 1000.0);
+        self.from + (self.on as u8 as f32 - self.from) * smooth(t)
+    }
+
+    /// The state after the pointer enters (`on`) or leaves, given the one before.
+    fn turned(prev: Option<Hover>, on: bool) -> Hover {
+        Hover { on, from: prev.map_or(0.0, |p| p.level()), since: std::time::Instant::now(), n: prev.map_or(0, |p| p.n + 1) }
+    }
+}
+
+/// A colour that fades between `rest` and `hot` as the pointer enters and leaves `el`, `apply` setting it
+/// (its background, an icon's colour). `hover` is what `Settings::hovers` holds for the element: None until
+/// the pointer has first touched it, so nothing animates when the window opens. `key` and `salt` name the
+/// animation.
+fn hover_fade<E: IntoElement + 'static>(
+    el: E,
+    key: &'static str,
+    salt: usize,
+    hover: Option<Hover>,
+    rest: Rgba,
+    hot: Rgba,
+    apply: impl Fn(E, Rgba) -> E + 'static,
+) -> gpui::AnyElement {
+    match hover {
+        None => apply(el, rest).into_any_element(),
+        Some(h) => el
+            .with_animation(
+                (key, h.n * 2 + salt),
+                Animation::new(Duration::from_millis(HOVER_MS)),
+                move |e, t| apply(e, mix(rest, hot, h.from + (h.on as u8 as f32 - h.from) * smooth(t))),
+            )
+            .into_any_element(),
+    }
+}
+
+/// Where the update card stands.
+#[derive(Clone, Debug, PartialEq)]
+enum UpdateState {
+    Idle,
+    Checking,
+    UpToDate,
+    Installing,
+    Failed(String),
+}
+
+/// One setting: its icon tile, name and a line under it, with its control at the right.
+fn setting_row(symbol: &'static str, color: u32, title: &'static str, control: impl IntoElement) -> Div {
+    h_flex()
+        .py(px(8.0))
+        .gap(px(10.0))
+        .items_center()
+        .child(chip(symbol, color))
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w(px(0.0))
+                .child(div().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(rgb(th().text)).child(title))
+        )
+        .child(control)
 }
 
 /// Colours the scrollbar from the theme and keeps it visible instead of hiding it when idle.
@@ -388,6 +474,7 @@ impl Settings {
                 }
                 // Cached by path: only a new game's icon is read.
                 this.load_exe_icons();
+                save_window_position();
             });
             if alive.is_err() {
                 break;
@@ -406,7 +493,7 @@ impl Settings {
             }
             let found = cx
                 .background_executor()
-                .spawn(async { crate::update::latest().filter(|r| crate::update::is_newer(&r.version, env!("CARGO_PKG_VERSION"))) })
+                .spawn(async { crate::update::check().ok().flatten().filter(|r| crate::update::is_newer(&r.version, env!("CARGO_PKG_VERSION"))) })
                 .await;
             let alive = this.update(cx, |t: &mut Settings, cx| {
                 if let Some(r) = found {
@@ -423,7 +510,7 @@ impl Settings {
             cx.background_executor().timer(std::time::Duration::from_secs(24 * 3600)).await;
         });
         let style_slide_from = style_option(&cfg);
-        let mut settings = Settings {
+        let settings = Settings {
             cfg,
             path: Config::path(),
             selected: Part::Panel,
@@ -431,7 +518,7 @@ impl Settings {
             card_anim: [0; 3],
             body_h: Default::default(),
             style_slide_from,
-            switch_moved: [false; 5],
+            switch_moved: [false; 6],
             page: Page::Widgets,
             drag: None,
             screen: ScreenRect::default(),
@@ -445,14 +532,10 @@ impl Settings {
             live: crate::status::Live::load(),
             exe_icons: Default::default(),
             game_open: cfg!(debug_assertions) && std::env::var("KASUMI_OPEN").is_ok_and(|v| v == "games"),
+            running_exes: Vec::new(),
             game_anim: 0,
             confirm_reset: false,
-            service: None,
-            service_busy: false,
-            service_error: None,
             prev_page: None,
-            svc_shown: (0, false),
-            svc_turn: 0,
             revealed: false,
             switch_seen: Default::default(),
             page_changed: std::time::Instant::now(),
@@ -476,39 +559,12 @@ impl Settings {
             _update_check: update_check,
             update: None,
             update_toast: false,
+            update_state: UpdateState::Idle,
+            hovers: Default::default(),
         };
-        settings.check_service(None, cx);
         settings
     }
 
-    /// Looks the background service up (off the window's thread) and shows what it finds. With
-    /// `elevated` set, first runs this program as administrator with that flag (install or remove).
-    fn check_service(&mut self, elevated: Option<&'static str>, cx: &mut Context<Self>) {
-        if elevated.is_some() {
-            if self.service_busy {
-                return;
-            }
-            self.service_busy = true;
-            self.service_error = None;
-            cx.notify();
-        }
-        cx.spawn(async move |this, cx| {
-            let outcome = match elevated {
-                Some(flag) => cx.background_executor().spawn(async move { crate::service::run_elevated(flag) }).await,
-                None => Ok(()),
-            };
-            let state = cx.background_executor().spawn(async { crate::service::readiness() }).await;
-            let _ = this.update(cx, |this: &mut Settings, cx| {
-                if elevated.is_some() {
-                    this.service_busy = false;
-                    this.service_error = outcome.err();
-                }
-                this.service = Some(state);
-                cx.notify();
-            });
-        })
-        .detach();
-    }
 
     /// Goes to a page: the old one slides out as the new one slides in.
     /// Whether the switch `id`/`n` flipped to `on` a moment ago, so it should still be moving.
@@ -521,6 +577,66 @@ impl Settings {
             *entry = (on, now);
         }
         now.duration_since(entry.1) < Duration::from_millis(300)
+    }
+
+    /// The "Check now" button: asks GitHub and shows the answer on the update card.
+    fn check_now(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.update_state, UpdateState::Checking | UpdateState::Installing) {
+            return;
+        }
+        self.update_state = UpdateState::Checking;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let started = std::time::Instant::now();
+            let found = cx.background_executor().spawn(async { crate::update::check() }).await;
+            if let Some(rest) = std::time::Duration::from_millis(600).checked_sub(started.elapsed()) {
+                cx.background_executor().timer(rest).await;
+            }
+            let _ = this.update(cx, |t: &mut Settings, cx| {
+                match found {
+                    Ok(Some(r)) if crate::update::is_newer(&r.version, env!("CARGO_PKG_VERSION")) => {
+                        t.update = Some(r);
+                        t.update_state = UpdateState::Idle;
+                    }
+                    Ok(_) => {
+                        t.update = None;
+                        t.update_state = UpdateState::UpToDate;
+                    }
+                    Err(e) => t.update_state = UpdateState::Failed(e),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The "Update" button: downloads the release, checks it, swaps the program and restarts.
+    fn install_update(&mut self, cx: &mut Context<Self>) {
+        let Some(release) = self.update.clone() else { return };
+        if release.exe_url.is_none() {
+            crate::update::open(&release.url);
+            return;
+        }
+        if matches!(self.update_state, UpdateState::Checking | UpdateState::Installing) {
+            return;
+        }
+        self.update_state = UpdateState::Installing;
+        self.update_toast = false;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let done = cx.background_executor().spawn(async move { crate::update::install(&release) }).await;
+            let _ = this.update(cx, |t: &mut Settings, cx| {
+                match done {
+                    // The new copy waits for this one to end, so ask every copy to quit.
+                    Ok(()) => {
+                        crate::quit::ask_all();
+                    }
+                    Err(e) => t.update_state = UpdateState::Failed(e),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn set_page(&mut self, page: Page) {
@@ -673,6 +789,29 @@ impl Settings {
         .detach();
     }
 
+    /// A close button: a faint square that fills in and brightens its cross while the pointer is over it.
+    fn x_button(&self, id: &'static str, size: f32, glyph: f32, hot: Rgba, cx: &mut Context<Self>, click: fn(&mut Settings, &mut Context<Settings>)) -> gpui::AnyElement {
+        let state = self.hovers.get(id).copied();
+        let cross = hover_fade(icon("close", glyph, th().muted), id, 1, state, rgb(th().muted), rgb(th().text), |s, c| s.text_color(c));
+        let button = h_flex()
+            .id(id)
+            .debug_selector(move || id.to_string())
+            .flex_none()
+            .size(px(size))
+            .justify_center()
+            .items_center()
+            .rounded(px(6.0))
+            .cursor_pointer()
+            .active(|s| s.bg(rgb(th().line_soft)))
+            .child(cross)
+            .on_hover(cx.listener(move |this: &mut Settings, over: &bool, _, cx| {
+                this.hovers.insert(id, Hover::turned(this.hovers.get(id).copied(), *over));
+                cx.notify();
+            }))
+            .on_click(cx.listener(move |this: &mut Settings, _: &ClickEvent, _, cx| click(this, cx)));
+        hover_fade(button, id, 0, state, hot.opacity(0.45), hot, |e, c| e.bg(c))
+    }
+
     /// The theme picker: a panel over the whole window, every theme as a tile in its own colours,
     /// `cols` to a row. It sits near the top; the window grows to show all of it (see `render`).
     fn theme_modal(&self, cols: usize, max_w: f32, max_h: f32, cx: &mut Context<Self>) -> Div {
@@ -717,18 +856,7 @@ impl Settings {
             .when(fade_top, |d| d.child(fade(180.0).top_0()))
             .when(fade_bottom, |d| d.child(fade(0.0).bottom_0()))
             .child(scrollbar_overlay("theme-scrollbar", &self.theme_scroll));
-        let close = h_flex()
-            .id("theme-close")
-            .debug_selector(|| "theme-close".to_string())
-            .flex_none()
-            .size(px(28.0))
-            .justify_center()
-            .items_center()
-            .rounded(px(6.0))
-            .cursor_pointer()
-            .hover(|s| s.bg(rgb(th().line)))
-            .child(icon("close", 16.0, th().muted))
-            .on_click(cx.listener(|this: &mut Settings, _: &ClickEvent, _, cx| this.close_themes(cx)));
+        let close = self.x_button("theme-close", 28.0, 16.0, rgb(th().line), cx, |this, cx| this.close_themes(cx));
         let panel = v_flex()
             .id("theme-modal")
             .debug_selector(|| "theme-modal".to_string())
@@ -2070,6 +2198,90 @@ fn slide_at(began: std::time::Instant, from: f32, to: f32) -> (f32, bool) {
     (from + (to - from) * eased, t >= 1.0)
 }
 
+/// Where the settings window was last left (its top-left, physical pixels), next to the config.
+fn position_path() -> std::path::PathBuf {
+    Config::path().with_file_name("window.pos")
+}
+
+/// Writes the window's position when it changed, so the next start opens where it was left.
+fn save_window_position() {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsIconic, IsWindowVisible};
+    static LAST: std::sync::Mutex<Option<(i32, i32)>> = std::sync::Mutex::new(None);
+    unsafe {
+        let Some(hwnd) = settings_hwnd() else { return };
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return;
+        }
+        let mut r = RECT::default();
+        if GetWindowRect(hwnd, &mut r).is_err() {
+            return;
+        }
+        let at = (r.left, r.top);
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if *last != Some(at) {
+            *last = Some(at);
+            let _ = std::fs::write(position_path(), format!("{},{}", at.0, at.1));
+        }
+    }
+}
+
+/// Moves the window to where it was left, if that is still on a screen. Keeps its size.
+fn restore_window_position() {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONULL};
+    use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER};
+    let Ok(text) = std::fs::read_to_string(position_path()) else { return };
+    let Some((x, y)) = text.split_once(',').and_then(|(x, y)| Some((x.trim().parse::<i32>().ok()?, y.trim().parse::<i32>().ok()?))) else {
+        return;
+    };
+    unsafe {
+        let Some(hwnd) = settings_hwnd() else { return };
+        // The title bar must land on a screen, or the window could not be grabbed.
+        if MonitorFromPoint(POINT { x: x + 200, y: y + 20 }, MONITOR_DEFAULTTONULL).is_invalid() {
+            return;
+        }
+        resizing(|| {
+            let _ = SetWindowPos(hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        });
+    }
+}
+
+/// The name of the event that is set while the settings window waits for a new hotkey, so the overlay
+/// doesn't act on the keys being recorded (see `set_recording_hotkey`).
+pub const RECORDING_EVENT: windows::core::PCWSTR = windows::core::w!("Local\\Kasumi.Hotkey.Recording");
+
+/// Tells the overlay whether a hotkey is being recorded. Elsewhere in the settings window the hotkeys keep working.
+fn set_recording_hotkey(on: bool) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use windows::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent};
+    static LAST: AtomicBool = AtomicBool::new(false);
+    static EVENT: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
+    if LAST.swap(on, Ordering::Relaxed) == on {
+        return;
+    }
+    let handle = *EVENT.get_or_init(|| unsafe { CreateEventW(None, true, false, RECORDING_EVENT).map_or(0, |h| h.0 as isize) });
+    if handle == 0 {
+        return;
+    }
+    let h = windows::Win32::Foundation::HANDLE(handle as *mut core::ffi::c_void);
+    unsafe {
+        let _ = if on { SetEvent(h) } else { ResetEvent(h) };
+    }
+}
+
+/// Hides the settings window instead of closing it: the process stays, so opening it again from the
+/// tray is instant and it comes back where it was.
+fn hide_window() {
+    use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+    save_window_position();
+    if let Some(hwnd) = settings_hwnd() {
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+}
+
 /// Resizes the settings window so its client area is `width` physical pixels wide, keeping its left
 /// edge (where the settings column sits) in place.
 fn fit_window(width: i32) {
@@ -2161,12 +2373,14 @@ unsafe extern "system" fn size_rules(
     use windows::Win32::UI::Shell::DefSubclassProc;
     use windows::Win32::UI::WindowsAndMessaging::{
         GetWindowRect, HTBORDER, HTBOTTOMRIGHT, HTLEFT, IsIconic, SC_MAXIMIZE, SET_WINDOW_POS_FLAGS, SWP_NOSIZE, WINDOWPOS,
-        WM_NCHITTEST, WM_SYSCOMMAND, WM_WINDOWPOSCHANGING,
+        WM_NCHITTEST, WM_SYSCHAR, WM_SYSCOMMAND, WM_WINDOWPOSCHANGING,
     };
     // Set by Windows while the window is minimised, maximised or restored.
     const SWP_STATECHANGED: SET_WINDOW_POS_FLAGS = SET_WINDOW_POS_FLAGS(0x8000);
     match msg {
         WM_SYSCOMMAND if (wparam.0 & 0xfff0) as u32 == SC_MAXIMIZE => return LRESULT(0),
+        // Alt plus a letter would make Windows beep: the window has no menu for it to open. Alt+Space still opens the window menu.
+        WM_SYSCHAR if wparam.0 != 0x20 => return LRESULT(0),
         WM_WINDOWPOSCHANGING if lparam.0 != 0 && !RESIZING.load(std::sync::atomic::Ordering::Relaxed) => {
             let pos = unsafe { &mut *(lparam.0 as *mut WINDOWPOS) };
             // Minimising and restoring change the size on their own terms.
@@ -2380,6 +2594,7 @@ impl Render for DragChip {
 
 impl Render for Settings {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        set_recording_hotkey(self.recording.is_some());
         let viewport = window.viewport_size();
         // Compact: only the settings column, on the left, shows (the window is its width). A maximised window always
         // shows everything.
@@ -2425,12 +2640,14 @@ impl Render for Settings {
                     // window procedure runs inside the resize and needs the app free.
                     let jump = self.revealed && (want - now).abs() > 40.0;
                     let first = !self.revealed;
+                    if first { crate::collector::startup_log("settings", "first render, revealing"); }
                     self.revealed = true;
                     apply_window_icon();
                     let first_w = (if compact_view { COMPACT_W } else { WINDOW_SIZE.0 } * scale).round() as i32;
                     self._fit = Some(cx.spawn_in(window, async move |_, cx| {
                         // A window that opened hidden has its saved width to take first.
                         if first {
+                            restore_window_position();
                             fit_window(first_w);
                         }
                         if jump {
@@ -2455,6 +2672,7 @@ impl Render for Settings {
                     apply_window_icon();
                     let first_w = (if compact_view { COMPACT_W } else { WINDOW_SIZE.0 } * window.scale_factor()).round() as i32;
                     self._fit = Some(cx.spawn_in(window, async move |_, cx| {
+                        restore_window_position();
                         fit_window(first_w);
                         let _ = cx.update(|window, _| window.activate_window());
                     }));
@@ -2487,10 +2705,9 @@ impl Render for Settings {
         });
         let cfg = self.cfg.clone();
 
-        // What closing the window does: quit Kasumi, or keep the overlay running from the tray. Debug
-        // builds always quit.
+        // What closing the window does: quit Kasumi, or keep the overlay running from the tray.
         let quits = cfg.quits_on_close();
-        let forced = cfg!(debug_assertions);
+        let forced = false;
 
         // Presets: Card, Bar or Notch, in a dark sunken track. A raised accent pill slides to the
         // chosen one.
@@ -2912,181 +3129,184 @@ impl Render for Settings {
             )
             .child(h_flex().h(px(6.0)).gap(px(4.0)).children([th().red, th().orange, th().yellow, th().green, th().teal, th().blue, th().magenta].map(|c| div().flex_1().h_full().rounded(px(3.0)).bg(rgb(c)))))
             .on_click(cx.listener(|this: &mut Settings, _: &ClickEvent, window, cx| this.open_themes(window, cx)));
-        let general = v_flex()
+        let seg = |control: gpui::AnyElement| div().w(px(140.0)).flex_none().child(control);
+        let settings_card = v_flex()
             .rounded(px(RADIUS))
             .bg(rgb(th().line_soft))
             .overflow_hidden()
             .child(theme_header)
             .child(
                 v_flex()
-                    .p(px(12.0))
-                    .gap(px(8.0))
-                    .child(slide_switch(
-                        0,
-                        ["Transparent", "Opaque"],
-                        solid as usize,
-                        self.switch_moved[0],
-                        32.0,
-                        rgb(th().primary),
-                        th().on_primary,
-                        |this, i| this.cfg.opacity = if i == 1 { crate::config::OPAQUE } else { crate::config::TRANSPARENT },
-                        cx,
-                        Some(["opacity", "square"]),
-                        None,
+                    .px(px(12.0))
+                    .py(px(4.0))
+                    .child(setting_row(
+                        "opacity",
+                        th().blue,
+                        "Transparency",
+                        seg(slide_switch(
+                            0,
+                            ["Clear", "Opaque"],
+                            solid as usize,
+                            self.switch_moved[0],
+                            26.0,
+                            rgb(th().line),
+                            th().text,
+                            |this, i| this.cfg.opacity = if i == 1 { crate::config::OPAQUE } else { crate::config::TRANSPARENT },
+                            cx,
+                            None,
+                            None,
+                        )),
                     ))
-                    .child(slide_switch(
-                        3,
-                        ["Quit on close", "Keep in tray"],
-                        (!quits) as usize,
-                        self.switch_moved[3],
-                        32.0,
-                        rgb(th().primary),
-                        th().on_primary,
-                        |this, i| this.cfg.close_quits = i == 0,
-                        cx,
-                        Some(["power", "minimize"]),
-                        forced.then_some(1),
-                    ))
-                    .child(slide_switch(
-                        4,
-                        ["Check for updates", "Don't check"],
-                        (!self.cfg.check_updates) as usize,
-                        self.switch_moved[4],
-                        32.0,
-                        rgb(th().primary),
-                        th().on_primary,
-                        |this, i| {
-                            this.cfg.check_updates = i == 0;
-                            if i == 1 {
-                                this.update = None;
-                                this.update_toast = false;
-                            }
-                        },
-                        cx,
-                        Some(["download", "close"]),
-                        None,
+                    .child(setting_row(
+                        "power",
+                        th().orange,
+                        "On close",
+                        seg(slide_switch(
+                            3,
+                            ["Quit", "Tray"],
+                            (!quits) as usize,
+                            self.switch_moved[3],
+                            26.0,
+                            rgb(th().line),
+                            th().text,
+                            |this, i| this.cfg.close_quits = i == 0,
+                            cx,
+                            None,
+                            forced.then_some(1),
+                        )),
                     )),
             );
-        // The background service: one admin prompt to install it, and Kasumi then never asks again.
-        let svc_button = |id: &'static str, label: &'static str, color: u32| {
-            div()
-                .id(id)
+        let general = settings_card;
+        // The update card: the running version, whether a newer one exists, and the button for the step
+        // that comes next (check, or download and install).
+        let running = env!("CARGO_PKG_VERSION");
+        let busy = matches!(self.update_state, UpdateState::Checking | UpdateState::Installing);
+        let (u_symbol, u_color, u_title, u_sub, u_sub_color) = match (&self.update, &self.update_state) {
+            (_, UpdateState::Installing) => ("download", th().accent, "Updating".to_string(), "Downloading and checking it".to_string(), th().muted),
+            (_, UpdateState::Checking) => ("reset", th().accent, format!("Kasumi {running}"), "Checking…".to_string(), th().muted),
+            (_, UpdateState::Failed(e)) => ("close", th().danger, format!("Kasumi {running}"), e.clone(), th().danger),
+            (Some(r), _) => ("download", th().accent, format!("Kasumi {} is available", r.version), format!("You have {running}"), th().muted),
+            (None, UpdateState::UpToDate) => ("check", th().green, format!("Kasumi {running}"), "You're up to date".to_string(), th().muted),
+            (None, UpdateState::Idle) => ("check", th().muted, format!("Kasumi {running}"), "Not checked yet".to_string(), th().muted),
+        };
+        // The button stays put while it works, greyed out and saying what is going on, so the row doesn't change shape.
+        let update_action = Some({
+            let (label, primary) = match (&self.update, &self.update_state) {
+                (_, UpdateState::Checking) => ("Checking…", false),
+                (_, UpdateState::Installing) => ("Updating…", false),
+                (Some(r), UpdateState::Idle | UpdateState::UpToDate) => (if r.exe_url.is_some() { "Update" } else { "Open page" }, true),
+                (_, UpdateState::Failed(_)) => ("Try again", false),
+                _ => ("Check now", false),
+            };
+            let button = div()
+                .id("update-action")
+                .debug_selector(|| "update-action".to_string())
                 .flex_none()
                 .px(px(12.0))
-                .h(px(30.0))
+                .h(px(28.0))
                 .flex()
                 .items_center()
                 .rounded(px(6.0))
                 .text_size(px(12.0))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(color))
-                .bg(rgb(color).opacity(0.14))
-                .cursor_pointer()
-                .hover(|s| s.bg(rgb(color).opacity(0.24)))
-                .active(|s| s.bg(rgb(color).opacity(0.34)))
-                .child(label)
-        };
-        use crate::service::Readiness;
-        let (svc_text, svc_install, svc_remove) = if self.service_busy {
-            (String::from(if crate::service::is_elevated() { "Working…" } else { "Waiting for the administrator prompt…" }), None, false)
+                .text_color(rgb(if busy { th().muted } else if primary { th().on_primary } else { th().text }))
+                .bg(if busy { rgb(th().line).opacity(0.5) } else if primary { rgb(th().primary) } else { rgb(th().line) })
+                .child(label);
+            if busy {
+                button.into_any_element()
+            } else {
+                let rest = if primary { rgb(th().primary) } else { rgb(th().line) };
+                let button = button
+                    .cursor_pointer()
+                    .active(|s| s.opacity(0.7))
+                    .on_hover(cx.listener(|this: &mut Settings, over: &bool, _, cx| {
+                        this.hovers.insert("update-action", Hover::turned(this.hovers.get("update-action").copied(), *over));
+                        cx.notify();
+                    }))
+                    .on_click(cx.listener(move |this: &mut Settings, _: &ClickEvent, _, cx| {
+                            if this.update.is_some() && !matches!(this.update_state, UpdateState::Failed(_)) {
+                                this.install_update(cx);
+                            } else {
+                                this.check_now(cx);
+                            }
+                    }));
+                hover_fade(button, "update-action", 0, self.hovers.get("update-action").copied(), rest, mix(rest, rgb(th().text), 0.14), |e, c| e.bg(c))
+            }
+        });
+        let spinning = busy;
+        let state_key = match &self.update_state {
+            UpdateState::Idle => 0,
+            UpdateState::Checking => 1,
+            UpdateState::UpToDate => 2,
+            UpdateState::Installing => 3,
+            UpdateState::Failed(_) => 4,
+        } + self.update.is_some() as usize * 5;
+        let u_icon = if spinning {
+            icon(u_symbol, 16.0, u_color)
+                .with_animation(
+                    "update-spin",
+                    Animation::new(Duration::from_millis(900)).repeat(),
+                    |s, t| s.with_transformation(gpui::Transformation::rotate(gpui::percentage(t))),
+                )
+                .into_any_element()
         } else {
-            match &self.service {
-                None => (String::from("Checking the service…"), None, false),
-                Some(Readiness::NotInstalled) => (
-                    String::from("Install once and Kasumi stops asking for administrator rights."),
-                    Some("Install"),
-                    false,
-                ),
-                Some(Readiness::Stopped | Readiness::Ready) => (
-                    String::new(),
-                    None,
-                    true,
-                ),
-                Some(Readiness::Outdated) => (
-                    String::from("Built for another version of Kasumi. Update it to match."),
-                    Some("Update"),
-                    true,
-                ),
-                Some(Readiness::Broken(e)) => (format!("Not answering, {e}. Updating usually fixes it."), Some("Update"), true),
-            }
+            icon(u_symbol, 16.0, u_color).into_any_element()
         };
-        // Always yellow: the Remove button already says it is installed.
-        let svc_color = th().yellow;
-        let svc_state = (
-            match &self.service {
-                None => 0,
-                Some(Readiness::NotInstalled) => 1,
-                Some(Readiness::Stopped | Readiness::Ready) => 2,
-                Some(Readiness::Outdated) => 3,
-                Some(Readiness::Broken(_)) => 4,
-            },
-            self.service_busy,
-        );
-        if svc_state != self.svc_shown {
-            // The first reading replaces "Checking": it fades in like any other change.
-            self.svc_shown = svc_state;
-            self.svc_turn += 1;
-        }
-        let svc_turn = self.svc_turn;
-        let two_buttons = svc_install.is_some() && svc_remove;
-        let buttons = move |cx: &mut Context<Settings>| -> Vec<gpui::AnyElement> {
-            let mut out = Vec::new();
-            if let Some(label) = svc_install {
-                out.push(
-                    svc_button("service-install", label, svc_color)
-                        .on_click(cx.listener(|this: &mut Settings, _: &ClickEvent, _, cx| this.check_service(Some("--install-service"), cx)))
-                        .into_any_element(),
-                );
-            }
-            if svc_remove {
-                out.push(
-                    svc_button("service-remove", "Remove", th().red)
-                        .on_click(cx.listener(|this: &mut Settings, _: &ClickEvent, _, cx| this.check_service(Some("--uninstall-service"), cx)))
-                        .into_any_element(),
-                );
-            }
-            out
-        };
-        let service_card = v_flex()
-            .px(px(12.0))
-            .py(px(10.0))
-            .gap(px(8.0))
-            .rounded(px(RADIUS))
-            .bg(rgb(svc_color).opacity(0.08))
+        let u_chip = div().flex_none().size(px(28.0)).rounded(px(6.0)).bg(rgb(u_color).opacity(0.13)).flex().items_center().justify_center().child(u_icon);
+        let version_row = h_flex()
+            .py(px(8.0))
+            .gap(px(10.0))
+            .items_center()
+            .child(u_chip)
             .child(
-                h_flex()
-                    .gap(px(10.0))
-                    .items_center()
-                    .child(chip("server", svc_color))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .text_size(px(13.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(th().text))
-                            .whitespace_nowrap()
-                            .child("Background service"),
-                    )
-                    .when(!two_buttons, |d| d.children(buttons(cx))),
+                v_flex()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(div().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(rgb(th().text)).child(u_title))
+                    .child(div().text_size(px(11.0)).text_color(rgb(u_sub_color)).child(u_sub)),
             )
-            // Installed needs no explanation: the Remove button says so.
-            .when(!svc_text.is_empty(), |d| d.child(div().text_size(px(12.0)).line_height(px(17.0)).text_color(rgb(th().text_2)).child(svc_text)))
-            // Two buttons do not fit beside the name in the narrow column: they go under the text.
-            .when(two_buttons, |d| d.child(h_flex().gap(px(8.0)).justify_end().children(buttons(cx))))
-            .children(self.service_error.clone().map(|e| {
-                div().text_size(px(11.5)).text_color(rgb(th().red)).child(format!("Couldn't finish. {e}"))
-            }))
+            .children(update_action)
             .with_animation(
-                ("service-state", svc_turn),
-                Animation::new(Duration::from_millis(280)).with_easing(ease_out_quint()),
-                move |d, t| if svc_turn == 0 { d } else { d.opacity(0.3 + 0.7 * t) },
+                ("update-state", state_key),
+                Animation::new(Duration::from_millis(260)).with_easing(ease_out_quint()),
+                |d, t| d.opacity(0.3 + 0.7 * t),
             );
+        let update_card = v_flex()
+            .rounded(px(RADIUS))
+            .bg(rgb(th().line_soft))
+            .px(px(12.0))
+            .py(px(4.0))
+            .child(setting_row(
+                "download",
+                th().green,
+                "Check for updates",
+                div().w(px(100.0)).flex_none().child(slide_switch(
+                    4,
+                    ["On", "Off"],
+                    (!self.cfg.check_updates) as usize,
+                    self.switch_moved[4],
+                    26.0,
+                    rgb(th().line),
+                    th().text,
+                    |this, i| {
+                        this.cfg.check_updates = i == 0;
+                        if i == 1 {
+                            this.update = None;
+                            this.update_toast = false;
+                        }
+                    },
+                    cx,
+                    None,
+                    None,
+                )),
+            ))
+            .child(div().h(px(1.0)).bg(rgb(th().line)).opacity(0.6))
+            .child(version_row);
         // Both pages are built (each from its own pieces) so the old one can slide out while the new
         // one slides in.
         let mut widgets_body = Some(v_flex().gap(px(10.0)).children(cards));
         let mut general_body = Some(
-            v_flex().gap(px(10.0)).child(general).child(group("Hotkeys", hotkey_rows)).child(service_card).child(reset_row),
+            v_flex().gap(px(10.0)).child(general).child(group("Hotkeys", hotkey_rows)).child(update_card).child(reset_row),
         );
         let mut take = |p: Page| match p {
             Page::Widgets => widgets_body.take().unwrap_or_else(v_flex),
@@ -3206,9 +3426,9 @@ impl Render for Settings {
                         .flex_1()
                         .min_w(px(0.0))
                         .child(div().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(th().text)).child(format!("Kasumi {} is out", r.version)))
-                        .child(div().text_size(px(11.0)).text_color(rgb(th().muted)).child("A newer version is on GitHub")),
+                        .child(div().text_size(px(11.0)).text_color(rgb(th().muted)).child("Update now, or find it under General")),
                 )
-                .child(
+                .child(hover_fade(
                     div()
                         .id("update-download")
                         .flex_none()
@@ -3222,31 +3442,28 @@ impl Render for Settings {
                         .text_color(rgb(th().on_primary))
                         .bg(rgb(th().primary))
                         .cursor_pointer()
-                        .hover(|s| s.opacity(0.85))
-                        .child("Download")
+                        .active(|s| s.opacity(0.7))
+                        .child("Update")
+                        .on_hover(cx.listener(|this: &mut Settings, over: &bool, _, cx| {
+                            this.hovers.insert("update-download", Hover::turned(this.hovers.get("update-download").copied(), *over));
+                            cx.notify();
+                        }))
                         .on_click(cx.listener(move |this: &mut Settings, _: &ClickEvent, _, cx| {
-                            crate::update::open(&url);
+                            if this.update.as_ref().is_some_and(|r| r.exe_url.is_some()) { this.install_update(cx); } else { crate::update::open(&url); }
                             this.update_toast = false;
                             cx.notify();
                         })),
-                )
-                .child(
-                    div()
-                        .id("update-dismiss")
-                        .flex_none()
-                        .size(px(26.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(6.0))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(rgb(th().surface)))
-                        .child(icon("close", 14.0, th().muted))
-                        .on_click(cx.listener(|this: &mut Settings, _: &ClickEvent, _, cx| {
-                            this.update_toast = false;
-                            cx.notify();
-                        })),
-                )
+                    "update-download",
+                    0,
+                    self.hovers.get("update-download").copied(),
+                    rgb(th().primary),
+                    mix(rgb(th().primary), rgb(th().text), 0.14),
+                    |e, c| e.bg(c),
+                ))
+                .child(self.x_button("update-dismiss", 26.0, 14.0, rgb(th().surface), cx, |this, cx| {
+                    this.update_toast = false;
+                    cx.notify();
+                }))
         });
         div().relative().size_full().bg(rgb(th().bg)).child(content).children(modal).children(games).children(toast)
     }
@@ -3273,7 +3490,7 @@ fn bar_group_color(g: BarGroup) -> u32 {
 
 /// The panel's sections as one list of tick rows: the Card's in its fixed order, the Bar's in the
 /// order they show, reordered by dragging.
-fn section_toggles(cfg: &Config, switch_moved: [bool; 5], cx: &mut Context<Settings>) -> Div {
+fn section_toggles(cfg: &Config, switch_moved: [bool; 6], cx: &mut Context<Settings>) -> Div {
     type Toggle = fn(&mut Config);
     if cfg.style != PanelStyle::Bar {
         // The Card's sections, in the order the panel shows them.
@@ -3316,6 +3533,22 @@ fn section_toggles(cfg: &Config, switch_moved: [bool; 5], cx: &mut Context<Setti
                 this.save();
                 cx.notify();
             }))
+            // Frame time: whether a recent hitch turns it red, or it only shows the current frame time.
+            .when(g == BarGroup::Frame, |row| {
+                row.child(div().w(px(108.0)).flex_none().child(slide_switch(
+                    5,
+                    ["Live", "Hitch"],
+                    cfg.bar_frame_hitch as usize,
+                    switch_moved[5],
+                    22.0,
+                    rgb(bar_group_color(g)).opacity(0.3),
+                    th().text,
+                    |this, i| this.cfg.bar_frame_hitch = i == 1,
+                    cx,
+                    None,
+                    None,
+                )))
+            })
             // VRAM and RAM: whose use they count, picked on the row itself.
             .when(matches!(g, BarGroup::Vram | BarGroup::Ram), |row| {
                 let system = if g == BarGroup::Vram { cfg.bar_vram_system } else { cfg.bar_ram_system };
@@ -3447,19 +3680,22 @@ pub fn run() {
     // jitter; this one leaves it where it was (see `set_compact`). Set before any other thread starts.
     // SAFETY: no other thread exists yet to read the environment.
     unsafe { std::env::set_var("GPUI_DISABLE_DIRECT_COMPOSITION", "1") };
-    // `kasumi.exe --quit` closes the settings window too.
+    // `Kasumi.exe --quit` closes the settings window too.
     if let Some(quit) = crate::quit::QuitSignal::listen() {
         std::thread::spawn(move || {
             quit.wait();
             std::process::exit(0);
         });
     }
+    crate::collector::startup_log("settings", "run");
     application()
         // The outline icons the window draws.
         .with_assets(Icons)
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(|cx: &mut App| {
+            crate::collector::startup_log("settings", "app running");
             gpui_component::init(cx);
+            crate::collector::startup_log("settings", "components ready");
             // Inter and Maple Mono NF (SIL Open Font License, licences in assets/fonts), bundled: neither is a
             // Windows font.
             let inter: &'static [u8] = include_bytes!("../assets/fonts/InterVariable.ttf");
@@ -3468,6 +3704,7 @@ pub fn run() {
             if let Err(e) = cx.text_system().add_fonts(fonts) {
                 eprintln!("could not load the bundled fonts: {e}");
             }
+            crate::collector::startup_log("settings", "fonts added");
             Theme::change(ThemeMode::Dark, None, cx);
             // Where the full layout would sit, centred; left compact, just its left part, the
             // settings column, so widening grows to the right into that place.
@@ -3490,12 +3727,16 @@ pub fn run() {
                     ..Default::default()
                 },
                 |window, cx| {
-                    // Closing quits the overlay too when the config says so (always in debug builds).
+                    // Closing quits the overlay too when the config says so.
                     window.on_window_should_close(cx, |_, _| {
                         if Config::load().quits_on_close() {
+                            save_window_position();
                             crate::quit::ask_all();
+                            return true;
                         }
-                        true
+                        // Kept running, hidden: opening it again from the tray is then instant.
+                        hide_window();
+                        false
                     });
                     // Should nothing be measured, show it anyway.
                     window.spawn(cx, async move |cx| {
@@ -3503,7 +3744,9 @@ pub fn run() {
                         let _ = cx.update(|window, _| window.activate_window());
                     })
                     .detach();
+                    crate::collector::startup_log("settings", "window opening");
                     let view = cx.new(Settings::new);
+                    crate::collector::startup_log("settings", "view built");
                     cx.new(|cx| Root::new(view, window, cx))
                 },
             )
@@ -3791,6 +4034,22 @@ impl Settings {
         self.game_closing = false;
         self.game_anim += 1;
         cx.notify();
+        // Which listed games are running, looked up now and every couple of seconds while the picker is open.
+        cx.spawn(async move |this, cx| loop {
+            let running = cx.background_executor().spawn(async { crate::collector::running_exes() }).await;
+            let open = this.update(cx, |t: &mut Settings, cx| {
+                if t.running_exes != running {
+                    t.running_exes = running;
+                    cx.notify();
+                }
+                t.game_open
+            });
+            if !open.unwrap_or(false) {
+                break;
+            }
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+        })
+        .detach();
     }
 
     fn close_games(&mut self, cx: &mut Context<Self>) {
@@ -3820,7 +4079,7 @@ impl Settings {
         let live = self.live.game.as_ref();
         let pinned = self.pinned();
         let name: String = match (live, pinned) {
-            (Some(g), _) => crate::status::display_name(&g.path, &g.name),
+            (Some(g), _) => g.name.clone(),
             (None, Some(exe)) => exe.strip_suffix(".exe").or(exe.strip_suffix(".EXE")).unwrap_or(exe).to_string(),
             (None, None) => "No game yet".into(),
         };
@@ -3918,11 +4177,17 @@ impl Settings {
             false,
         )
         .into_any_element()];
-        for (i, g) in self.live.recent.iter().enumerate() {
+        // Running games first (each group keeps its recency order); old entries Windows never described are dropped.
+        let is_running = |g: &crate::status::RecentGame| {
+            running.as_deref().is_some_and(|r| r.eq_ignore_ascii_case(&g.exe)) || self.running_exes.contains(&g.exe.to_ascii_lowercase())
+        };
+        let mut listed: Vec<&crate::status::RecentGame> = self.live.recent.iter().filter(|g| !g.path.is_empty()).take(crate::status::RECENT_MAX).collect();
+        listed.sort_by_key(|g| !is_running(g));
+        for (i, g) in listed.into_iter().enumerate() {
             let on = pinned.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(&g.exe));
-            let now = running.as_deref().is_some_and(|r| r.eq_ignore_ascii_case(&g.exe));
+            let now = running.as_deref().is_some_and(|r| r.eq_ignore_ascii_case(&g.exe)) || self.running_exes.contains(&g.exe.to_ascii_lowercase());
             let sub = if now { format!("{} · running", g.exe) } else { g.exe.clone() };
-            rows.push(row(i + 1, self.game_icon(&g.path, 28.0), crate::status::display_name(&g.path, &g.name), sub, on, Some(g.exe.clone()), !now).into_any_element());
+            rows.push(row(i + 1, self.game_icon(&g.path, 28.0), g.name.clone(), sub, on, Some(g.exe.clone()), !now).into_any_element());
         }
         if self.live.recent.is_empty() {
             rows.push(
@@ -3935,17 +4200,7 @@ impl Settings {
                     .into_any_element(),
             );
         }
-        let close = h_flex()
-            .id("game-close")
-            .flex_none()
-            .size(px(28.0))
-            .justify_center()
-            .items_center()
-            .rounded(px(6.0))
-            .cursor_pointer()
-            .hover(|s| s.bg(rgb(th().line)))
-            .child(icon("close", 16.0, th().muted))
-            .on_click(cx.listener(|this: &mut Settings, _: &ClickEvent, _, cx| this.close_games(cx)));
+        let close = self.x_button("game-close", 28.0, 16.0, rgb(th().line), cx, |this, cx| this.close_games(cx));
         let panel = v_flex()
             .id("game-modal")
             .debug_selector(|| "game-modal".to_string())

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 /// How many recent games the picker lists.
-pub const RECENT_MAX: usize = 8;
+pub const RECENT_MAX: usize = 4;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -74,6 +74,10 @@ impl Live {
 
     /// Puts a game at the top of the recent list (once, by file name), keeping at most `RECENT_MAX`.
     pub fn note(&mut self, game: RecentGame) {
+        // A process Windows won't describe has no name or icon worth listing.
+        if game.path.is_empty() {
+            return;
+        }
         self.recent.retain(|g| !g.exe.eq_ignore_ascii_case(&game.exe));
         self.recent.insert(0, game);
         self.recent.truncate(RECENT_MAX);
@@ -87,7 +91,7 @@ mod tests {
     #[test]
     fn recent_games_are_listed_once_latest_first() {
         let mut live = Live::default();
-        let g = |exe: &str| RecentGame { name: exe.into(), exe: exe.into(), path: String::new() };
+        let g = |exe: &str| RecentGame { name: exe.into(), exe: exe.into(), path: format!("C:\\games\\{exe}") };
         for i in 0..10 {
             live.note(g(&format!("game{i}.exe")));
         }
@@ -95,6 +99,13 @@ mod tests {
         assert_eq!(live.recent.len(), RECENT_MAX);
         assert_eq!(live.recent[0].exe, "GAME5.exe");
         assert_eq!(live.recent.iter().filter(|r| r.exe.eq_ignore_ascii_case("game5.exe")).count(), 1);
+    }
+
+    #[test]
+    fn games_without_a_path_are_not_listed() {
+        let mut live = Live::default();
+        live.note(RecentGame { name: "pid 1772".into(), exe: "pid 1772.exe".into(), path: String::new() });
+        assert!(live.recent.is_empty());
     }
 }
 

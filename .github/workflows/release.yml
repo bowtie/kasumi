@@ -54,9 +54,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cp target/release/kasumi.exe kasumi.exe
-          sha256sum kasumi.exe > kasumi.exe.sha256
+          cp target/release/Kasumi.exe Kasumi.exe
+          sha256sum Kasumi.exe > Kasumi.exe.sha256
           flags=""
           case "$GITHUB_REF_NAME" in *-*) flags="--prerelease" ;; esac
-          gh release create "$GITHUB_REF_NAME" kasumi.exe kasumi.exe.sha256 \
+          gh release create "$GITHUB_REF_NAME" Kasumi.exe Kasumi.exe.sha256 \
             --title "Kasumi ${GITHUB_REF_NAME#v}" --generate-notes $flags

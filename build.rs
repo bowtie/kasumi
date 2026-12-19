@@ -1,4 +1,4 @@
-//! Embeds assets/kasumi.ico in kasumi.exe as icon resource 1, so Explorer, the
+//! Embeds assets/kasumi.ico in Kasumi.exe as icon resource 1, so Explorer, the
 //! taskbar and the tray show it. GPUI loads resource 1 as the window icon on its own.
 //!
 //! The icon is compiled with rc.exe from the Windows SDK and handed to the linker,
@@ -14,7 +14,7 @@ fn main() {
         return;
     }
     let Some(rc) = find_rc() else {
-        println!("cargo:warning=rc.exe from the Windows SDK was not found, so kasumi.exe has no icon");
+        println!("cargo:warning=rc.exe from the Windows SDK was not found, so Kasumi.exe has no icon");
         return;
     };
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
@@ -23,7 +23,7 @@ fn main() {
     let res = out.join("kasumi.res");
     let ico = ico.display().to_string().replace('\\', "\\\\");
     // The version information names the program "Kasumi" where Windows shows a name: the taskbar menu,
-    // Task Manager and the Start menu would otherwise say "kasumi.exe".
+    // Task Manager and the Start menu would otherwise say "Kasumi.exe".
     let version = std::env::var("CARGO_PKG_VERSION").unwrap();
     let numbers: Vec<&str> = version.split('.').collect();
     let (major, minor, patch) = (numbers[0], numbers.get(1).copied().unwrap_or("0"), numbers.get(2).copied().unwrap_or("0"));
@@ -34,7 +34,7 @@ fn main() {
 1 VERSIONINFO\nFILEVERSION {major},{minor},{patch},0\nPRODUCTVERSION {major},{minor},{patch},0\nBEGIN\n\
  BLOCK \"StringFileInfo\"\n BEGIN\n  BLOCK \"040904b0\"\n  BEGIN\n\
    VALUE \"FileDescription\", \"Kasumi\"\n   VALUE \"ProductName\", \"Kasumi\"\n\
-   VALUE \"InternalName\", \"kasumi\"\n   VALUE \"OriginalFilename\", \"kasumi.exe\"\n\
+   VALUE \"InternalName\", \"kasumi\"\n   VALUE \"OriginalFilename\", \"Kasumi.exe\"\n\
    VALUE \"FileVersion\", \"{version}\"\n   VALUE \"ProductVersion\", \"{version}\"\n\
   END\n END\n BLOCK \"VarFileInfo\"\n BEGIN\n  VALUE \"Translation\", 0x409, 1200\n END\nEND\n\
 STRINGTABLE\nBEGIN\n 101 \"Kasumi\"\nEND\n"
@@ -44,7 +44,7 @@ STRINGTABLE\nBEGIN\n 101 \"Kasumi\"\nEND\n"
     let status = Command::new(&rc).arg("/nologo").arg("/fo").arg(&res).arg(&script).status();
     match status {
         Ok(s) if s.success() => println!("cargo:rustc-link-arg-bins={}", res.display()),
-        _ => println!("cargo:warning=rc.exe failed, so kasumi.exe has no icon"),
+        _ => println!("cargo:warning=rc.exe failed, so Kasumi.exe has no icon"),
     }
 }
 

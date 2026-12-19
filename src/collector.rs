@@ -17,8 +17,7 @@
 //!   SPDX-License-Identifier: MIT
 //! The logic here is a simplified Rust re-implementation, not a copy of its code.
 //!
-//! Needs administrator rights (real-time event tracing): run as admin, or through the background
-//! service (see `crate::service`).
+//! Needs administrator rights (real-time event tracing).
 
 use ferrisetw::parser::Parser;
 use ferrisetw::native::ExtendedDataItem;
@@ -1273,6 +1272,23 @@ pub fn process_name(pid: u32) -> Option<String> {
     process_path(pid)?.rsplit('\\').next().map(str::to_string)
 }
 
+/// The file names (lower case) of every running process's executable, for telling which listed games
+/// are running now. Processes Windows won't describe are left out.
+pub fn running_exes() -> Vec<String> {
+    use windows::Win32::System::ProcessStatus::EnumProcesses;
+    let mut pids = vec![0u32; 4096];
+    let mut bytes = 0u32;
+    let ok = unsafe { EnumProcesses(pids.as_mut_ptr(), (pids.len() * 4) as u32, &mut bytes).is_ok() };
+    if !ok {
+        return Vec::new();
+    }
+    pids.truncate(bytes as usize / 4);
+    let mut names: Vec<String> = pids.into_iter().filter(|&p| p != 0).filter_map(process_name).map(|n| n.to_ascii_lowercase()).collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
 // ---- Public API ----
 
 /// CPU busy per real frame, from Reflex markers.
@@ -2121,7 +2137,14 @@ pub fn startup_log(tag: &str, step: &str) {
         return;
     }
     let t0 = *STARTED.get_or_init(std::time::Instant::now);
-    eprintln!("[{tag} +{:.2} s] {step}", t0.elapsed().as_secs_f64());
+    let line = format!("[{tag} +{:.2} s] {step}", t0.elapsed().as_secs_f64());
+    eprintln!("{line}");
+    // Also in a file: the overlay and the settings window run without a console, so their stderr
+    // goes nowhere.
+    use std::io::Write as _;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(std::env::temp_dir().join("kasumi-startup.log")) {
+        let _ = writeln!(f, "{} pid {} {line}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() % 100_000), std::process::id());
+    }
 }
 
 #[cfg(test)]

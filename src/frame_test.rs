@@ -1,4 +1,4 @@
-//! Frame data test (`kasumi.exe --frametest`): prints, once a second, the frame statistics of the
+//! Frame data test (`Kasumi.exe --frametest`): prints, once a second, the frame statistics of the
 //! window in front. See `crate::collector` for what is measured and how. Needs administrator rights.
 //! Stop with Ctrl+C.
 

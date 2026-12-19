@@ -22,9 +22,9 @@
 
 ## Use it
 
-1. Download the newest `kasumi.exe` from the [releases page](../../releases/latest) and run it.
+1. Download the newest `Kasumi.exe` from the [releases page](../../releases/latest) and run it.
 2. Press `Alt+K` in a game to show or hide the overlay.
-3. Windows asks for administrator rights each time Kasumi starts. To stop that, install the background service from the Settings tab.
+3. Windows asks for administrator rights each time Kasumi starts. It needs them to read frame timing, and to draw over games that run as administrator.
 
 <p align="center">
   <img src="assets/footer.svg" alt="" width="100%">

@@ -9,11 +9,10 @@
 //! can record new ones. The overlay is only shown while the game
 //! is the window in front; alt-tabbing away hides it and returning brings it back.
 //! Event tracing runs in a background thread of this process (see src/collector_loop.rs). The settings
-//! window runs as a child process of this same exe (`kasumi.exe --settings`), tied to this process's
+//! window runs as a child process of this same exe (`Kasumi.exe --settings`), tied to this process's
 //! lifetime by a job object. A tray icon offers Settings, Show/hide and Quit.
-//! Needs administrator rights for event tracing; it asks for them (UAC) when started without,
-//! unless the background service is installed (see `kasumi::service`), which reads frame data instead.
-//! `kasumi.exe --settings` opens only the settings window; `kasumi.exe --frametest` runs the frame
+//! Needs administrator rights for event tracing; it asks for them (UAC) when started without.
+//! `Kasumi.exe --settings` opens only the settings window; `Kasumi.exe --frametest` runs the frame
 //! statistics diagnostic (add `--load-gfx` to test with the graphics stack loaded).
 
 #![allow(unsafe_op_in_unsafe_fn)]
@@ -50,13 +49,13 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
-use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_NOREPEAT};
+
 use kasumi::config::{BarGroup, HotkeyAction, Hotkeys, PanelStyle, BAR_HEIGHT, BAR_PAD, BAR_RADIUS, BAR_SEP};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, PeekMessageW, PostQuitMessage, RegisterClassW,
     RegisterWindowMessageW, SetLayeredWindowAttributes, SetWindowPos, ShowWindow, TranslateMessage,
     HTTRANSPARENT, HWND_TOPMOST, LWA_ALPHA, MSG, PM_REMOVE, SWP_NOACTIVATE,
-    SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WM_DESTROY, WM_HOTKEY,
+    SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WM_DESTROY,
     WM_NCHITTEST, WM_QUIT, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
@@ -89,8 +88,11 @@ fn focus_running_window() {
         while let Ok(win) = FindWindowExW(None, Some(prev), None, w!("Kasumi")) {
             prev = win;
             let ex = GetWindowLongW(win, GWL_EXSTYLE) as u32;
-            if !IsWindowVisible(win).as_bool() || ex & WS_EX_TRANSPARENT.0 != 0 {
+            if ex & WS_EX_TRANSPARENT.0 != 0 {
                 continue;
+            }
+            if !IsWindowVisible(win).as_bool() {
+                let _ = ShowWindow(win, SW_SHOW);
             }
             if IsIconic(win).as_bool() {
                 let _ = ShowWindow(win, SW_RESTORE);
@@ -122,26 +124,46 @@ fn main() {
         }
         return;
     }
+    // Started by an update (--restart): the copy that installed it is still ending. Wait for it to
+    // let go of the single-instance lock, then remove the old program file it left behind.
+    if args.iter().any(|a| a == "--restart") {
+        for _ in 0..100 {
+            if !already_running() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = std::fs::remove_file(exe.with_file_name(format!("{}.old", exe.file_name().unwrap_or_default().to_string_lossy())));
+        }
+    }
     // The frame timing diagnostic is for development builds only.
     let frametest = cfg!(debug_assertions) && args.iter().any(|a| a == "--frametest");
     let load_gfx = args.iter().any(|a| a == "--load-gfx");
-    // Install and remove come first: run elevated by the settings window or an installer, they must
-    // work while the overlay is open. They report by exit code.
-    for (flag, action, what) in [
-        ("--install-service", kasumi::service::install as fn() -> std::result::Result<(), String>, "install"),
-        ("--uninstall-service", kasumi::service::uninstall, "remove"),
-    ] {
-        if args.iter().any(|a| a == flag) {
-            let result = action();
-            if let Err(e) = &result {
-                error_box(&format!("Couldn't {what} the background service: {e}"));
+    // Reading frame data needs administrator rights, so Kasumi always runs as administrator, like
+    // RivaTuner: started without, it asks for them (one prompt) and runs again elevated. A copy already
+    // running is just brought to the front instead.
+    if !is_elevated() {
+        if !frametest && already_running() {
+            focus_running_window();
+            return;
+        }
+        let params = if frametest {
+            if load_gfx { "--frametest --load-gfx" } else { "--frametest" }
+        } else {
+            ""
+        };
+        match relaunch_elevated(params) {
+            Ok(()) => return,
+            Err(e) => {
+                error_box(&format!("Kasumi needs administrator rights to read frame data, and the request failed: {e}"));
+                std::process::exit(1);
             }
-            std::process::exit(if result.is_ok() { 0 } else { 1 });
         }
     }
     // Only one overlay at a time: a second launch just exits. The mutex handle is never closed, so the
     // system holds it until this process ends.
-    let _single = if frametest || args.iter().any(|a| a == "--service") {
+    let _single = if frametest {
         None
     } else {
         match single_instance() {
@@ -156,40 +178,7 @@ fn main() {
         attach_parent_console();
     }
     kasumi::collector::startup_log("overlay", "process started");
-    if args.iter().any(|a| a == "--service") {
-        // Started by the service control manager (see kasumi::service).
-        let _ = kasumi::service::run_as_service();
-        return;
-    }
-    // Without admin rights the overlay reads frame data from the background service, if installed.
-    let mut use_service = false;
-    if !is_elevated() {
-        let params = if frametest {
-            if load_gfx { "--frametest --load-gfx" } else { "--frametest" }
-        } else {
-            ""
-        };
-        // An installed copy has the service (installed by its installer): use it, starting it if it
-        // is not running. A portable or development copy, or a service that speaks another protocol, runs as
-        // admin instead. The frame test always runs as admin.
-        use_service = !frametest
-            && match kasumi::service::readiness() {
-                kasumi::service::Readiness::Ready => true,
-                kasumi::service::Readiness::Stopped => kasumi::service::start_on_demand(),
-                _ => false,
-            };
-        if !use_service {
-            match relaunch_elevated(params) {
-                Ok(()) => return,
-                Err(e) => {
-                    error_box(&format!(
-                        "Kasumi needs administrator rights to read frame data, and the request failed: {e}"
-                    ));
-                    std::process::exit(1);
-                }
-            }
-        }
-    }
+    std::thread::spawn(remove_old_service);
     if frametest {
         kasumi::frame_test::run(load_gfx);
         return;
@@ -204,32 +193,12 @@ fn main() {
     let (collector_text, collector_stop) = (text.clone(), stop.clone());
     std::thread::spawn(move || {
         while !collector_stop.load(Ordering::Relaxed) {
-            // The service stops itself when idle (or an administrator stops it): start it again.
-            if use_service {
-                use kasumi::service::Readiness;
-                match kasumi::service::readiness() {
-                    // An install or removal from the settings window is under way: let it finish.
-                    Readiness::Stopped if kasumi::service::change_in_progress() => {}
-                    Readiness::Stopped => {
-                        kasumi::service::start_on_demand();
-                    }
-                    // Removed, or replaced by one that speaks another protocol, while this copy runs: only a restart,
-                    // which picks the way to read frames again, helps.
-                    Readiness::NotInstalled | Readiness::Outdated if !kasumi::service::change_in_progress() => {
-                        *collector_text.lock().unwrap_or_else(|e| e.into_inner()) =
-                            String::from("name=Kasumi\u{1f}status=the background service changed, restart Kasumi");
-                        std::thread::sleep(Duration::from_secs(2));
-                        continue;
-                    }
-                    _ => {}
-                }
-            }
             kasumi::collector::startup_log("overlay", "starting in-process collector");
             let mut on_line = |line: &str| {
                 *collector_text.lock().unwrap_or_else(|e| e.into_inner()) = line.to_string();
                 true
             };
-            match kasumi::collector_loop::run(&collector_stop, use_service, &mut on_line) {
+            match kasumi::collector_loop::run(&collector_stop, &mut on_line) {
                 Ok(()) => {}
                 Err(e) => {
                     eprintln!("Collector failed: {e}");
@@ -391,14 +360,14 @@ unsafe fn attach_job(
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
     use windows::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JobObjectExtendedLimitInformation,
+        JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JobObjectExtendedLimitInformation,
         SetInformationJobObject,
     };
     use windows::Win32::System::Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE};
 
     let job: HANDLE = CreateJobObjectW(None, None).map_err(|e| format!("CreateJobObjectW: {e}"))?;
     let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
     if let Err(e) = SetInformationJobObject(
         job,
         JobObjectExtendedLimitInformation,
@@ -534,7 +503,7 @@ unsafe fn run(text: &Mutex<String>, settings: &mut Option<SettingsProcess>) -> R
     let mut opacity_at = Instant::now();
     kasumi::theme::set(&cfg.theme);
     let mut hotkeys = HotkeySet::default();
-    hotkeys.apply(&cfg.hotkeys, settings_in_front());
+    hotkeys.apply(&cfg.hotkeys, hotkey_being_recorded());
     TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
     let _tray = TrayIcon::add(hwnd);
     if _tray.is_none() {
@@ -575,22 +544,18 @@ unsafe fn run(text: &Mutex<String>, settings: &mut Option<SettingsProcess>) -> R
         while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
             match msg.message {
                 WM_QUIT => return Ok(()),
-                WM_HOTKEY => match HotkeySet::action(msg.wParam.0) {
-                    Some(HotkeyAction::Toggle) => {
-                        toggle_shown(&mut cfg, game_in_front, &mut forced);
-                        saved_here = true;
-                    }
-                    Some(part) => {
-                        toggle_part(&mut cfg, part);
-                        saved_here = true;
-                    }
-                    None => {}
-                },
                 _ => {
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
             }
+        }
+        for action in hotkeys.pressed() {
+            match action {
+                HotkeyAction::Toggle => toggle_shown(&mut cfg, game_in_front, &mut forced),
+                part => toggle_part(&mut cfg, part),
+            }
+            saved_here = true;
         }
         if TRAY_TOGGLE.swap(false, Ordering::Relaxed) {
             toggle_shown(&mut cfg, game_in_front, &mut forced);
@@ -607,8 +572,8 @@ unsafe fn run(text: &Mutex<String>, settings: &mut Option<SettingsProcess>) -> R
         }
         if cfg_checked.elapsed() >= Duration::from_millis(250) {
             cfg_checked = Instant::now();
-            // Let the hotkeys go while the settings window is in front, so it can record new ones.
-            hotkeys.apply(&cfg.hotkeys, settings_in_front());
+            // Let the hotkeys go while the settings window records a new one.
+            hotkeys.apply(&cfg.hotkeys, hotkey_being_recorded());
             let fresh = Config::load();
             if fresh != cfg_file {
                 cfg_file = fresh.clone();
@@ -617,7 +582,7 @@ unsafe fn run(text: &Mutex<String>, settings: &mut Option<SettingsProcess>) -> R
                 cfg.opacity = shown;
                 kasumi::theme::set(&cfg.theme);
                 unsafe { refresh_tray_icon(hwnd) };
-                hotkeys.apply(&cfg.hotkeys, settings_in_front());
+                hotkeys.apply(&cfg.hotkeys, hotkey_being_recorded());
                 for s in [&mut panel, &mut pacing, &mut latency] {
                     s.last_pos = None;
                 }
@@ -712,51 +677,68 @@ enum WidgetKind {
 /// The show/hide hotkey or the tray menu. With a game in front it switches the overlay on or off and saves
 /// that, so the settings window shows it too. Without one it shows the waiting panel until pressed
 /// again, so the panel can be checked outside a game.
-/// The registered global hotkeys. Ids are 1 + the action's place in `HotkeyAction::ALL`.
+/// The global hotkeys. They are watched by polling the keyboard state, not registered with Windows, so
+/// the keys still reach the game: a registered hotkey is swallowed, and a game that uses Alt+1 itself
+/// would never see it.
 #[derive(Default)]
 struct HotkeySet {
-    /// What is registered now: the keys, and whether they are let go for the settings window.
+    /// What is watched now: the keys, and whether they are let go for the settings window.
     applied: Option<(Hotkeys, bool)>,
+    /// Each watched hotkey: its action, modifiers and key, and whether it was down at the last look.
+    watched: Vec<(HotkeyAction, u32, u32, bool)>,
 }
 
 impl HotkeySet {
-    /// Registers `keys`, or lets them all go while `paused`. Does nothing when that is already so.
+    /// Watches `keys`, or lets them all go while `paused`. Does nothing when that is already so.
     fn apply(&mut self, keys: &Hotkeys, paused: bool) {
         if self.applied.as_ref().is_some_and(|(k, p)| k == keys && *p == paused) {
             return;
         }
-        unsafe {
-            for (i, _) in HotkeyAction::ALL.iter().enumerate() {
-                let _ = UnregisterHotKey(None, i as i32 + 1);
-            }
-            if !paused {
-                for (i, &action) in HotkeyAction::ALL.iter().enumerate() {
-                    let text = keys.get(action);
-                    let Some((mods, vk)) = kasumi::config::parse_hotkey(text) else { continue };
-                    if RegisterHotKey(None, i as i32 + 1, HOT_KEY_MODIFIERS(mods) | MOD_NOREPEAT, vk).is_err() {
-                        eprintln!("Hotkey {text} ({}) is taken by another program", action.name());
-                    }
+        self.watched.clear();
+        if !paused {
+            for &action in HotkeyAction::ALL.iter() {
+                if let Some((mods, vk)) = kasumi::config::parse_hotkey(keys.get(action)) {
+                    // Held already (typing the combination for something else): it fires on the next press.
+                    self.watched.push((action, mods, vk, true));
                 }
             }
         }
         self.applied = Some((keys.clone(), paused));
     }
 
-    fn action(id: usize) -> Option<HotkeyAction> {
-        HotkeyAction::ALL.get(id.checked_sub(1)?).copied()
+    /// The hotkeys pressed since the last call: the key just went down with exactly the modifiers asked for.
+    fn pressed(&mut self) -> Vec<HotkeyAction> {
+        use kasumi::config::{MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN};
+        use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+        let down = |vk: u32| unsafe { (GetAsyncKeyState(vk as i32) as u16) & 0x8000 != 0 };
+        let have = [(MOD_ALT, 0x12), (MOD_CONTROL, 0x11), (MOD_SHIFT, 0x10), (MOD_WIN, 0x5B)]
+            .iter()
+            .fold(0u32, |m, &(flag, vk)| m | if down(vk) || (vk == 0x5B && down(0x5C)) { flag } else { 0 });
+        let mut out = Vec::new();
+        for (action, mods, vk, was) in self.watched.iter_mut() {
+            let now = have == *mods && down(*vk);
+            if now && !*was {
+                out.push(*action);
+            }
+            *was = now;
+        }
+        out
     }
 }
 
-/// Whether the window in front is Kasumi's settings window (another kasumi.exe process).
-fn settings_in_front() -> bool {
-    let pid = kasumi::collector::foreground_pid();
-    if pid == 0 || pid == std::process::id() {
-        return false;
-    }
-    let own = std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()));
-    match (kasumi::collector::process_name(pid), own) {
-        (Some(name), Some(own)) => name.to_lowercase() == own,
-        _ => false,
+/// Whether the settings window is waiting for a new hotkey (see `settings_ui::RECORDING_EVENT`).
+fn hotkey_being_recorded() -> bool {
+    use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::{OpenEventW, WaitForSingleObject, SYNCHRONIZATION_SYNCHRONIZE};
+    unsafe {
+        match OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, kasumi::settings_ui::RECORDING_EVENT) {
+            Ok(h) => {
+                let set = WaitForSingleObject(h, 0) == WAIT_OBJECT_0;
+                let _ = CloseHandle(h);
+                set
+            }
+            Err(_) => false,
+        }
     }
 }
 
@@ -1820,8 +1802,10 @@ unsafe fn draw_bar(gfx: &Gfx, line: &str, hist: &mut History, cfg: &Config, anch
                     None => continue,
                 },
                 BarGroup::Fps => {
-                    // The frames the game renders: under frame generation the real ones, not the generated.
-                    let fps = match (frame_gen_label(&rec), rec.f("real")) {
+                    // With the frame generation chip showing, the FPS is the frames the game renders (the
+                    // real ones) and the chip has the displayed rate. Without it, the FPS is what is on screen.
+                    let real = cfg.bar_groups().contains(&BarGroup::FrameGen).then(|| rec.f("real")).flatten();
+                    let fps = match (frame_gen_label(&rec), real) {
                         (Some(_), Some(real)) => format!("{real:.0}"),
                         _ => rec.s("fps").unwrap_or("0").into(),
                     };
@@ -1832,7 +1816,7 @@ unsafe fn draw_bar(gfx: &Gfx, line: &str, hist: &mut History, cfg: &Config, anch
                     None => continue,
                 },
                 BarGroup::Frame => {
-                    let mut c = match hist.fresh_hitch() {
+                    let mut c = match hist.fresh_hitch().filter(|_| cfg.bar_frame_hitch) {
                         Some(ms) => chip("FT", format!("{} ms", ms_text(ms)), th().yellow, th().red, 0.0),
                         None => chip("FT", format!("{} ms", rec.f("pms").or(rec.f("ms")).map_or("–".into(), ms_text)), th().yellow, th().fg, 0.0),
                     };
@@ -1914,7 +1898,7 @@ unsafe fn draw_bar(gfx: &Gfx, line: &str, hist: &mut History, cfg: &Config, anch
         hist.bar_fit = (game, Vec::new());
         hist.bar_anim.clear();
     }
-    let setup = format!("{:?} {} {}", cfg.bar_groups(), cfg.bar_vram_system, cfg.bar_ram_system);
+    let setup = format!("{:?} {} {} {}", cfg.bar_groups(), cfg.bar_vram_system, cfg.bar_ram_system, cfg.bar_frame_hitch);
     let resettled = hist.bar_setup != setup;
     hist.bar_setup = setup;
     let dt = hist.bar_anim_at.map_or(1.0, |t| now.duration_since(t).as_secs_f32());
@@ -2837,19 +2821,25 @@ unsafe fn show_tray_menu(hwnd: HWND) {
 fn focus_settings_window(pid: u32) {
     use windows::core::BOOL;
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowThreadProcessId, IsWindowVisible, SetForegroundWindow, ShowWindow, SW_RESTORE,
+        EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
     };
     struct Ctx {
         pid: u32,
         found: Option<HWND>,
     }
+    // The settings window, shown or hidden (closing it only hides it): the process's window titled
+    // "Kasumi".
     unsafe extern "system" fn find(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let ctx = &mut *(lparam.0 as *mut Ctx);
         let mut wpid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut wpid));
-        if wpid == ctx.pid && IsWindowVisible(hwnd).as_bool() {
-            ctx.found = Some(hwnd);
-            return BOOL(0);
+        if wpid == ctx.pid {
+            let mut title = [0u16; 16];
+            let n = GetWindowTextW(hwnd, &mut title).max(0) as usize;
+            if String::from_utf16_lossy(&title[..n.min(16)]) == "Kasumi" {
+                ctx.found = Some(hwnd);
+                return BOOL(0);
+            }
         }
         BOOL(1)
     }
@@ -2857,6 +2847,9 @@ fn focus_settings_window(pid: u32) {
     unsafe {
         let _ = EnumWindows(Some(find), LPARAM(&mut ctx as *mut Ctx as isize));
         if let Some(hwnd) = ctx.found {
+            if !IsWindowVisible(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+            }
             let _ = ShowWindow(hwnd, SW_RESTORE);
             let _ = SetForegroundWindow(hwnd);
         }
@@ -2877,13 +2870,13 @@ fn open_or_focus_settings(settings: &mut Option<SettingsProcess>) {
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     use windows::Win32::UI::WindowsAndMessaging::{
-        WM_COMMAND, WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_RBUTTONUP,
+        WM_COMMAND, WM_CONTEXTMENU, WM_LBUTTONUP, WM_RBUTTONUP,
     };
     match msg {
         WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
         WM_TRAY => {
             match (lparam.0 & 0xFFFF) as u32 {
-                WM_LBUTTONDBLCLK => TRAY_SETTINGS.store(true, Ordering::Relaxed),
+                WM_LBUTTONUP => TRAY_SETTINGS.store(true, Ordering::Relaxed),
                 WM_RBUTTONUP | WM_CONTEXTMENU => show_tray_menu(hwnd),
                 _ => {}
             }
@@ -2952,8 +2945,78 @@ fn single_instance() -> Option<bool> {
     }
 }
 
+
 fn is_elevated() -> bool {
-    kasumi::service::is_elevated()
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut len = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut elevation as *mut _ as *mut core::ffi::c_void),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        ok && elevation.TokenIsElevated != 0
+    }
+}
+
+/// Whether another Kasumi already holds the single-instance mutex (see `single_instance`), without
+/// taking it: a copy started without administrator rights checks this before it asks for them.
+fn already_running() -> bool {
+    use windows::core::w;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
+    unsafe {
+        match OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, w!("Local\\Kasumi.Overlay.Single")) {
+            Ok(h) => {
+                let _ = CloseHandle(h);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+}
+
+/// Kasumi 0.1 could install a background service, which is gone: Kasumi runs as administrator itself.
+/// Removes one left behind (and its copy in Program Files), once, if it is there.
+fn remove_old_service() {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let sc = |args: &[&str]| Command::new("sc.exe").args(args).creation_flags(CREATE_NO_WINDOW).output().ok();
+    if !sc(&["query", "Kasumi"]).is_some_and(|o| o.status.success()) {
+        return;
+    }
+    let _ = sc(&["stop", "Kasumi"]);
+    let _ = sc(&["delete", "Kasumi"]);
+    // Program Files comes from the known folder, not the environment, which any program running as
+    // the user can change.
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+    let dir = unsafe {
+        let Ok(path) = SHGetKnownFolderPath(&FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, None) else { return };
+        let dir = path.to_string();
+        CoTaskMemFree(Some(path.0 as *const _));
+        let Ok(dir) = dir else { return };
+        dir
+    };
+    // The service stops a moment after the stop request; the copy is locked until then.
+    for _ in 0..20 {
+        if std::fs::remove_file(std::path::Path::new(&dir).join("Kasumi").join("kasumi-service.exe")).is_ok() {
+            let _ = std::fs::remove_dir(std::path::Path::new(&dir).join("Kasumi"));
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
 }
 
 /// Gives `--frametest` somewhere to print: the terminal it was started from, or its own console
@@ -3009,14 +3072,17 @@ unsafe fn note_live(rec: &Record, game_win: Option<HWND>, live: &mut kasumi::sta
                 Some(e) => e.to_string(),
                 None => format!("{process}.exe"),
             };
-            // The window's title reads better than the process ("Wuthering Waves", not
+            // The window's title reads better than the product name or process ("Wuthering Waves", not
             // "Client-Win64-Shipping"); the process name when the window has none.
             let title = game_win.map(|w| {
                 let mut buf = [0u16; 256];
                 let n = windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(w, &mut buf);
                 String::from_utf16_lossy(&buf[..n.max(0) as usize]).trim().to_string()
             });
-            let name = title.filter(|t| !t.is_empty()).unwrap_or(process);
+            let name = match title.filter(|t| !t.is_empty()) {
+                Some(t) => t,
+                None => kasumi::status::display_name(&path, &process),
+            };
             let size = game_win.and_then(|w| {
                 let mut r = windows::Win32::Foundation::RECT::default();
                 windows::Win32::UI::WindowsAndMessaging::GetClientRect(w, &mut r).ok()?;

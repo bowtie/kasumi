@@ -1,4 +1,4 @@
-//! A quit signal for running copies of Kasumi, so `kasumi.exe --quit` (or a build script) can close
+//! A quit signal for running copies of Kasumi, so `Kasumi.exe --quit` (or a build script) can close
 //! them even when they run as admin and the caller does not: Windows will not let a normal process
 //! end an elevated one, but it may set an event whose security lets signed-in users set it.
 
