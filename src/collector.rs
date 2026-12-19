@@ -1430,12 +1430,13 @@ impl Stats {
         let gpu_idle = frame_ms > 0.0 && self.gpu_ms < frame_ms * 0.75;
         // With vsync on (a sync interval of 1 or more) an idle GPU is the display's pacing: say so.
         let vsync = self.sync_interval.is_some_and(|i| i > 0) && !self.allow_tearing;
-        // Frame generation takes the frame rate out of any cap's hands: the real frames land on a round
-        // number by chance (72 of 144), and a CPU-bound game must not read as limited.
+        // With frame generation the rate a limiter holds is the presented one (an external limiter such as
+        // RTSS caps what is presented), while the real frames land on round numbers by chance (72 of 144).
         let framegen = self.frame_gen_ratio().is_some_and(|r| r > 1.05);
+        let pace_ms = if framegen && self.present_avg_ms > 0.0 { self.present_avg_ms } else { frame_ms };
         Some(if gpu_idle && vsync {
             "vsync"
-        } else if gpu_idle && !framegen && (cpu < frame_ms * 0.75 || (on_common_cap(1000.0 / frame_ms) && self.pinned())) {
+        } else if gpu_idle && (cpu < frame_ms * 0.75 || (on_common_cap(1000.0 / pace_ms) && self.pinned())) {
             "frame cap"
         } else if self.gpu_ms > cpu * 1.15 {
             "GPU bound"
@@ -1485,7 +1486,8 @@ impl Stats {
             Some("frame cap") if self.pinned() => {}
             _ => return None,
         }
-        let fps = match self.real_fps {
+        let framegen = self.frame_gen_ratio().is_some_and(|r| r > 1.05);
+        let fps = match self.real_fps.filter(|_| !framegen) {
             Some(real) if real > 0 => real as f64,
             _ if self.present_avg_ms > 0.0 => 1000.0 / self.present_avg_ms,
             _ => return None,
@@ -2369,6 +2371,16 @@ mod tests {
         st.real_fps = Some(72);
         assert_eq!(st.verdict(), Some("CPU bound"));
         assert_eq!(st.cap_fps(), None);
+    }
+
+    #[test]
+    fn an_external_limiter_on_presented_frames_is_a_cap_with_frame_generation() {
+        // RTSS at 60 over DLSS frame generation: 30 real frames, 60 presented in an even 16.7 ms rhythm.
+        let mut st = stats(16.67, 10.4, 33.2);
+        st.real_fps = Some(30);
+        st.present_gaps_ms = (0..60).map(|i| 16.67 + if i % 2 == 0 { 0.1 } else { -0.1 }).collect();
+        assert_eq!(st.verdict(), Some("frame cap"));
+        assert_eq!(st.cap_fps(), Some(60.0));
     }
 
     #[test]
