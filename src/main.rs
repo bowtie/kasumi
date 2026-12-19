@@ -39,12 +39,12 @@ use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
 };
 use windows::Win32::Graphics::DirectWrite::*;
-use windows::Win32::Graphics::Dxgi::Common::{
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, 
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, IDXGIDevice, IDXGIFactory2, IDXGISurface, IDXGISwapChain1,
-    DXGI_CREATE_FACTORY_FLAGS, DXGI_PRESENT, DXGI_SWAP_CHAIN_DESC1,
+    DXGI_CREATE_FACTORY_FLAGS, DXGI_PRESENT, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_CHAIN_DESC1,
     DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -454,6 +454,32 @@ impl Surface {
         Ok(Surface { hwnd, gfx, w, h, shown: false, last_pos: None })
     }
 
+    /// Gives the window and its swap chain a new size (physical pixels). A window as big as the widest
+    /// panel was cleared, drawn and composed in full every refresh even for a small Bar.
+    unsafe fn resize(&mut self, w: u32, h: u32, scale: f32) -> Result<()> {
+        if (w, h) == (self.w, self.h) {
+            return Ok(());
+        }
+        let g = &self.gfx;
+        // The swap chain's buffer can't be resized while the device context still draws to it.
+        g.dc.SetTarget(None::<&ID2D1Image>);
+        g.swapchain.ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))?;
+        let surface: IDXGISurface = g.swapchain.GetBuffer(0)?;
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+            dpiX: 96.0 * scale,
+            dpiY: 96.0 * scale,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+            ..Default::default()
+        };
+        let bitmap = g.dc.CreateBitmapFromDxgiSurface(&surface, Some(&props))?;
+        g.dc.SetTarget(&bitmap);
+        (self.w, self.h) = (w, h);
+        // The window follows at the next placement.
+        self.last_pos = None;
+        Ok(())
+    }
+
     unsafe fn set_shown(&mut self, shown: bool) {
         if shown != self.shown {
             self.shown = shown;
@@ -674,6 +700,8 @@ unsafe fn run(text: &Mutex<String>, settings: &mut Option<SettingsProcess>) -> R
                 // On a screen narrower than that (a high scale on a small display) only what fits shows.
                 pw = bar_view_width(work, scale);
             }
+            // The window is just the panel plus a margin for the text shadows at its edges.
+            panel.resize(((pw + 8.0) * scale).round() as u32, ((ph + 8.0) * scale).round() as u32, scale)?;
             let pos = cfg.panel_position(work, (pw * scale).round() as i32, (ph * scale).round() as i32, scale);
             panel.place(pos, new_record, game_win);
             // Redraw every tick, not only on new records, so the frame graph scrolls with the clock.
