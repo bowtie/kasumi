@@ -853,7 +853,7 @@ impl State {
                 let multi = get!(parser, Vec<u8>, "PlaneAddress").is_some_and(|a| {
                     a.chunks_exact(8).take(planes).skip(1).any(|c| u64::from_ne_bytes(c.try_into().unwrap()) != 0)
                 });
-                if id == HSYNC_DPC_MPO {
+                if cfg!(debug_assertions) && id == HSYNC_DPC_MPO {
                     self.last_hsync = format!("count {count}, raw {:02x?}", &raw[..raw.len().min(32)]);
                 }
                 for chunk in raw.chunks_exact(8).take(count) {
@@ -1477,6 +1477,9 @@ pub struct Collector {
     _images: Option<KernelTrace>,
     /// Events Windows has thrown away (session buffers full), and when that count last grew.
     lost: Mutex<(u64, Option<std::time::Instant>)>,
+    /// When the loss count was last asked for, and when the state was last cleaned up: both are
+    /// slow enough (a system call, ten maps) to do about once a second, not on every 33 ms tick.
+    checked: Mutex<(Option<std::time::Instant>, Option<std::time::Instant>)>,
 }
 
 impl Collector {
@@ -1498,6 +1501,19 @@ impl Collector {
                     return;
                 }
                 let ts = rec.raw_timestamp();
+                // Read the event's own fields before taking the lock: the schema lookup is slow, and
+                // every other event waits behind the lock.
+                let sync = if start && runtime == "DXGI" {
+                    schemas.event_schema(rec).ok().and_then(|schema| {
+                        let parser = Parser::create(rec, &schema);
+                        let interval = get!(parser, u32, "SyncInterval")?;
+                        let tearing = get!(parser, u32, "Flags").is_some_and(|f| f & DXGI_PRESENT_ALLOW_TEARING != 0);
+                        Some((interval, tearing))
+                    })
+                } else {
+                    None
+                };
+                let stack = if start { present_stack(rec) } else { None };
                 let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
                 s.now = s.now.max(ts);
                 s.events += 1;
@@ -1511,19 +1527,13 @@ impl Collector {
                 }
                 s.new_present(pid, rec.thread_id(), ts);
                 s.runtime_present(pid, ts, runtime);
-                if runtime == "DXGI" {
-                    if let Ok(schema) = schemas.event_schema(rec) {
-                        let parser = Parser::create(rec, &schema);
-                        if let Some(interval) = get!(parser, u32, "SyncInterval") {
-                            let tearing = get!(parser, u32, "Flags").is_some_and(|f| f & DXGI_PRESENT_ALLOW_TEARING != 0);
-                            s.procs.entry(pid).or_default().sync = Some((interval, tearing));
-                        }
-                    }
+                if let Some(sync) = sync {
+                    s.procs.entry(pid).or_default().sync = Some(sync);
                 }
                 let p = s.procs.entry(pid).or_default();
                 p.present_tids.push_back((ts, rec.thread_id()));
                 trim_pairs(&mut p.present_tids, ts);
-                if let Some(stack) = present_stack(rec) {
+                if let Some(stack) = stack {
                     p.present_stacks.push_back((ts, stack));
                     trim_pairs(&mut p.present_stacks, ts);
                     while p.present_stacks.len() > 32 {
@@ -1598,10 +1608,13 @@ impl Collector {
                 Provider::by_guid(DXGI)
                     // Call stacks show which frame generation library presents (see `present_stack`).
                     .trace_flags(TraceFlags::EVENT_ENABLE_PROPERTY_STACK_TRACE)
+                    // Only the present events are wanted (and so only they get a stack walk, inside
+                    // every game and browser on the system).
+                    .add_filter(EventFilter::ByEventIds(vec![DXGI_PRESENT_START, DXGI_PRESENT_STOP, DXGI_PRESENT_MPO_START, DXGI_PRESENT_MPO_STOP]))
                     .add_callback(present(state.clone(), &[DXGI_PRESENT_START, DXGI_PRESENT_MPO_START], &[DXGI_PRESENT_STOP, DXGI_PRESENT_MPO_STOP], "DXGI"))
                     .build(),
             )
-            .enable(Provider::by_guid(D3D9).add_callback(present(state.clone(), &[D3D9_PRESENT_START], &[D3D9_PRESENT_STOP], "D3D9")).build())
+            .enable(Provider::by_guid(D3D9).add_filter(EventFilter::ByEventIds(vec![D3D9_PRESENT_START, D3D9_PRESENT_STOP])).add_callback(present(state.clone(), &[D3D9_PRESENT_START], &[D3D9_PRESENT_STOP], "D3D9")).build())
             .enable(Provider::by_guid(PCL).add_callback(pcl).build())
             .enable(
                 Provider::by_guid(DXGK)
@@ -1646,14 +1659,27 @@ impl Collector {
         // loaded before the start come in its rundown. Optional: another tool may hold the trace.
         let images = start_image_trace(session, state.clone());
         startup_log("collector", if images.is_some() { "image load trace started" } else { "image load trace unavailable" });
-        Ok((Collector { state, session: session.to_string(), _trace: trace, _images: images, lost: Mutex::new((0, None)) }, warning))
+        Ok((Collector { state, session: session.to_string(), _trace: trace, _images: images, lost: Mutex::new((0, None)), checked: Mutex::new((None, None)) }, warning))
     }
 
     /// Statistics for one process over the last second, or None if it has sent no frame events.
     pub fn stats(&self, pid: u32) -> Option<Stats> {
-        let lost_recently = self.lost_recently();
+        let (ask_lost, clean) = {
+            let mut c = self.checked.lock().unwrap_or_else(|e| e.into_inner());
+            let due = |t: &mut Option<std::time::Instant>| {
+                let due = t.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(1));
+                if due {
+                    *t = Some(std::time::Instant::now());
+                }
+                due
+            };
+            (due(&mut c.0), due(&mut c.1))
+        };
+        let lost_recently = self.lost_recently(ask_lost);
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        s.cleanup();
+        if clean {
+            s.cleanup();
+        }
         let mut st = s.stats(pid)?;
         // While Windows is throwing events away, flip events go missing and frames look undisplayed:
         // no dropped-frame count then, rather than a wrong one.
@@ -1664,10 +1690,10 @@ impl Collector {
     }
 
     /// Whether the session lost events in the last 2 s (logged when it happens).
-    fn lost_recently(&self) -> bool {
-        let Some(now_lost) = self.query().ok().map(|p| p.EventsLost as u64 + p.RealTimeBuffersLost as u64) else { return false };
+    fn lost_recently(&self, ask: bool) -> bool {
         let mut lost = self.lost.lock().unwrap_or_else(|e| e.into_inner());
-        if now_lost > lost.0 {
+        let now_lost = if ask { self.query().ok().map(|p| p.EventsLost as u64 + p.RealTimeBuffersLost as u64) } else { None };
+        if let Some(now_lost) = now_lost.filter(|&n| n > lost.0) {
             startup_log("collector", &format!("events lost: {} (Windows' session buffers were full)", now_lost - lost.0));
             *lost = (now_lost, Some(std::time::Instant::now()));
         }
@@ -1866,14 +1892,23 @@ impl State {
             },
             // GPU busy per frame: the busy runs that end between one present and the next, summed, so a
             // frame's work is never split by a time slice.
-            gpu: recent
-                .windows(2)
-                .map(|w| {
-                    let busy: i64 = p.gpu_busy.iter().filter(|&&(end, _)| end > w[0] && end <= w[1]).map(|&(_, d)| d).sum();
-                    (w[1], busy as f64 / TICKS_PER_MS)
-                })
-                .filter(|&(_, ms)| ms > 0.0)
-                .collect(),
+            gpu: {
+                // Busy time between two presents: the busy intervals sorted by end with running totals,
+                // so each pair costs two searches, not a pass over the whole queue.
+                let mut busy: Vec<(i64, i64)> = p.gpu_busy.iter().copied().collect();
+                busy.sort_unstable_by_key(|b| b.0);
+                let mut total = 0i64;
+                let prefix: Vec<i64> = busy.iter().map(|b| { total += b.1; total }).collect();
+                let upto = |t: i64| match busy.partition_point(|b| b.0 <= t) {
+                    0 => 0,
+                    n => prefix[n - 1],
+                };
+                recent
+                    .windows(2)
+                    .map(|w| (w[1], (upto(w[1]) - upto(w[0])) as f64 / TICKS_PER_MS))
+                    .filter(|&(_, ms)| ms > 0.0)
+                    .collect()
+            },
         };
         Some(Stats {
             presented_fps: recent.len(),

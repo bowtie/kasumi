@@ -406,7 +406,7 @@ struct Surface {
 
 impl Surface {
     /// `size` is the logical (96-dpi) size.
-    unsafe fn create(instance: HMODULE, title: PCWSTR, size: (f32, f32), scale: f32) -> Result<Self> {
+    unsafe fn create(sh: &Shared, instance: HMODULE, title: PCWSTR, size: (f32, f32), scale: f32) -> Result<Self> {
         let (w, h) = ((size.0 * scale).round() as u32, (size.1 * scale).round() as u32);
         // Layered + transparent: mouse clicks go through to the game. No-activate + tool window: never takes
         // focus and stays off the taskbar. No redirection bitmap: DirectComposition supplies the content.
@@ -425,7 +425,7 @@ impl Surface {
             None,
         )?;
         SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA)?;
-        let gfx = create_graphics(hwnd, w, h, scale)?;
+        let gfx = create_graphics(sh, hwnd, w, h, scale)?;
         Ok(Surface { hwnd, gfx, w, h, shown: false, last_pos: None })
     }
 
@@ -471,7 +471,10 @@ impl Surface {
                 Some(after) => (Some(after), SWP_NOACTIVATE),
                 None => (None, SWP_NOACTIVATE | SWP_NOZORDER),
             };
-            let _ = SetWindowPos(self.hwnd, after, pos.0, pos.1, self.w as i32, self.h as i32, flags);
+            // Neither moved nor in need of a new z-order spot: nothing to tell the window manager.
+            if moved || after.is_some() {
+                let _ = SetWindowPos(self.hwnd, after, pos.0, pos.1, self.w as i32, self.h as i32, flags);
+            }
             self.last_pos = Some(pos);
         }
         moved
@@ -489,11 +492,12 @@ unsafe fn run(text: &Mutex<String>, settings: &mut Option<SettingsProcess>) -> R
         lpszClassName: w!("KasumiWindow"),
         ..Default::default()
     });
-    let mut panel = Surface::create(instance, w!("Kasumi"), (WIDTH, HEIGHT), scale)?;
+    let shared = create_shared()?;
+    let mut panel = Surface::create(&shared, instance, w!("Kasumi"), (WIDTH, HEIGHT), scale)?;
     let hwnd = panel.hwnd;
     kasumi::collector::startup_log("overlay", "panel ready");
-    let mut pacing = Surface::create(instance, w!("Kasumi frame pacing"), PACING_SIZE, scale)?;
-    let mut latency = Surface::create(instance, w!("Kasumi latency"), LATENCY_SIZE, scale)?;
+    let mut pacing = Surface::create(&shared, instance, w!("Kasumi frame pacing"), PACING_SIZE, scale)?;
+    let mut latency = Surface::create(&shared, instance, w!("Kasumi latency"), LATENCY_SIZE, scale)?;
     kasumi::collector::startup_log("overlay", "widgets ready");
 
     let mut cfg = Config::load();
@@ -522,6 +526,7 @@ unsafe fn run(text: &Mutex<String>, settings: &mut Option<SettingsProcess>) -> R
     let mut game_win: Option<HWND> = None;
     let mut hist = History::default();
     let mut last_drawn = String::new();
+    let mut rec_cache = Record::parse("");
     // What the settings window's preview shows: the game followed now and the recent ones. A game
     // left over from the last run is gone.
     let mut live = kasumi::status::Live::load();
@@ -533,8 +538,11 @@ unsafe fn run(text: &Mutex<String>, settings: &mut Option<SettingsProcess>) -> R
     let mut drawn_once = false;
     let quit = kasumi::quit::QuitSignal::listen();
     let mut msg = MSG::default();
+    // Nothing on screen last round: wait for a short while instead of one display refresh at a time.
+    let mut idle = false;
     loop {
         if quit.as_ref().is_some_and(|q| q.requested()) {
+            kasumi::collector::startup_log("overlay", "quit requested, stopping");
             return Ok(());
         }
         // The hotkeys and tray save the config: never with an opacity part way through a fade.
@@ -591,7 +599,9 @@ unsafe fn run(text: &Mutex<String>, settings: &mut Option<SettingsProcess>) -> R
         // One redraw per display refresh, timed by DWM itself: it returns once the desktop has been
         // composed, so the graphs move by the same amount every frame (no sleep-timer jitter). The
         // swap chains present without waiting (sync interval 0), so three widgets cost one wait.
-        if windows::Win32::Graphics::Dwm::DwmFlush().is_err() {
+        if idle {
+            std::thread::sleep(Duration::from_millis(16));
+        } else if windows::Win32::Graphics::Dwm::DwmFlush().is_err() {
             std::thread::sleep(Duration::from_millis(8));
         }
         let dt = opacity_at.elapsed().as_secs_f32();
@@ -600,26 +610,33 @@ unsafe fn run(text: &Mutex<String>, settings: &mut Option<SettingsProcess>) -> R
         if (cfg_file.opacity - cfg.opacity).abs() < 0.002 {
             cfg.opacity = cfg_file.opacity;
         }
-        let lines = text.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        // Copy the record out only when it changed (about 30 times a second, not once per refresh).
         let mut new_record = false;
-        if lines != last_drawn {
-            // A new record (about 30 a second): take in its frames and usage once.
-            new_record = true;
-            let rec = Record::parse(&lines);
-            hist.ingest(&rec);
+        {
+            let current = text.lock().unwrap_or_else(|e| e.into_inner());
+            if *current != last_drawn {
+                last_drawn.clone_from(&current);
+                new_record = true;
+            }
+        }
+        if new_record {
+            // A new record: take in its frames and usage once, and parse it once for all the drawing.
+            rec_cache = Record::parse(&last_drawn);
+            let rec = &rec_cache;
+            hist.ingest(rec);
             game_in_front = rec.s("fg") == Some("1");
             game_win = rec.s("gwin").and_then(|v| v.parse::<isize>().ok()).map(|h| HWND(h as *mut core::ffi::c_void));
             game_mon = rec.s("mon").and_then(|v| {
                 let p: Vec<i32> = v.split(',').filter_map(|n| n.parse().ok()).collect();
                 (p.len() == 4).then(|| (p[0], p[1], p[2], p[3]))
             });
-            last_drawn = lines.clone();
             if live_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
                 live_at = Some(Instant::now());
-                note_live(&rec, game_win, &mut live, &mut exe_cache);
+                note_live(rec, game_win, &mut live, &mut exe_cache);
             }
         }
         let visible = forced || (cfg.enabled && game_in_front);
+        idle = !visible;
         let work = game_mon.unwrap_or_else(primary_work_area);
 
         // The main panel.
@@ -636,10 +653,10 @@ unsafe fn run(text: &Mutex<String>, settings: &mut Option<SettingsProcess>) -> R
             panel.place(pos, new_record, game_win);
             // Redraw every tick, not only on new records, so the frame graph scrolls with the clock.
             match cfg.style {
-                PanelStyle::Card => draw(&panel.gfx, &lines, &mut hist, pw, ph, &cfg)?,
+                PanelStyle::Card => draw(&panel.gfx, &rec_cache, &mut hist, pw, ph, &cfg)?,
                 PanelStyle::Bar => {
                     let anchor = if cfg.bar_notch { 0.5 } else { cfg.bar_x };
-                    draw_bar(&panel.gfx, &lines, &mut hist, &cfg, anchor, pw)?;
+                    draw_bar(&panel.gfx, &rec_cache, &mut hist, &cfg, anchor, pw)?;
                 }
             }
         }
@@ -656,8 +673,8 @@ unsafe fn run(text: &Mutex<String>, settings: &mut Option<SettingsProcess>) -> R
             {
                 let (w, h) = (surface.w as f32 / scale, surface.h as f32 / scale);
                 match kind {
-                    WidgetKind::Pacing => draw_pacing(&surface.gfx, &lines, &mut hist, w, h, &cfg)?,
-                    WidgetKind::Latency => draw_latency(&surface.gfx, &lines, &mut hist, w, h, &cfg)?,
+                    WidgetKind::Pacing => draw_pacing(&surface.gfx, &rec_cache, &mut hist, w, h, &cfg)?,
+                    WidgetKind::Latency => draw_latency(&surface.gfx, &rec_cache, &mut hist, w, h, &cfg)?,
                 }
             }
         }
@@ -790,6 +807,15 @@ struct Gfx {
     dc: ID2D1DeviceContext,
     factory: ID2D1Factory,
     dw: IDWriteFactory,
+    /// Brushes made once and recoloured per draw call, instead of a new COM object each time.
+    brush: ID2D1SolidColorBrush,
+    shadow: ID2D1SolidColorBrush,
+    outline: ID2D1SolidColorBrush,
+    /// Text layouts by format and string: shaped once, drawn for every shadow pass and every frame.
+    layouts: std::cell::RefCell<HashMap<usize, HashMap<String, (IDWriteTextLayout, f32)>>>,
+    layout_count: std::cell::Cell<usize>,
+    /// Gradient brushes for the fills under graph lines, by (colour, top, bottom, alpha).
+    fades: std::cell::RefCell<HashMap<(u32, u32, u32, u32), ID2D1Brush>>,
     f_head: IDWriteTextFormat,
     f_big: IDWriteTextFormat,
     f_val: IDWriteTextFormat,
@@ -807,7 +833,19 @@ struct Gfx {
 }
 
 
-unsafe fn create_graphics(hwnd: HWND, w: u32, h: u32, scale: f32) -> Result<Gfx> {
+/// What the overlay's windows share: one Direct3D / Direct2D / DirectComposition / DirectWrite stack and
+/// one set of text formats, so the bundled font is parsed once and not once per window.
+struct Shared {
+    dxgi_device: IDXGIDevice,
+    dxgi_factory: IDXGIFactory2,
+    d2d_device: ID2D1Device,
+    dcomp: IDCompositionDevice,
+    dw: IDWriteFactory,
+    /// Head, big, val, unit, small, text, bar_big, bar.
+    formats: [IDWriteTextFormat; 8],
+}
+
+unsafe fn create_shared() -> Result<Shared> {
     let mut device: Option<ID3D11Device> = None;
     D3D11CreateDevice(
         None,
@@ -828,8 +866,34 @@ unsafe fn create_graphics(hwnd: HWND, w: u32, h: u32, scale: f32) -> Result<Gfx>
             let _ = GPU_NAME.set(short_gpu_name(&String::from_utf16_lossy(&desc.Description[..n])));
         }
     }
-
     let dxgi_factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+    let d2d: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, Some(&D2D1_FACTORY_OPTIONS::default()))?;
+    let d2d_device = d2d.CreateDevice(&dxgi_device)?;
+    let dcomp: IDCompositionDevice = DCompositionCreateDevice(&dxgi_device)?;
+    let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+    // Maple Mono NF comes with the program; the system font of that name is the fallback.
+    let maple = kasumi::fonts::maple_mono_collection(&dw);
+    let format = |size: f32, weight: DWRITE_FONT_WEIGHT| -> Result<IDWriteTextFormat> {
+        let f = dw.CreateTextFormat(w!("Maple Mono NF"), maple.as_ref(), weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("en-us"))?;
+        f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
+        f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+        f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+        Ok(f)
+    };
+    let formats = [
+        format(17.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
+        format(46.0, DWRITE_FONT_WEIGHT_BOLD)?,
+        format(17.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
+        format(12.0, DWRITE_FONT_WEIGHT_MEDIUM)?,
+        format(12.0, DWRITE_FONT_WEIGHT_MEDIUM)?,
+        format(13.0, DWRITE_FONT_WEIGHT_MEDIUM)?,
+        format(20.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
+        format(14.0, DWRITE_FONT_WEIGHT_MEDIUM)?,
+    ];
+    Ok(Shared { dxgi_device, dxgi_factory, d2d_device, dcomp, dw, formats })
+}
+
+unsafe fn create_graphics(sh: &Shared, hwnd: HWND, w: u32, h: u32, scale: f32) -> Result<Gfx> {
     let desc = DXGI_SWAP_CHAIN_DESC1 {
         Width: w,
         Height: h,
@@ -841,11 +905,8 @@ unsafe fn create_graphics(hwnd: HWND, w: u32, h: u32, scale: f32) -> Result<Gfx>
         AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
         ..Default::default()
     };
-    let swapchain = dxgi_factory.CreateSwapChainForComposition(&dxgi_device, &desc, None)?;
-
-    kasumi::collector::startup_log("overlay", "  swap chain created");
-    let d2d: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, Some(&D2D1_FACTORY_OPTIONS::default()))?;
-    let dc = d2d.CreateDevice(&dxgi_device)?.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
+    let swapchain = sh.dxgi_factory.CreateSwapChainForComposition(&sh.dxgi_device, &desc, None)?;
+    let dc = sh.d2d_device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
     let surface: IDXGISurface = swapchain.GetBuffer(0)?;
     let props = D2D1_BITMAP_PROPERTIES1 {
         pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
@@ -859,41 +920,35 @@ unsafe fn create_graphics(hwnd: HWND, w: u32, h: u32, scale: f32) -> Result<Gfx>
     dc.SetDpi(96.0 * scale, 96.0 * scale);
     // Grayscale text antialiasing: ClearType needs an opaque background, the panel is translucent.
     dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-
-    kasumi::collector::startup_log("overlay", "  Direct2D ready");
-    let dcomp: IDCompositionDevice = DCompositionCreateDevice(&dxgi_device)?;
-    let target = dcomp.CreateTargetForHwnd(hwnd, true)?;
-    let visual = dcomp.CreateVisual()?;
+    let target = sh.dcomp.CreateTargetForHwnd(hwnd, true)?;
+    let visual = sh.dcomp.CreateVisual()?;
     visual.SetContent(&swapchain)?;
     target.SetRoot(&visual)?;
-    dcomp.Commit()?;
+    sh.dcomp.Commit()?;
+    kasumi::collector::startup_log("overlay", "  surface ready");
 
-    kasumi::collector::startup_log("overlay", "  composition ready");
-    let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-    // Maple Mono NF comes with the program; the system font of that name is the fallback.
-    let maple = kasumi::fonts::maple_mono_collection(&dw);
-    let format = |size: f32, weight: DWRITE_FONT_WEIGHT, align: DWRITE_TEXT_ALIGNMENT| -> Result<IDWriteTextFormat> {
-        let f = dw.CreateTextFormat(w!("Maple Mono NF"), maple.as_ref(), weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("en-us"))?;
-        f.SetTextAlignment(align)?;
-        f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-        f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
-        Ok(f)
-    };
-    let lead = DWRITE_TEXT_ALIGNMENT_LEADING;
+    let solid = || dc.CreateSolidColorBrush(&rgb(0, 1.0), None);
+    let f = &sh.formats;
     Ok(Gfx {
         swapchain,
         factory: dc.GetFactory()?,
+        brush: solid()?,
+        shadow: solid()?,
+        outline: solid()?,
+        layouts: Default::default(),
+        layout_count: Default::default(),
+        fades: Default::default(),
         dc,
-        f_head: format(17.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, lead)?,
-        f_big: format(46.0, DWRITE_FONT_WEIGHT_BOLD, lead)?,
-        f_val: format(17.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, lead)?,
-        f_unit: format(12.0, DWRITE_FONT_WEIGHT_MEDIUM, lead)?,
-        f_small: format(12.0, DWRITE_FONT_WEIGHT_MEDIUM, lead)?,
-        f_text: format(13.0, DWRITE_FONT_WEIGHT_MEDIUM, lead)?,
-        f_bar_big: format(20.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, lead)?,
-        f_bar: format(14.0, DWRITE_FONT_WEIGHT_MEDIUM, lead)?,
-        dw,
-        _dcomp: dcomp,
+        f_head: f[0].clone(),
+        f_big: f[1].clone(),
+        f_val: f[2].clone(),
+        f_unit: f[3].clone(),
+        f_small: f[4].clone(),
+        f_text: f[5].clone(),
+        f_bar_big: f[6].clone(),
+        f_bar: f[7].clone(),
+        dw: sh.dw.clone(),
+        _dcomp: sh.dcomp.clone(),
         _target: target,
         _visual: visual,
     })
@@ -959,14 +1014,14 @@ fn lows_color(low: f32, avg: f32, strict: bool) -> u32 {
 }
 
 /// The fields of one collector record (see src/bin/collector.rs).
-struct Record<'a>(HashMap<&'a str, &'a str>);
+struct Record(HashMap<String, String>);
 
-impl<'a> Record<'a> {
-    fn parse(line: &'a str) -> Self {
-        Record(line.split('\u{1f}').filter_map(|f| f.split_once('=')).collect())
+impl Record {
+    fn parse(line: &str) -> Self {
+        Record(line.split('\u{1f}').filter_map(|f| f.split_once('=')).map(|(k, v)| (k.to_string(), v.to_string())).collect())
     }
-    fn s(&self, k: &str) -> Option<&'a str> {
-        self.0.get(k).copied().filter(|v| !v.is_empty())
+    fn s(&self, k: &str) -> Option<&str> {
+        self.0.get(k).map(String::as_str).filter(|v| !v.is_empty())
     }
     fn f(&self, k: &str) -> Option<f32> {
         self.s(k)?.parse().ok()
@@ -1016,6 +1071,8 @@ struct History {
     hitches: VecDeque<(i64, f32)>,
     /// End time of the newest frame already checked for a hitch.
     hitch_seen: i64,
+    /// The ring's figures for the frames and cutoffs they were last worked out for.
+    lows_cache: std::cell::Cell<Option<(usize, i64, [f32; 2], RingStats)>>,
 }
 
 /// The frames Special K's statistics cover: a ring of the last 1000.
@@ -1080,7 +1137,15 @@ fn now_ticks() -> i64 {
 impl History {
     /// The ring's figures for the given cutoffs (percent of frames).
     fn lows(&self, pct: [f32; 2]) -> RingStats {
-        ring_stats(&self.window, pct)
+        let key = (self.window.len(), self.window.back().map_or(0, |f| f.0));
+        if let Some((n, t, p, stats)) = self.lows_cache.get() {
+            if (n, t) == key && p == pct {
+                return stats;
+            }
+        }
+        let stats = ring_stats(&self.window, pct);
+        self.lows_cache.set(Some((key.0, key.1, pct, stats)));
+        stats
     }
 
     /// Takes in a new record: frame timeline, data lag, and (every 100 ms) the usage samples.
@@ -1201,28 +1266,50 @@ struct Painter<'a> {
     shadow: ID2D1SolidColorBrush,
 }
 
-impl Painter<'_> {
+impl<'a> Painter<'a> {
+    fn new(gfx: &'a Gfx, opacity: f32) -> Self {
+        unsafe { gfx.shadow.SetColor(&rgb(0x000000, shadow_alpha(opacity))) };
+        Painter { gfx, shadow: gfx.shadow.clone() }
+    }
     unsafe fn brush(&self, hex: u32, a: f32) -> Result<ID2D1SolidColorBrush> {
-        self.gfx.dc.CreateSolidColorBrush(&rgb(hex, a), None)
+        // One brush per window, recoloured: used and finished with before the next call.
+        self.gfx.brush.SetColor(&rgb(hex, a));
+        Ok(self.gfx.brush.clone())
+    }
+    /// The shaped text and its width, from the cache when this string was drawn before. The layout is
+    /// 40 px high so the text centres on the same line as drawing into a 40 px rectangle did.
+    unsafe fn layout(&self, s: &str, format: &IDWriteTextFormat) -> Result<(IDWriteTextLayout, f32)> {
+        let g = self.gfx;
+        let key = format.as_raw() as usize;
+        if let Some(hit) = g.layouts.borrow().get(&key).and_then(|m| m.get(s)) {
+            return Ok(hit.clone());
+        }
+        let s16: Vec<u16> = s.encode_utf16().collect();
+        let layout = g.dw.CreateTextLayout(&s16, format, 2000.0, 40.0)?;
+        let mut m = DWRITE_TEXT_METRICS::default();
+        layout.GetMetrics(&mut m)?;
+        let made = (layout, m.widthIncludingTrailingWhitespace);
+        // Numbers change all the time: start over rather than grow without end.
+        if g.layout_count.get() >= 1500 {
+            g.layouts.borrow_mut().clear();
+            g.layout_count.set(0);
+        }
+        g.layouts.borrow_mut().entry(key).or_default().insert(s.to_string(), made.clone());
+        g.layout_count.set(g.layout_count.get() + 1);
+        Ok(made)
     }
     /// Text with a dark outline, left edge at `x`, vertically centred on `cy`. Returns the right edge.
     unsafe fn text(&self, s: &str, format: &IDWriteTextFormat, x: f32, cy: f32, hex: u32) -> Result<f32> {
-        let s16: Vec<u16> = s.encode_utf16().collect();
-        let w = self.width(s, format)?;
-        let r = |dx: f32, dy: f32| rect(x + dx, cy - 20.0 + dy, x + w + 4.0 + dx, cy + 20.0 + dy);
+        let (layout, w) = self.layout(s, format)?;
         let dc = &self.gfx.dc;
         for (dx, dy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0), (0.0, 1.5)] {
-            dc.DrawText(&s16, format, &r(dx, dy), &self.shadow, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+            dc.DrawTextLayout(pt(x + dx, cy - 20.0 + dy), &layout, &self.shadow, D2D1_DRAW_TEXT_OPTIONS_NONE);
         }
-        dc.DrawText(&s16, format, &r(0.0, 0.0), &self.brush(hex, 1.0)?, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+        dc.DrawTextLayout(pt(x, cy - 20.0), &layout, &self.brush(hex, 1.0)?, D2D1_DRAW_TEXT_OPTIONS_NONE);
         Ok(x + w)
     }
     unsafe fn width(&self, s: &str, format: &IDWriteTextFormat) -> Result<f32> {
-        let s: Vec<u16> = s.encode_utf16().collect();
-        let layout = self.gfx.dw.CreateTextLayout(&s, format, 2000.0, 100.0)?;
-        let mut m = DWRITE_TEXT_METRICS::default();
-        layout.GetMetrics(&mut m)?;
-        Ok(m.widthIncludingTrailingWhitespace)
+        Ok(self.layout(s, format)?.1)
     }
     /// A value in the value font followed by a smaller unit, ending at `right`.
     unsafe fn value_unit(&self, value: &str, unit: &str, right: f32, cy: f32, hex: u32) -> Result<()> {
@@ -1312,6 +1399,10 @@ impl Painter<'_> {
     /// A vertical gradient of `hex`: `alpha` at `top`, fading to almost nothing at `bottom`, for the
     /// fills under graph lines.
     unsafe fn fade(&self, hex: u32, top: f32, bottom: f32, alpha: f32) -> Result<ID2D1Brush> {
+        let key = (hex, top.to_bits(), bottom.to_bits(), alpha.to_bits());
+        if let Some(b) = self.gfx.fades.borrow().get(&key) {
+            return Ok(b.clone());
+        }
         let stops = [
             D2D1_GRADIENT_STOP { position: 0.0, color: rgb(hex, alpha) },
             D2D1_GRADIENT_STOP { position: 1.0, color: rgb(hex, alpha * 0.06) },
@@ -1325,7 +1416,13 @@ impl Painter<'_> {
             D2D1_COLOR_INTERPOLATION_MODE_STRAIGHT,
         )?;
         let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: pt(0.0, top), endPoint: pt(0.0, bottom) };
-        Ok(self.gfx.dc.CreateLinearGradientBrush(&props, None, &coll)?.cast()?)
+        let brush: ID2D1Brush = self.gfx.dc.CreateLinearGradientBrush(&props, None, &coll)?.cast()?;
+        let mut fades = self.gfx.fades.borrow_mut();
+        if fades.len() >= 64 {
+            fades.clear();
+        }
+        fades.insert(key, brush.clone());
+        Ok(brush)
     }
     /// Straight segments through `pts`, no fill.
     unsafe fn polyline(&self, pts: &[Vector2], hex: u32, alpha: f32, width: f32) -> Result<()> {
@@ -1351,16 +1448,15 @@ impl Painter<'_> {
     /// dark outline so it reads on any fill, but a hard one: one pixel each way, all on whole pixels
     /// (the half-pixel drop of `text`'s shadow is what made bar labels look soft).
     unsafe fn label(&self, s: &str, format: &IDWriteTextFormat, x: f32, cy: f32, hex: u32) -> Result<f32> {
-        let s16: Vec<u16> = s.encode_utf16().collect();
-        let w = self.width(s, format)?;
+        let (layout, w) = self.layout(s, format)?;
         let (x, cy) = (x.round(), cy.round());
-        let r = |dx: f32, dy: f32| rect(x + dx, cy - 20.0 + dy, x + w + 4.0 + dx, cy + 20.0 + dy);
         let dc = &self.gfx.dc;
-        let outline = self.brush(0x000000, 0.55)?;
+        let outline = &self.gfx.outline;
+        outline.SetColor(&rgb(0x000000, 0.55));
         for (dx, dy) in [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)] {
-            dc.DrawText(&s16, format, &r(dx, dy), &outline, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+            dc.DrawTextLayout(pt(x + dx, cy - 20.0 + dy), &layout, outline, D2D1_DRAW_TEXT_OPTIONS_NONE);
         }
-        dc.DrawText(&s16, format, &r(0.0, 0.0), &self.brush(hex, 1.0)?, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+        dc.DrawTextLayout(pt(x, cy - 20.0), &layout, &self.brush(hex, 1.0)?, D2D1_DRAW_TEXT_OPTIONS_NONE);
         Ok(x + w)
     }
     unsafe fn label_right(&self, s: &str, format: &IDWriteTextFormat, right: f32, cy: f32, hex: u32) -> Result<f32> {
@@ -1383,9 +1479,8 @@ const PAD: f32 = 14.0;
 const COLS: [f32; 4] = [118.0, 202.0, 266.0, 330.0];
 const SPARK: (f32, f32) = (342.0, 406.0);
 
-unsafe fn draw(gfx: &Gfx, line: &str, hist: &mut History, w: f32, _h: f32, cfg: &Config) -> Result<()> {
-    let rec = Record::parse(line);
-    let p = Painter { gfx, shadow: gfx.dc.CreateSolidColorBrush(&rgb(0x000000, shadow_alpha(cfg.opacity)), None)? };
+unsafe fn draw(gfx: &Gfx, rec: &Record, hist: &mut History, w: f32, _h: f32, cfg: &Config) -> Result<()> {
+    let p = Painter::new(gfx, cfg.opacity);
     let g = gfx;
     let dc = &gfx.dc;
 
@@ -1724,9 +1819,8 @@ fn bar_view_width(work: (i32, i32, i32, i32), scale: f32) -> f32 {
 /// label.
 /// Draws the Bar into the panel's surface, `anchor` (0 left, 1 right) of the way along its first `view_w` (96-dpi units), and returns
 /// its width.
-unsafe fn draw_bar(gfx: &Gfx, line: &str, hist: &mut History, cfg: &Config, anchor: f32, view_w: f32) -> Result<f32> {
-    let rec = Record::parse(line);
-    let p = Painter { gfx, shadow: gfx.dc.CreateSolidColorBrush(&rgb(0x000000, shadow_alpha(cfg.opacity)), None)? };
+unsafe fn draw_bar(gfx: &Gfx, rec: &Record, hist: &mut History, cfg: &Config, anchor: f32, view_w: f32) -> Result<f32> {
+    let p = Painter::new(gfx, cfg.opacity);
     let g = gfx;
     let h = BAR_HEIGHT;
     // A notch has no visible edge against the screen, so its content sits a pixel away from it to
@@ -2294,9 +2388,8 @@ unsafe fn cell(p: &Painter, x0: f32, cw: f32, cy: f32, name: &str, name_color: u
 /// reaches twice the target), GPU and CPU gauges, the average frame time against its target, the
 /// variation (largest minus smallest frame time, and in frames), the lows as bars against the
 /// average, and the presentation figures.
-unsafe fn draw_pacing(gfx: &Gfx, line: &str, hist: &mut History, w: f32, h: f32, cfg: &Config) -> Result<()> {
-    let rec = Record::parse(line);
-    let p = Painter { gfx, shadow: gfx.dc.CreateSolidColorBrush(&rgb(0x000000, shadow_alpha(cfg.opacity)), None)? };
+unsafe fn draw_pacing(gfx: &Gfx, rec: &Record, hist: &mut History, w: f32, h: f32, cfg: &Config) -> Result<()> {
+    let p = Painter::new(gfx, cfg.opacity);
     let g = gfx;
     gfx.dc.BeginDraw();
     gfx.dc.Clear(Some(&rgb(0, 0.0)));
@@ -2503,9 +2596,8 @@ unsafe fn chip(p: &Painter, x: f32, cy: f32, name: &str, value: Option<String>, 
 /// to the screen, GPU and CPU busy) across the full width on a scale in ms and fps, with the GPU and
 /// CPU busy levels as bold lines and the verdict on top; under it the stage times in the colours of
 /// the lines, the frame total, input age and frame interval, and a bar of the latency's parts.
-unsafe fn draw_latency(gfx: &Gfx, line: &str, hist: &mut History, w: f32, h: f32, cfg: &Config) -> Result<()> {
-    let rec = Record::parse(line);
-    let p = Painter { gfx, shadow: gfx.dc.CreateSolidColorBrush(&rgb(0x000000, shadow_alpha(cfg.opacity)), None)? };
+unsafe fn draw_latency(gfx: &Gfx, rec: &Record, hist: &mut History, w: f32, h: f32, cfg: &Config) -> Result<()> {
+    let p = Painter::new(gfx, cfg.opacity);
     let g = gfx;
     gfx.dc.BeginDraw();
     gfx.dc.Clear(Some(&rgb(0, 0.0)));

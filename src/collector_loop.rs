@@ -20,7 +20,8 @@
 
 use crate::collector::{foreground_pid, process_name, Collector, Stats};
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const SEP: char = '\u{1f}';
@@ -31,6 +32,23 @@ struct Source(Collector);
 impl Source {
     fn stats(&mut self, pid: u32) -> Result<Option<Stats>, String> {
         Ok(self.0.stats(pid))
+    }
+}
+
+/// The hardware readers, moved to their own thread: they hold raw handles that are only ever used from
+/// that one thread after the move.
+struct HwWorker {
+    nvml: Option<crate::hw::Nvml>,
+    gpu_mem: Option<crate::hw::GpuProcessMemory>,
+    system: crate::hw::System,
+}
+unsafe impl Send for HwWorker {}
+
+/// Stops the hardware thread when the collector loop ends, by whatever way.
+struct HwStop(Arc<AtomicBool>);
+impl Drop for HwStop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
     }
 }
 
@@ -57,10 +75,33 @@ pub fn run(stop: &AtomicBool, on_line: &mut dyn FnMut(&str) -> bool) -> Result<(
     let gpu_mem = crate::hw::GpuProcessMemory::open();
     crate::collector::startup_log("collector", "GPU memory counters ready");
     let mut first_record = true;
-    let mut system = crate::hw::System::default();
+    let system = crate::hw::System::default();
     let mut apis = crate::hw::ApiDetector::default();
-    let mut hw_fields = String::new();
-    let mut hw_read_at: Option<Instant> = None;
+    // Hardware is read on its own thread twice a second (the GPU counters and NVML can take tens of
+    // ms): this loop only picks up the latest fields and says which game to look at.
+    let hw_fields = Arc::new(Mutex::new(String::new()));
+    let hw_pid = Arc::new(AtomicU32::new(0));
+    let hw_stop = HwStop(Arc::new(AtomicBool::new(false)));
+    {
+        let (fields, pid_cell, stop_flag) = (hw_fields.clone(), hw_pid.clone(), hw_stop.0.clone());
+        let worker = HwWorker { nvml, gpu_mem, system };
+        std::thread::spawn(move || {
+            let mut worker = worker; // the whole struct moves, not its fields one by one
+            while !stop_flag.load(Ordering::Relaxed) {
+                let game_pid = Some(pid_cell.load(Ordering::Relaxed)).filter(|&p| p != 0);
+                // The game's own VRAM comes from Windows' GPU counters; NVML's per-process list is
+                // only asked when they have nothing.
+                let game_vram = game_pid.zip(worker.gpu_mem.as_ref()).and_then(|(pid, pm)| pm.read(pid));
+                let mut gpu = worker.nvml.as_ref().map(|n| n.read(if game_vram.is_some() { None } else { game_pid }));
+                if let (Some(g), Some(v)) = (gpu.as_mut(), game_vram) {
+                    g.vram_game_gb = Some(v);
+                }
+                let text = hw_record(gpu, worker.system.read(game_pid));
+                *fields.lock().unwrap_or_else(|e| e.into_inner()) = text;
+                std::thread::sleep(HW_INTERVAL);
+            }
+        });
+    }
     // The game picked in the settings window, if any: then only it is followed. Read once a second.
     let mut pinned = String::new();
     let mut pinned_at: Option<Instant> = None;
@@ -125,20 +166,8 @@ pub fn run(stop: &AtomicBool, on_line: &mut dyn FnMut(&str) -> bool) -> Result<(
         if let Some((l, t, r, b)) = window.and_then(|w| w.area) {
             line += &format!("{SEP}mon={l},{t},{r},{b}");
         }
-        // Hardware twice a second: steadier numbers, and NVML calls are not free.
-        if hw_read_at.is_none_or(|t| t.elapsed() >= HW_INTERVAL) {
-            hw_read_at = Some(Instant::now());
-            let game_pid = game.map(|(pid, _)| pid);
-            let mut gpu = nvml.as_ref().map(|n| n.read(game_pid));
-            // The game's own VRAM from Windows' GPU counters (NVML cannot report it per process here).
-            if let (Some(g), Some(pid), Some(pm)) = (gpu.as_mut(), game_pid, gpu_mem.as_ref()) {
-                if let Some(v) = pm.read(pid) {
-                    g.vram_game_gb = Some(v);
-                }
-            }
-            hw_fields = hw_record(gpu, system.read(game_pid));
-        }
-        line += &hw_fields;
+        hw_pid.store(game.map_or(0, |(pid, _)| pid), Ordering::Relaxed);
+        line += &hw_fields.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(win) = window.and_then(|w| w.handle) {
             line.push(SEP);
             line += &format!("gwin={win}");
