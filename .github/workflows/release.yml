@@ -1,7 +1,9 @@
 # Pushing a tag that starts with v builds the release exe and publishes it on GitHub.
-#   git tag v0.1.0
-#   git push origin v0.1.0
-# A tag with a suffix, like v0.2.0-alpha.1, is published as a pre-release.
+# Versions are just major and minor, like 0.1 and 0.2.
+#   git tag v0.2
+#   git push origin v0.2
+# Cargo.toml says 0.2.0 for the tag v0.2. A tag with a suffix, like v0.2-beta, is published as a
+# pre-release.
 name: Release
 
 on:
@@ -21,8 +23,10 @@ jobs:
         shell: bash
         run: |
           version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          short="${version%.0}"
           tag="${GITHUB_REF_NAME#v}"
-          if [ "${tag%%-*}" != "$version" ]; then
+          tag="${tag%%-*}"
+          if [ "$tag" != "$version" ] && [ "$tag" != "$short" ]; then
             echo "Tag $GITHUB_REF_NAME does not match version $version in Cargo.toml"
             exit 1
           fi
