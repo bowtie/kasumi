@@ -1,0 +1,51 @@
+# Pushing a tag that starts with v builds the release exe and publishes it on GitHub.
+#   git tag v0.1.0
+#   git push origin v0.1.0
+# A tag with a suffix, like v0.2.0-alpha.1, is published as a pre-release.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check that the tag matches Cargo.toml
+        shell: bash
+        run: |
+          version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          tag="${GITHUB_REF_NAME#v}"
+          if [ "${tag%%-*}" != "$version" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match version $version in Cargo.toml"
+            exit 1
+          fi
+
+      - name: Install the newest stable Rust
+        run: rustup update stable --no-self-update
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Test
+        run: cargo test --release --locked
+
+      - name: Publish the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp target/release/kasumi.exe kasumi.exe
+          sha256sum kasumi.exe > kasumi.exe.sha256
+          flags=""
+          case "$GITHUB_REF_NAME" in *-*) flags="--prerelease" ;; esac
+          gh release create "$GITHUB_REF_NAME" kasumi.exe kasumi.exe.sha256 \
+            --title "Kasumi ${GITHUB_REF_NAME#v}" --generate-notes $flags
