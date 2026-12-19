@@ -97,3 +97,66 @@ mod tests {
         assert_eq!(live.recent.iter().filter(|r| r.exe.eq_ignore_ascii_case("game5.exe")).count(), 1);
     }
 }
+
+/// What a game is called for people: the product name in its file's version information
+/// ("Marvel Rivals"), else its description, else `fallback` (the process name). Engine names
+/// ("Unreal Engine") are skipped, since they name every game made with it. Looked up once per file.
+pub fn display_name(path: &str, fallback: &str) -> String {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    if path.is_empty() {
+        return fallback.to_string();
+    }
+    if let Some(found) = cache.lock().unwrap().get(path) {
+        return found.clone();
+    }
+    let name = version_string(path, "ProductName")
+        .filter(|n| usable_name(n))
+        .or_else(|| version_string(path, "FileDescription").filter(|n| usable_name(n)))
+        .unwrap_or_else(|| fallback.to_string());
+    cache.lock().unwrap().insert(path.to_string(), name.clone());
+    name
+}
+
+fn usable_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    !lower.is_empty() && !["unreal engine", "unity", "windows", "operating system", "application"].iter().any(|g| lower.contains(g))
+}
+
+/// One string from a file's version information, such as "ProductName".
+fn version_string(path: &str, key: &str) -> Option<String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
+    let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain([0]).collect() };
+    let file = wide(path);
+    unsafe {
+        let size = GetFileVersionInfoSizeW(PCWSTR(file.as_ptr()), None);
+        if size == 0 {
+            return None;
+        }
+        let mut data = vec![0u8; size as usize];
+        GetFileVersionInfoW(PCWSTR(file.as_ptr()), None, size, data.as_mut_ptr() as *mut _).ok()?;
+        // The languages the file has strings in; the first is the one to read.
+        let mut lang: *mut core::ffi::c_void = std::ptr::null_mut();
+        let mut len = 0u32;
+        let translation = wide("\\VarFileInfo\\Translation");
+        let (l, cp) = if VerQueryValueW(data.as_ptr() as *const _, PCWSTR(translation.as_ptr()), &mut lang, &mut len).as_bool() && len >= 4 {
+            let pair = std::slice::from_raw_parts(lang as *const u16, 2);
+            (pair[0], pair[1])
+        } else {
+            (0x0409, 0x04b0)
+        };
+        let query = wide(&format!("\\StringFileInfo\\{l:04x}{cp:04x}\\{key}"));
+        let mut text: *mut core::ffi::c_void = std::ptr::null_mut();
+        let mut chars = 0u32;
+        if !VerQueryValueW(data.as_ptr() as *const _, PCWSTR(query.as_ptr()), &mut text, &mut chars).as_bool() || chars == 0 {
+            return None;
+        }
+        let s = std::slice::from_raw_parts(text as *const u16, chars as usize);
+        let s = String::from_utf16_lossy(s);
+        let s = s.trim_end_matches('\0').trim().to_string();
+        (!s.is_empty()).then_some(s)
+    }
+}

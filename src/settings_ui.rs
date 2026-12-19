@@ -1626,6 +1626,31 @@ fn app_icon() -> std::sync::Arc<gpui::Image> {
     }
 }
 
+/// Tells the shell what to call this window's app: "Kasumi", not the file name, in the taskbar's menu.
+/// Windows reads it from these window properties, and from a string in the exe (resource 101).
+fn name_window_for_shell(hwnd: windows::Win32::Foundation::HWND) {
+    use windows::core::GUID;
+    use windows::Win32::Foundation::PROPERTYKEY;
+    use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+    use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
+    const APP_USER_MODEL: GUID = GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3);
+    let key = |pid: u32| PROPERTYKEY { fmtid: APP_USER_MODEL, pid };
+    let Ok(exe) = std::env::current_exe() else { return };
+    let exe = exe.display().to_string();
+    unsafe {
+        let Ok(store) = SHGetPropertyStoreForWindow::<IPropertyStore>(hwnd) else { return };
+        for (pid, value) in [
+            (2, format!("\"{exe}\" --settings")),
+            (3, format!("{exe},0")),
+            (4, format!("@{exe},-101")),
+            (5, "Kasumi.Settings".to_string()),
+        ] {
+            let _ = store.SetValue(&key(pid), &PROPVARIANT::from(value.as_str()));
+        }
+        let _ = store.Commit();
+    }
+}
+
 /// Gives the settings window (title bar and taskbar) the icon in the current theme's colours.
 fn apply_window_icon() {
     use windows::Win32::Foundation::{LPARAM, WPARAM};
@@ -1633,6 +1658,8 @@ fn apply_window_icon() {
         DestroyIcon, GetSystemMetrics, SendMessageW, ICON_BIG, ICON_SMALL, SM_CXICON, SM_CXSMICON, WM_SETICON,
     };
     let Some(hwnd) = settings_hwnd() else { return };
+    static NAMED: std::sync::Once = std::sync::Once::new();
+    NAMED.call_once(|| name_window_for_shell(hwnd));
     unsafe {
         for (kind, metric) in [(ICON_SMALL, SM_CXSMICON), (ICON_BIG, SM_CXICON)] {
             if let Some(icon) = crate::icon::hicon(GetSystemMetrics(metric)) {
@@ -2779,9 +2806,11 @@ impl Render for Settings {
                         .rounded(px(6.0))
                         .text_size(px(12.0))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(th().text_2))
+                        .bg(rgb(th().red).opacity(0.14))
+                        .text_color(rgb(th().red))
                         .cursor_pointer()
-                        .hover(|s| s.bg(rgb(th().surface)).text_color(rgb(th().text)))
+                        .hover(|s| s.bg(rgb(th().red).opacity(0.24)))
+                        .active(|s| s.bg(rgb(th().red).opacity(0.34)))
                         .child("Cancel")
                         .on_click(cx.listener(|this: &mut Settings, _: &ClickEvent, _, cx| {
                             this.confirm_reset = false;
@@ -2885,19 +2914,18 @@ impl Render for Settings {
                 .child(label)
         };
         use crate::service::Readiness;
-        let installed = matches!(self.service, Some(Readiness::Stopped | Readiness::Ready));
         let (svc_text, svc_install, svc_remove) = if self.service_busy {
-            (String::from("Waiting for the administrator prompt…"), None, false)
+            (String::from(if crate::service::is_elevated() { "Working…" } else { "Waiting for the administrator prompt…" }), None, false)
         } else {
             match &self.service {
                 None => (String::from("Checking the service…"), None, false),
                 Some(Readiness::NotInstalled) => (
-                    String::from("Install once and Kasumi stops asking for administrator rights. It runs only while Kasumi is open."),
+                    String::from("Install once and Kasumi stops asking for administrator rights."),
                     Some("Install"),
                     false,
                 ),
                 Some(Readiness::Stopped | Readiness::Ready) => (
-                    String::from("No administrator prompt. It runs only while Kasumi is open."),
+                    String::new(),
                     None,
                     true,
                 ),
@@ -2909,8 +2937,8 @@ impl Render for Settings {
                 Some(Readiness::Broken(e)) => (format!("Not answering, {e}. Updating usually fixes it."), Some("Update"), true),
             }
         };
-        // Yellow while there is something to do, green once it is installed.
-        let svc_color = if installed { th().green } else { th().yellow };
+        // Always yellow: the Remove button already says it is installed.
+        let svc_color = th().yellow;
         let svc_state = (
             match &self.service {
                 None => 0,
@@ -2927,6 +2955,25 @@ impl Render for Settings {
             self.svc_turn += 1;
         }
         let svc_turn = self.svc_turn;
+        let two_buttons = svc_install.is_some() && svc_remove;
+        let buttons = move |cx: &mut Context<Settings>| -> Vec<gpui::AnyElement> {
+            let mut out = Vec::new();
+            if let Some(label) = svc_install {
+                out.push(
+                    svc_button("service-install", label, svc_color)
+                        .on_click(cx.listener(|this: &mut Settings, _: &ClickEvent, _, cx| this.check_service(Some("--install-service"), cx)))
+                        .into_any_element(),
+                );
+            }
+            if svc_remove {
+                out.push(
+                    svc_button("service-remove", "Remove", th().red)
+                        .on_click(cx.listener(|this: &mut Settings, _: &ClickEvent, _, cx| this.check_service(Some("--uninstall-service"), cx)))
+                        .into_any_element(),
+                );
+            }
+            out
+        };
         let service_card = v_flex()
             .px(px(12.0))
             .py(px(10.0))
@@ -2948,18 +2995,12 @@ impl Render for Settings {
                             .whitespace_nowrap()
                             .child("Background service"),
                     )
-                    .children(svc_install.map(|label| {
-                        svc_button("service-install", label, svc_color)
-                            .on_click(cx.listener(|this: &mut Settings, _: &ClickEvent, _, cx| this.check_service(Some("--install-service"), cx)))
-                    }))
-                    .when(svc_remove, |d| {
-                        d.child(
-                            svc_button("service-remove", "Remove", th().red)
-                                .on_click(cx.listener(|this: &mut Settings, _: &ClickEvent, _, cx| this.check_service(Some("--uninstall-service"), cx))),
-                        )
-                    }),
+                    .when(!two_buttons, |d| d.children(buttons(cx))),
             )
-            .child(div().text_size(px(12.0)).line_height(px(17.0)).text_color(rgb(th().text_2)).child(svc_text))
+            // Installed needs no explanation: the Remove button says so.
+            .when(!svc_text.is_empty(), |d| d.child(div().text_size(px(12.0)).line_height(px(17.0)).text_color(rgb(th().text_2)).child(svc_text)))
+            // Two buttons do not fit beside the name in the narrow column: they go under the text.
+            .when(two_buttons, |d| d.child(h_flex().gap(px(8.0)).justify_end().children(buttons(cx))))
             .children(self.service_error.clone().map(|e| {
                 div().text_size(px(11.5)).text_color(rgb(th().red)).child(format!("Couldn't finish. {e}"))
             }))
@@ -3640,7 +3681,7 @@ impl Settings {
         let live = self.live.game.as_ref();
         let pinned = self.pinned();
         let name: String = match (live, pinned) {
-            (Some(g), _) => g.name.clone(),
+            (Some(g), _) => crate::status::display_name(&g.path, &g.name),
             (None, Some(exe)) => exe.strip_suffix(".exe").or(exe.strip_suffix(".EXE")).unwrap_or(exe).to_string(),
             (None, None) => "No game yet".into(),
         };
@@ -3742,7 +3783,7 @@ impl Settings {
             let on = pinned.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(&g.exe));
             let now = running.as_deref().is_some_and(|r| r.eq_ignore_ascii_case(&g.exe));
             let sub = if now { format!("{} · running", g.exe) } else { g.exe.clone() };
-            rows.push(row(i + 1, self.game_icon(&g.path, 28.0), g.name.clone(), sub, on, Some(g.exe.clone()), !now).into_any_element());
+            rows.push(row(i + 1, self.game_icon(&g.path, 28.0), crate::status::display_name(&g.path, &g.name), sub, on, Some(g.exe.clone()), !now).into_any_element());
         }
         if self.live.recent.is_empty() {
             rows.push(

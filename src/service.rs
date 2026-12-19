@@ -337,7 +337,7 @@ pub enum Readiness {
     Ready,
     NotInstalled,
     Stopped,
-    /// Installed from a different build of this program.
+    /// Installed from a build that speaks another protocol version, so it cannot be used.
     Outdated,
     /// Running, but not answering properly.
     Broken(String),
@@ -350,10 +350,6 @@ pub fn readiness() -> Readiness {
     let Ok(service) = manager.open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS) else {
         return Readiness::NotInstalled;
     };
-    // A copy from another build is out of date whether or not the service is running now.
-    if installed_copy_differs() {
-        return Readiness::Outdated;
-    }
     match service.query_status() {
         Ok(status) if status.current_state == ServiceState::Running => {}
         _ => return Readiness::Stopped,
@@ -369,42 +365,6 @@ fn service_process_id() -> Option<u32> {
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT).ok()?;
     let service = manager.open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS).ok()?;
     service.query_status().ok()?.process_id
-}
-
-/// True when the installed service program is not a copy of this one (a newer or older build). The
-/// contents decide, not the file's date: an installer or an archive may not keep it.
-fn installed_copy_differs() -> bool {
-    // Read and compared at most every 2 s: waiting for the service to start asks many times.
-    static LAST: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((at, differs)) = *last {
-        if at.elapsed() < Duration::from_secs(2) {
-            return differs;
-        }
-    }
-    let differs = compare_installed_copy();
-    *last = Some((Instant::now(), differs));
-    differs
-}
-
-fn compare_installed_copy() -> bool {
-    use std::io::Read as _;
-    let (Ok(this), Ok(installed)) = (std::env::current_exe(), install_path()) else { return true };
-    let (Ok(a), Ok(b)) = (std::fs::metadata(&this), std::fs::metadata(&installed)) else { return true };
-    if a.len() != b.len() {
-        return true;
-    }
-    let (Ok(mut fa), Ok(mut fb)) = (File::open(&this), File::open(&installed)) else { return true };
-    let (mut xa, mut xb) = (vec![0u8; 1 << 16], vec![0u8; 1 << 16]);
-    let mut left = a.len() as usize;
-    while left > 0 {
-        let n = left.min(xa.len());
-        if fa.read_exact(&mut xa[..n]).is_err() || fb.read_exact(&mut xb[..n]).is_err() || xa[..n] != xb[..n] {
-            return true;
-        }
-        left -= n;
-    }
-    false
 }
 
 // ---- Install and uninstall (run elevated) ----
@@ -562,9 +522,39 @@ pub fn start_on_demand() -> bool {
     false
 }
 
-/// Runs this program again as administrator with `flag` (`--install-service` or
-/// `--uninstall-service`, one UAC prompt) and waits for it to finish.
+/// Whether this process already has administrator rights.
+pub fn is_elevated() -> bool {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut len = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut elevation as *mut _ as *mut core::ffi::c_void),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        ok && elevation.TokenIsElevated != 0
+    }
+}
+
+/// Runs `flag` (`--install-service` or `--uninstall-service`) with administrator rights and waits for it
+/// to finish. A copy that already runs as administrator (the overlay without the service, and the
+/// settings window it started) does it itself, with no prompt. Otherwise this program runs again
+/// through one UAC prompt.
 pub fn run_elevated(flag: &str) -> Result<(), String> {
+    if is_elevated() {
+        return if flag == "--uninstall-service" { uninstall() } else { install() };
+    }
     use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
     use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
     use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;

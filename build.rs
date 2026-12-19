@@ -9,6 +9,7 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=assets/kasumi.ico");
+    println!("cargo:rerun-if-changed=Cargo.toml");
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc") {
         return;
     }
@@ -21,7 +22,25 @@ fn main() {
     let script = out.join("kasumi.rc");
     let res = out.join("kasumi.res");
     let ico = ico.display().to_string().replace('\\', "\\\\");
-    std::fs::write(&script, format!("1 ICON \"{ico}\"\n")).unwrap();
+    // The version information names the program "Kasumi" where Windows shows a name: the taskbar menu,
+    // Task Manager and the Start menu would otherwise say "kasumi.exe".
+    let version = std::env::var("CARGO_PKG_VERSION").unwrap();
+    let numbers: Vec<&str> = version.split('.').collect();
+    let (major, minor, patch) = (numbers[0], numbers.get(1).copied().unwrap_or("0"), numbers.get(2).copied().unwrap_or("0"));
+    std::fs::write(
+        &script,
+        format!(
+            "1 ICON \"{ico}\"\n\
+1 VERSIONINFO\nFILEVERSION {major},{minor},{patch},0\nPRODUCTVERSION {major},{minor},{patch},0\nBEGIN\n\
+ BLOCK \"StringFileInfo\"\n BEGIN\n  BLOCK \"040904b0\"\n  BEGIN\n\
+   VALUE \"FileDescription\", \"Kasumi\"\n   VALUE \"ProductName\", \"Kasumi\"\n\
+   VALUE \"InternalName\", \"kasumi\"\n   VALUE \"OriginalFilename\", \"kasumi.exe\"\n\
+   VALUE \"FileVersion\", \"{version}\"\n   VALUE \"ProductVersion\", \"{version}\"\n\
+  END\n END\n BLOCK \"VarFileInfo\"\n BEGIN\n  VALUE \"Translation\", 0x409, 1200\n END\nEND\n\
+STRINGTABLE\nBEGIN\n 101 \"Kasumi\"\nEND\n"
+        ),
+    )
+    .unwrap();
     let status = Command::new(&rc).arg("/nologo").arg("/fo").arg(&res).arg(&script).status();
     match status {
         Ok(s) if s.success() => println!("cargo:rustc-link-arg-bins={}", res.display()),
