@@ -2,6 +2,7 @@
 name = "kasumi"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 
 [dependencies]
 ferrisetw = "1.2.0"
