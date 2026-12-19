@@ -1,0 +1,814 @@
+[Master]
+Implementation=2
+FontFace=Bahnschrift
+FontHeight=-17
+FontWeight=400
+ZoomRatio=1
+[Settings]
+Name=
+RefreshPeriod=500
+LockUserSettings=1
+EmbeddedImage=
+PingAddr=
+[General]
+Sources=54
+Tables=0
+Layers=41
+[Source0]
+Name=GPU1 usage
+Units=%
+Format=
+Formula=
+Provider=HAL
+ID=GPU1 usage
+[Source1]
+Name=GPU1 temperature
+Units=°C
+Format=
+Formula=
+Provider=HAL
+ID=GPU1 temperature
+[Source2]
+Name=GPU1 power
+Units=W
+Format=
+Formula=
+Provider=HAL
+ID=GPU1 power
+[Source3]
+Name=GPU1 clock
+Units=GHz
+Format=%.2f
+Formula=x/1000
+Provider=HAL
+ID=GPU1 clock
+[Source4]
+Name=HasGpuPower
+Units=
+Format=
+Formula=if(validate(x), x > 0, 0)
+Provider=HAL
+ID=GPU1 power
+[Source5]
+Name=CPU usage
+Units=%
+Format=
+Formula=
+Provider=HAL
+ID=CPU usage
+[Source6]
+Name=CPU usage max
+Units=%
+Format=
+Formula=
+Provider=HAL
+ID=CPU usage max
+[Source7]
+Name=CPU temperature
+Units=°C
+Format=
+Formula=
+Provider=HAL
+ID=CPU temperature
+[Source8]
+Name=GPU1 memory usage
+Units=GB
+Format=%.1f
+Formula=x/1024
+Provider=HAL
+ID=GPU1 memory usage
+[Source9]
+Name=GPU1 memory usage \ process
+Units=GB
+Format=%.1f
+Formula=x/1024
+Provider=HAL
+ID=GPU1 memory usage \ process
+[Source10]
+Name=VRAMTotal
+Units=GB
+Format=%.1f
+Formula=x/1024
+Provider=HAL
+ID=GPU1 total memory
+[Source11]
+Name=VRAMUsablePct
+Units=%
+Format=%.0f
+Formula=
+Provider=HAL
+ID=GPU1 memory usage percent
+[Source12]
+Name=RAM usage
+Units=GB
+Format=%.1f
+Formula=x/1024
+Provider=HAL
+ID=RAM usage
+[Source13]
+Name=RAM usage \ process
+Units=GB
+Format=%.1f
+Formula=x/1024
+Provider=HAL
+ID=RAM usage \ process
+[Source14]
+Name=RAM usage percent
+Units=%
+Format=
+Formula=
+Provider=HAL
+ID=RAM usage percent
+[Source15]
+Name=RAMUsedGB
+Units=
+Format=%.1f
+Formula=x/1024
+Provider=HAL
+ID=RAM usage
+[Source16]
+Name=RAMUsedPct
+Units=
+Format=%.1f
+Formula=
+Provider=HAL
+ID=RAM usage percent
+[Source17]
+Name=RAMTotal
+Units=GB
+Format=%.1f
+Formula=RAMUsedGB * 100 / RAMUsedPct
+Provider=HAL
+ID=Stub
+[Source18]
+Name=msBetweenPresents
+Units=ms
+Format=%.1f
+Formula=
+Provider=PresentMon
+ID=msBetweenPresents
+[Source19]
+Name=msBetweenDisplayChange
+Units=ms
+Format=%.1f
+Formula=
+Provider=PresentMon
+ID=msBetweenDisplayChange
+[Source20]
+Name=FrameratePresented
+Units=
+Format=
+Formula=
+Provider=PresentMon
+ID=FrameratePresented
+[Source21]
+Name=FramerateDisplayed
+Units=FPS
+Format=%.0f
+Formula=
+Provider=PresentMon
+ID=FramerateDisplayed
+[Source22]
+Name=PresentMode
+Units=
+Format=
+Formula=
+Provider=PresentMon
+ID=PresentMode
+[Source23]
+Name=IsPresentMonDataAvailable
+Units=
+Format=
+Formula=validate(x)
+Provider=PresentMon
+ID=msBetweenPresents
+[Source24]
+Name=FramerateDisplayed1Dot0PLow
+Units=FPS
+Format=%.0f
+Formula=1000/percentile(msBetweenDisplayChange,99)
+Provider=HAL
+ID=Stub
+[Source25]
+Name=FramerateDisplayed0Dot1PLow
+Units=FPS
+Format=%.0f
+Formula=1000/percentile(msBetweenDisplayChange,99.9)
+Provider=HAL
+ID=Stub
+[Source26]
+Name=FrametimeDisplayedAvg
+Units=ms
+Format=%.1f
+Formula=1000/FramerateDisplayed
+Provider=HAL
+ID=Stub
+[Source27]
+Name=FramerateColor
+Units=FPS
+Format=%.0f
+Formula=if(validate(FramerateDisplayed), FramerateDisplayed, 999)
+Provider=HAL
+ID=Stub
+[Source28]
+Name=PMp40
+Units=
+Format=
+Formula=percentile(msBetweenPresents,40)
+Provider=HAL
+ID=Stub
+[Source29]
+Name=PMp60
+Units=
+Format=
+Formula=percentile(msBetweenPresents,60)
+Provider=HAL
+ID=Stub
+[Source30]
+Name=PMp71
+Units=
+Format=
+Formula=percentile(msBetweenPresents,71)
+Provider=HAL
+ID=Stub
+[Source31]
+Name=PMp90
+Units=
+Format=
+Formula=percentile(msBetweenPresents,90)
+Provider=HAL
+ID=Stub
+[Source32]
+Name=FGMult
+Units=
+Format=
+Formula=1+(PMp40<0.3*PMp90)+(PMp60<0.3*PMp90)+(PMp71<0.3*PMp90)
+Provider=HAL
+ID=Stub
+[Source33]
+Name=DriverFG
+Units=
+Format=
+Formula=if(validate(FramerateDisplayed > 1.5 * FrameratePresented), FramerateDisplayed > 1.5 * FrameratePresented, 0)
+Provider=HAL
+ID=Stub
+[Source34]
+Name=IsFrameGen
+Units=
+Format=
+Formula=max(if(validate(FGMult), FGMult > 1, 0), DriverFG)
+Provider=HAL
+ID=Stub
+[Source35]
+Name=IsNotFrameGen
+Units=
+Format=
+Formula=1 - IsFrameGen
+Provider=HAL
+ID=Stub
+[Source36]
+Name=RealFramerate
+Units=FPS
+Format=%.0f
+Formula=FrameratePresented / if(validate(FGMult), FGMult, 1)
+Provider=HAL
+ID=Stub
+[Source37]
+Name=CPUBusy
+Units=
+Format=
+Formula=
+Provider=PresentMon
+ID=CPUBusy
+[Source38]
+Name=GPUBusy
+Units=
+Format=
+Formula=
+Provider=PresentMon
+ID=GPUBusy
+[Source39]
+Name=CpuMsFrames
+Units=
+Format=
+Formula=swavg(CPUBusy, 100)
+Provider=HAL
+ID=Stub
+[Source40]
+Name=GpuMsFrames
+Units=
+Format=
+Formula=swavg(GPUBusy, 100)
+Provider=HAL
+ID=Stub
+[Source41]
+Name=CpuMs
+Units=ms
+Format=%.1f
+Formula=swavg(CpuMsFrames, 4)
+Provider=HAL
+ID=Stub
+[Source42]
+Name=GpuMs
+Units=ms
+Format=%.1f
+Formula=swavg(GpuMsFrames, 4)
+Provider=HAL
+ID=Stub
+[Source43]
+Name=FGDiv
+Units=
+Format=
+Formula=if(validate(FGMult), FGMult, 1)
+Provider=HAL
+ID=Stub
+[Source44]
+Name=CpuFps
+Units=FPS
+Format=%.0f
+Formula=1000 / CpuMs / FGDiv
+Provider=HAL
+ID=Stub
+[Source45]
+Name=GpuFps
+Units=FPS
+Format=%.0f
+Formula=1000 / GpuMs / FGDiv
+Provider=HAL
+ID=Stub
+[Source46]
+Name=GpuBound
+Units=
+Format=
+Formula=if(validate(GpuMs > 1.15 * CpuMs), GpuMs > 1.15 * CpuMs, 0)
+Provider=HAL
+ID=Stub
+[Source47]
+Name=CpuBound
+Units=
+Format=
+Formula=if(validate(CpuMs > 1.15 * GpuMs), CpuMs > 1.15 * GpuMs, 0)
+Provider=HAL
+ID=Stub
+[Source48]
+Name=HasBusyData
+Units=
+Format=
+Formula=validate(CpuMs + GpuMs)
+Provider=HAL
+ID=Stub
+[Source49]
+Name=RealAvg
+Units=
+Format=
+Formula=swavg(RealFramerate, 4)
+Provider=HAL
+ID=Stub
+[Source50]
+Name=FpsCapFlag
+Units=
+Format=
+Formula=if(validate(RealAvg < 0.85 * min(CpuFps, GpuFps)), RealAvg < 0.85 * min(CpuFps, GpuFps), 0)
+Provider=HAL
+ID=Stub
+[Source51]
+Name=FpsCapped
+Units=
+Format=
+Formula=if(if(validate(FpsCapped), FpsCapped, 0), swmax(FpsCapFlag, 4), swmin(FpsCapFlag, 2))
+Provider=HAL
+ID=Stub
+[Source52]
+Name=IsGpuLimited
+Units=
+Format=
+Formula=HasBusyData * GpuBound * (1 - FpsCapped)
+Provider=HAL
+ID=Stub
+[Source53]
+Name=IsCpuLimited
+Units=
+Format=
+Formula=HasBusyData * CpuBound * (1 - FpsCapped)
+Provider=HAL
+ID=Stub
+[Layer0]
+Name=Background
+Text=<B=0,0,R12>
+PositionX=16
+PositionY=16
+ExtentX=334
+ExtentY=256
+ExtentOrigin=0
+FixedAlignment=1
+TextColor=D81A1B26
+[Layer1]
+Name=Divider
+Text=<B=0,0>
+PositionX=28
+PositionY=50
+ExtentX=310
+ExtentY=1
+ExtentOrigin=0
+FixedAlignment=1
+Size=5
+TextColor=14C0CAF5
+[Layer2]
+Name=Divider 2
+Text=<B=0,0>
+PositionX=28
+PositionY=150
+ExtentX=310
+ExtentY=1
+ExtentOrigin=0
+FixedAlignment=1
+Size=5
+TextColor=14C0CAF5
+[Layer3]
+Name=FPS card
+Text=<B=0,0,R10>
+PositionX=28
+PositionY=58
+ExtentX=310
+ExtentY=84
+ExtentOrigin=0
+FixedAlignment=1
+TextColor=127AA2F7
+[Layer4]
+Name=Graph fill
+Text=<G=Frametime,0,0,1,0,20,1>
+PositionX=34
+PositionY=106
+ExtentX=298
+ExtentY=32
+ExtentOrigin=0
+FixedAlignment=1
+TextColor=2A7AA2F7
+[Layer5]
+Name=Graph line
+Text=<G=Frametime,0,0,1,0,20,0>
+PositionX=34
+PositionY=106
+ExtentX=298
+ExtentY=32
+ExtentOrigin=0
+FixedAlignment=1
+TextColor=7AA2F7
+[Layer6]
+Name=GPU limit pill
+VisibilitySource=IsGpuLimited
+Text=<B=0,0,R5>
+PositionX=28
+PositionY=158
+ExtentX=45
+ExtentY=22
+ExtentOrigin=0
+FixedAlignment=1
+TextColor=4073DACA
+[Layer7]
+Name=CPU limit pill
+VisibilitySource=IsCpuLimited
+Text=<B=0,0,R5>
+PositionX=28
+PositionY=184
+ExtentX=45
+ExtentY=22
+ExtentOrigin=0
+FixedAlignment=1
+TextColor=40FF9E64
+[Layer8]
+Name=VRAM bar track
+Text=<B=0,0>
+PositionX=272
+PositionY=219
+ExtentX=66
+ExtentY=6
+ExtentOrigin=0
+FixedAlignment=1
+Size=20
+TextColor=2E7AA2F7
+[Layer9]
+Name=VRAM bar
+Text=<G=VRAMUsablePct,0,0,0,0,100,8>
+PositionX=272
+PositionY=219
+ExtentX=66
+ExtentY=6
+ExtentOrigin=0
+FixedAlignment=1
+Size=20
+TextColor=7AA2F7
+[Layer10]
+Name=RAM bar track
+Text=<B=0,0>
+PositionX=272
+PositionY=245
+ExtentX=66
+ExtentY=6
+ExtentOrigin=0
+FixedAlignment=1
+Size=20
+TextColor=2EBB9AF7
+[Layer11]
+Name=RAM bar
+Text=<G=RAM usage percent,0,0,0,0,100,8>
+PositionX=272
+PositionY=245
+ExtentX=66
+ExtentY=6
+ExtentOrigin=0
+FixedAlignment=1
+Size=20
+TextColor=BB9AF7
+[Layer12]
+Name=API
+Text=<API><IF IsFrameGen>  <C=7DCFFF>FG<IF>
+PositionX=28
+PositionY=24
+ExtentX=180
+ExtentY=20
+ExtentOrigin=0
+FixedAlignment=1
+TextColor=7AA2F7
+[Layer13]
+Name=Present mode
+Text=<SWITCH PresentMode><CASE 0><C=737AA2>--<CASE 1><C=9ECE6A>Fullscreen<CASE 2><C=E0AF68>FS copy<CASE 3><C=9ECE6A>Indep. flip<CASE 4><C=E0AF68>Composed<CASE 5><C=F7768E>GPU copy<CASE 6><C=F7768E>CPU copy<CASE 7><C=F7768E>Composed<CASE 8><C=9ECE6A>MPO flip
+PositionX=218
+PositionY=24
+ExtentX=120
+ExtentY=20
+ExtentOrigin=2
+FixedAlignment=1
+TextColor=A9B1D6
+[Layer14]
+Name=Framerate
+Text=<IF IsPresentMonDataAvailable>%FramerateDisplayed%<ELSE><FR><IF>
+PositionX=38
+PositionY=60
+ExtentX=54
+ExtentY=42
+ExtentOrigin=2
+FixedAlignment=1
+Size=200
+TextColor=F7768E,,30,E0AF68,30,60,9ECE6A,60,(FramerateColor,0)
+[Layer15]
+Name=FPS detail
+VisibilitySource=IsNotFrameGen
+Text=<IF IsPresentMonDataAvailable>%FrametimeDisplayedAvg%<ELSE><C=737AA2>--<IF><C=737AA2><S=-70> ms<S>
+PositionX=98
+PositionY=76
+ExtentX=60
+ExtentY=20
+ExtentOrigin=0
+FixedAlignment=1
+TextColor=C0CAF5
+[Layer16]
+Name=FPS detail FG
+VisibilitySource=IsFrameGen
+Text=%FrametimeDisplayedAvg%<C=737AA2><S=-70> ms<S>
+PositionX=98
+PositionY=63
+ExtentX=60
+ExtentY=20
+ExtentOrigin=0
+FixedAlignment=1
+TextColor=C0CAF5
+[Layer17]
+Name=FG real
+VisibilitySource=IsFrameGen
+Text=%RealFramerate%<C=737AA2><S=-70> real fps<S>
+PositionX=98
+PositionY=79
+ExtentX=90
+ExtentY=20
+ExtentOrigin=0
+FixedAlignment=1
+TextColor=7DCFFF
+[Layer18]
+Name=1% low
+Text=<C=737AA2><S=-70>1%<S> <C=C0CAF5><IF IsPresentMonDataAvailable>%FramerateDisplayed1Dot0PLow%<ELSE><C=737AA2>--<IF>
+PositionX=248
+PositionY=63
+ExtentX=80
+ExtentY=20
+ExtentOrigin=2
+FixedAlignment=1
+TextColor=C0CAF5
+[Layer19]
+Name=0.1% low
+Text=<C=737AA2><S=-70>0.1%<S> <C=C0CAF5><IF IsPresentMonDataAvailable>%FramerateDisplayed0Dot1PLow%<ELSE><C=737AA2>--<IF>
+PositionX=248
+PositionY=79
+ExtentX=80
+ExtentY=20
+ExtentOrigin=2
+FixedAlignment=1
+TextColor=C0CAF5
+[Layer20]
+Name=GPU caption
+Text=GPU
+PositionX=34
+PositionY=158
+ExtentX=44
+ExtentY=20
+ExtentOrigin=0
+FixedAlignment=1
+TextColor=73DACA
+[Layer21]
+Name=GPU usage
+Text=%GPU1 usage%<C=737AA2><S=-70>%<S>
+PositionX=72
+PositionY=158
+ExtentX=56
+ExtentY=20
+ExtentOrigin=2
+FixedAlignment=1
+TextColor=9ECE6A,,75,E0AF68,75,90,F7768E,90,(GPU1 usage,0)
+[Layer22]
+Name=GPU temp
+Text=%GPU1 temperature%<C=737AA2><S=-70> °C<S>
+PositionX=132
+PositionY=158
+ExtentX=60
+ExtentY=20
+ExtentOrigin=2
+FixedAlignment=1
+TextColor=C0CAF5,,80,F7768E,80,(GPU1 temperature,0)
+[Layer23]
+Name=GPU power
+Text=<IF HasGpuPower>%GPU1 power%<C=737AA2><S=-70> W<S><ELSE>%GPU1 clock%<C=737AA2><S=-70> GHz<S><IF>
+PositionX=198
+PositionY=158
+ExtentX=64
+ExtentY=20
+ExtentOrigin=2
+FixedAlignment=1
+TextColor=C0CAF5
+[Layer24]
+Name=GPU graph fill
+Text=<G=GPU1 usage,0,0,1,0,100,1>
+PositionX=272
+PositionY=161
+ExtentX=66
+ExtentY=14
+ExtentOrigin=0
+FixedAlignment=1
+TextColor=3073DACA
+[Layer25]
+Name=GPU graph
+Text=<G=GPU1 usage,0,0,1,0,100,0>
+PositionX=272
+PositionY=161
+ExtentX=66
+ExtentY=14
+ExtentOrigin=0
+FixedAlignment=1
+TextColor=D073DACA
+[Layer26]
+Name=CPU caption
+Text=CPU
+PositionX=34
+PositionY=184
+ExtentX=44
+ExtentY=20
+ExtentOrigin=0
+FixedAlignment=1
+TextColor=FF9E64
+[Layer27]
+Name=CPU usage
+Text=%CPU usage%<C=737AA2><S=-70>%<S>
+PositionX=72
+PositionY=184
+ExtentX=56
+ExtentY=20
+ExtentOrigin=2
+FixedAlignment=1
+TextColor=9ECE6A,,75,E0AF68,75,90,F7768E,90,(CPU usage,0)
+[Layer28]
+Name=CPU temp
+Text=%CPU temperature%<C=737AA2><S=-70> °C<S>
+PositionX=132
+PositionY=184
+ExtentX=60
+ExtentY=20
+ExtentOrigin=2
+FixedAlignment=1
+TextColor=C0CAF5,,85,F7768E,85,(CPU temperature,0)
+[Layer29]
+Name=CPU max
+Text=%CPU usage max%<C=737AA2><S=-70>%<S>
+PositionX=222
+PositionY=184
+ExtentX=40
+ExtentY=20
+ExtentOrigin=2
+FixedAlignment=1
+TextColor=C0CAF5,,85,E0AF68,85,(CPU usage max,0)
+[Layer30]
+Name=CPU graph fill
+Text=<G=CPU usage max,0,0,1,0,100,1>
+PositionX=272
+PositionY=187
+ExtentX=66
+ExtentY=14
+ExtentOrigin=0
+FixedAlignment=1
+TextColor=30FF9E64
+[Layer31]
+Name=CPU graph
+Text=<G=CPU usage max,0,0,1,0,100,0>
+PositionX=272
+PositionY=187
+ExtentX=66
+ExtentY=14
+ExtentOrigin=0
+FixedAlignment=1
+TextColor=D0FF9E64
+[Layer32]
+Name=VRAM caption
+Text=VRAM
+PositionX=34
+PositionY=210
+ExtentX=44
+ExtentY=20
+ExtentOrigin=0
+FixedAlignment=1
+TextColor=7AA2F7
+[Layer33]
+Name=VRAM used
+Text=%GPU1 memory usage%
+PositionX=72
+PositionY=210
+ExtentX=56
+ExtentY=20
+ExtentOrigin=2
+FixedAlignment=1
+TextColor=9ECE6A,,75,E0AF68,75,90,F7768E,90,(VRAMUsablePct,0)
+[Layer34]
+Name=VRAM total
+Text=<C=737AA2>/ <C=C0CAF5>%VRAMTotal%<C=737AA2><S=-70> GB<S>
+PositionX=132
+PositionY=210
+ExtentX=64
+ExtentY=20
+ExtentOrigin=0
+FixedAlignment=1
+TextColor=C0CAF5
+[Layer35]
+Name=VRAM game
+Text=%GPU1 memory usage \ process%<C=737AA2><S=-70> GB<S>
+PositionX=222
+PositionY=210
+ExtentX=40
+ExtentY=20
+ExtentOrigin=2
+FixedAlignment=1
+TextColor=A9B1D6
+[Layer36]
+Name=RAM caption
+Text=RAM
+PositionX=34
+PositionY=236
+ExtentX=44
+ExtentY=20
+ExtentOrigin=0
+FixedAlignment=1
+TextColor=BB9AF7
+[Layer37]
+Name=RAM used
+Text=%RAM usage%
+PositionX=72
+PositionY=236
+ExtentX=56
+ExtentY=20
+ExtentOrigin=2
+FixedAlignment=1
+TextColor=9ECE6A,,75,E0AF68,75,90,F7768E,90,(RAM usage percent,0)
+[Layer38]
+Name=RAM total
+Text=<C=737AA2>/ <C=C0CAF5>%RAMTotal%<C=737AA2><S=-70> GB<S>
+PositionX=132
+PositionY=236
+ExtentX=64
+ExtentY=20
+ExtentOrigin=0
+FixedAlignment=1
+TextColor=C0CAF5
+[Layer39]
+Name=RAM game
+Text=%RAM usage \ process%<C=737AA2><S=-70> GB<S>
+PositionX=222
+PositionY=236
+ExtentX=40
+ExtentY=20
+ExtentOrigin=2
+FixedAlignment=1
+TextColor=A9B1D6
+[Layer40]
+Name=Cursor position placeholder
+Text=" \b"
+PositionX=0
+PositionY=288
+ExtentX=0
+ExtentY=0
+ExtentOrigin=0
