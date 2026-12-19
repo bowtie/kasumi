@@ -207,7 +207,7 @@ impl BarGroup {
     }
 }
 
-/// The overlay's global hotkeys, as text such as "Ctrl+Shift+F11" (see `parse_hotkey`). An empty
+/// The overlay's global hotkeys, as text such as "Alt+K" (see `parse_hotkey`). An empty
 /// one is switched off. They can be changed in the settings window.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -218,18 +218,15 @@ pub struct Hotkeys {
     pub panel: String,
     pub pacing: String,
     pub latency: String,
-    /// Closes the overlay.
-    pub quit: String,
 }
 
 impl Default for Hotkeys {
     fn default() -> Self {
         Hotkeys {
-            toggle: "Ctrl+Shift+F11".into(),
-            panel: "Ctrl+Shift+F8".into(),
-            pacing: "Ctrl+Shift+F9".into(),
-            latency: "Ctrl+Shift+F10".into(),
-            quit: "Ctrl+Shift+F12".into(),
+            toggle: "Alt+K".into(),
+            panel: "Alt+1".into(),
+            pacing: "Alt+2".into(),
+            latency: "Alt+3".into(),
         }
     }
 }
@@ -241,12 +238,11 @@ pub enum HotkeyAction {
     Panel,
     Pacing,
     Latency,
-    Quit,
 }
 
 impl HotkeyAction {
-    pub const ALL: [HotkeyAction; 5] =
-        [HotkeyAction::Toggle, HotkeyAction::Panel, HotkeyAction::Pacing, HotkeyAction::Latency, HotkeyAction::Quit];
+    pub const ALL: [HotkeyAction; 4] =
+        [HotkeyAction::Toggle, HotkeyAction::Panel, HotkeyAction::Pacing, HotkeyAction::Latency];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -254,19 +250,26 @@ impl HotkeyAction {
             HotkeyAction::Panel => "Stats panel",
             HotkeyAction::Pacing => "Frame pacing",
             HotkeyAction::Latency => "Latency",
-            HotkeyAction::Quit => "Quit Kasumi",
         }
     }
 }
 
 impl Hotkeys {
+    /// Moves the first versions' defaults (Ctrl+Shift+F8 to F11, and F12 to quit) to today's. Keys the
+    /// user chose themselves are left as they are.
+    fn migrate(&mut self) {
+        let old = ["Ctrl+Shift+F11", "Ctrl+Shift+F8", "Ctrl+Shift+F9", "Ctrl+Shift+F10"];
+        if [&self.toggle, &self.panel, &self.pacing, &self.latency].into_iter().zip(old).all(|(k, o)| k == o) {
+            *self = Hotkeys::default();
+        }
+    }
+
     pub fn get(&self, action: HotkeyAction) -> &str {
         match action {
             HotkeyAction::Toggle => &self.toggle,
             HotkeyAction::Panel => &self.panel,
             HotkeyAction::Pacing => &self.pacing,
             HotkeyAction::Latency => &self.latency,
-            HotkeyAction::Quit => &self.quit,
         }
     }
 
@@ -288,7 +291,6 @@ impl Hotkeys {
             HotkeyAction::Panel => &mut self.panel,
             HotkeyAction::Pacing => &mut self.pacing,
             HotkeyAction::Latency => &mut self.latency,
-            HotkeyAction::Quit => &mut self.quit,
         }
     }
 }
@@ -375,7 +377,7 @@ pub fn hotkey_text(ctrl: bool, alt: bool, shift: bool, win: bool, key: &str) -> 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
-    /// Whether the overlay shows in game. Ctrl+Shift+F11, the tray menu and the settings window
+    /// Whether the overlay shows in game. Alt+K, the tray menu and the settings window
     /// all flip this one flag.
     pub enabled: bool,
     /// Panel background opacity, `TRANSPARENT` .. 1.0.
@@ -512,6 +514,7 @@ impl Config {
     }
 
     pub fn sanitize(&mut self) {
+        self.hotkeys.migrate();
         self.opacity = finite(self.opacity, TRANSPARENT).clamp(TRANSPARENT, 1.0);
         self.pos_x = finite(self.pos_x, 0.0).clamp(0.0, 1.0);
         self.pos_y = finite(self.pos_y, 0.0).clamp(0.0, 1.0);
@@ -901,10 +904,22 @@ mod tests {
     }
 
     #[test]
+    fn the_first_defaults_move_to_the_new_ones_but_chosen_keys_stay() {
+        let old = Hotkeys { toggle: "Ctrl+Shift+F11".into(), panel: "Ctrl+Shift+F8".into(), pacing: "Ctrl+Shift+F9".into(), latency: "Ctrl+Shift+F10".into() };
+        let mut h = old.clone();
+        h.migrate();
+        assert_eq!(h, Hotkeys::default());
+        let mut mine = Hotkeys { toggle: "Ctrl+Shift+F11".into(), panel: "Alt+P".into(), ..old };
+        mine.migrate();
+        assert_eq!(mine.panel, "Alt+P");
+        assert_eq!(mine.toggle, "Ctrl+Shift+F11");
+    }
+
+    #[test]
     fn a_key_moves_to_the_last_action_given_it() {
         let mut h = Hotkeys::default();
-        h.set(HotkeyAction::Panel, "Ctrl+Shift+F11".into());
-        assert_eq!(h.panel, "Ctrl+Shift+F11");
+        h.set(HotkeyAction::Panel, "Alt+K".into());
+        assert_eq!(h.panel, "Alt+K");
         assert_eq!(h.toggle, "", "toggle lost its key");
         h.set(HotkeyAction::Pacing, String::new());
         assert_eq!(h.pacing, "");

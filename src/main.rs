@@ -3,9 +3,9 @@
 //! event tracing (see `kasumi::collector`) and the window is an ordinary desktop window drawn with
 //! Direct3D 11 + DirectComposition + Direct2D/DirectWrite.
 //!
-//! Hotkeys (set in the settings window; see `kasumi::config::Hotkeys`): by default Ctrl+Shift+F11
-//! shows/hides the overlay, Ctrl+Shift+F8 / F9 / F10 show/hide the stats panel, frame pacing and
-//! latency, and Ctrl+Shift+F12 quits. They are let go while the settings window is in front, so it
+//! Hotkeys (set in the settings window; see `kasumi::config::Hotkeys`): by default Alt+K
+//! shows/hides the overlay and Alt+1 / 2 / 3 show/hide the stats panel, frame pacing and
+//! latency. Quit is in the tray menu. They are let go while the settings window is in front, so it
 //! can record new ones. The overlay is only shown while the game
 //! is the window in front; alt-tabbing away hides it and returning brings it back.
 //! Event tracing runs in a background thread of this process (see src/collector_loop.rs). The settings
@@ -539,11 +539,7 @@ unsafe fn run(text: &Mutex<String>, settings: &mut Option<SettingsProcess>) -> R
     if _tray.is_none() {
         eprintln!("Could not add the tray icon");
     }
-    println!(
-        "Overlay running. {} shows/hides it, {} quits.",
-        or_none(&cfg.hotkeys.toggle),
-        or_none(&cfg.hotkeys.quit)
-    );
+    println!("Overlay running. {} shows/hides it.", or_none(&cfg.hotkeys.toggle));
 
     // The overlay is shown only while the game is the window in front, and only when it is switched on
     // (cfg.enabled: the hotkey, the tray menu and the settings window share it).
@@ -579,7 +575,6 @@ unsafe fn run(text: &Mutex<String>, settings: &mut Option<SettingsProcess>) -> R
             match msg.message {
                 WM_QUIT => return Ok(()),
                 WM_HOTKEY => match HotkeySet::action(msg.wParam.0) {
-                    Some(HotkeyAction::Quit) => return Ok(()),
                     Some(HotkeyAction::Toggle) => {
                         toggle_shown(&mut cfg, game_in_front, &mut forced);
                         saved_here = true;
@@ -770,7 +765,7 @@ fn toggle_part(cfg: &mut Config, part: HotkeyAction) {
         HotkeyAction::Panel => cfg.show_panel = !cfg.show_panel,
         HotkeyAction::Pacing => cfg.pacing.shown = !cfg.pacing.shown,
         HotkeyAction::Latency => cfg.latency.shown = !cfg.latency.shown,
-        HotkeyAction::Toggle | HotkeyAction::Quit => return,
+        HotkeyAction::Toggle => return,
     }
     let _ = cfg.save();
 }
@@ -2817,7 +2812,7 @@ unsafe fn show_tray_menu(hwnd: HWND) {
         text.encode_utf16().chain([0]).collect()
     };
     let toggle = label("Show / hide overlay", &keys.toggle);
-    let quit = label("Quit", &keys.quit);
+    let quit: Vec<u16> = "Quit".encode_utf16().chain([0]).collect();
     let _ = AppendMenuW(menu, MF_STRING, CMD_TOGGLE, PCWSTR(toggle.as_ptr()));
     let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT, PCWSTR(quit.as_ptr()));
     let mut pt = POINT::default();
