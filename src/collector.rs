@@ -1153,6 +1153,11 @@ const MIN_SHOWING: i32 = 4;
 /// window over part of the game, such as the settings window) leaves the game visible, so this
 /// stays true; a window covering (nearly) the whole game makes it false.
 pub fn window_in_front(pid: u32) -> bool {
+    window_in_front_of(pid, None)
+}
+
+/// `window_in_front` with the process's main window already looked up (`None`: look it up).
+fn window_in_front_of(pid: u32, main: Option<(windows::Win32::Foundation::HWND, windows::Win32::Foundation::RECT)>) -> bool {
     use windows::Win32::Foundation::{POINT};
     use windows::Win32::UI::WindowsAndMessaging::{
         GA_ROOT, GetAncestor, GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId,
@@ -1168,7 +1173,7 @@ pub fn window_in_front(pid: u32) -> bool {
         if !fg.0.is_null() && pid_of(fg) == pid {
             return true;
         }
-        let Some((_, r)) = main_window(pid) else { return false };
+        let Some((_, r)) = main.or_else(|| main_window(pid)) else { return false };
         // What is on top at a grid of points across the game window right now? The game counts as
         // in front while enough of it still shows, so a window over part of it (the settings window,
         // a chat) does not hide the overlay; one covering (nearly) all of it does.
@@ -1211,9 +1216,19 @@ pub fn window_in_front(pid: u32) -> bool {
 /// window is on: the whole monitor when the window covers it, else the work area (without the
 /// taskbar).
 pub fn overlay_area(pid: u32) -> Option<(i32, i32, i32, i32)> {
+    area_of(main_window(pid)?.0)
+}
+
+/// The game window's handle, the overlay area and whether the game is in front, from one walk over
+/// the desktop's windows (three separate lookups walked it three times).
+pub fn game_window_info(pid: u32) -> (Option<isize>, Option<(i32, i32, i32, i32)>, bool) {
+    let main = main_window(pid);
+    (main.map(|(h, _)| h.0 as isize), main.and_then(|(h, _)| area_of(h)), window_in_front_of(pid, main))
+}
+
+fn area_of(hwnd: windows::Win32::Foundation::HWND) -> Option<(i32, i32, i32, i32)> {
     use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
     use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
-    let (hwnd, _) = main_window(pid)?;
     unsafe {
         let mut r = windows::Win32::Foundation::RECT::default();
         if GetWindowRect(hwnd, &mut r).is_err() {
@@ -1268,8 +1283,28 @@ pub fn process_path(pid: u32) -> Option<String> {
 }
 
 /// The file name of a process's executable ("game.exe").
+///
+/// The collector loop asks for the same few pids 30 times a second, and each lookup is three system
+/// calls, so answers are kept for `NAME_TTL`. A pid is not reused by another program within that.
 pub fn process_name(pid: u32) -> Option<String> {
-    process_path(pid)?.rsplit('\\').next().map(str::to_string)
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+    const NAME_TTL: Duration = Duration::from_secs(2);
+    static NAMES: OnceLock<Mutex<HashMap<u32, (Instant, Option<String>)>>> = OnceLock::new();
+    let cache = NAMES.get_or_init(Default::default);
+    if let Some((at, name)) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&pid) {
+        if at.elapsed() < NAME_TTL {
+            return name.clone();
+        }
+    }
+    let name = process_path(pid).and_then(|p| p.rsplit('\\').next().map(str::to_string));
+    let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if c.len() > 64 {
+        c.retain(|_, (at, _)| at.elapsed() < NAME_TTL);
+    }
+    c.insert(pid, (Instant::now(), name.clone()));
+    name
 }
 
 /// The file names (lower case) of every running process's executable, for telling which listed games

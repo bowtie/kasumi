@@ -2,7 +2,7 @@
 //!
 //! Every long-lived thread calls [`name_current`]; the name also shows up in profilers (WPA,
 //! Superluminal) through `SetThreadDescription`. With the environment variable
-//! `KASUMI_THREAD_CPU=1` set, [`start_logger`] appends one line per thread every 10 s to
+//! `KASUMI_THREAD_CPU=1` set (or a file `kasumi-thread-cpu.on` in the temp folder), [`start_logger`] appends one line per thread every 10 s to
 //! `kasumi-thread-cpu.log` in the temp folder: the thread's CPU use as a percentage of one core
 //! over that interval, split into user and kernel time. Off by default, and costs nothing then
 //! beyond the one `SetThreadDescription` call per thread.
@@ -49,7 +49,9 @@ fn times(tid: u32) -> Option<(u64, u64)> {
 
 /// Starts the logger if `KASUMI_THREAD_CPU` is set to something other than empty or 0.
 pub fn start_logger() {
-    if std::env::var("KASUMI_THREAD_CPU").is_ok_and(|v| !v.is_empty() && v != "0") {
+    // The program relaunches itself elevated, which drops the environment; a marker file survives.
+    let marker = std::env::temp_dir().join("kasumi-thread-cpu.on").exists();
+    if marker || std::env::var("KASUMI_THREAD_CPU").is_ok_and(|v| !v.is_empty() && v != "0") {
         name_current("render");
         std::thread::spawn(|| {
             name_current("thread-cpu log");

@@ -155,11 +155,8 @@ pub fn run(stop: &AtomicBool, on_line: &mut dyn FnMut(&str) -> bool) -> Result<(
         };
         let window = game.map(|(pid, _)| {
             if win_info.as_ref().is_none_or(|(at, p, _)| *p != pid || at.elapsed() >= WINDOW_INTERVAL) {
-                let info = WindowInfo {
-                    handle: crate::collector::game_window(pid),
-                    area: crate::collector::overlay_area(pid),
-                    in_front: crate::collector::window_in_front(pid),
-                };
+                let (handle, area, in_front) = crate::collector::game_window_info(pid);
+                let info = WindowInfo { handle, area, in_front };
                 win_info = Some((Instant::now(), pid, info));
             }
             win_info.as_ref().map(|w| w.2).unwrap_or_default()
