@@ -7,6 +7,8 @@
   only hides it, so opening it again no longer starts the window over, which took a couple of
   seconds. It comes back where you left it.
 - **Starting Kasumi is quicker.** There is no background service to start and wait for any more.
+- **Less CPU while a game runs.** The overlay no longer looks up the game's name and window over and
+  over, and draws at most about 80 times a second however fast the display refreshes.
 
 ### Added
 - **Updates inside Kasumi.** *Check now* on the General page finds a newer release. *Update*
