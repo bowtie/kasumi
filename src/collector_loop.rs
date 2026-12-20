@@ -165,6 +165,7 @@ pub fn run(stop: &AtomicBool, on_line: &mut dyn FnMut(&str) -> bool) -> Result<(
             line += &format!("{SEP}mon={l},{t},{r},{b}");
         }
         hw_pid.store(game.map_or(0, |(pid, _)| pid), Ordering::Relaxed);
+        crate::thread_cpu::FOLLOWED_PID.store(game.map_or(0, |(pid, _)| pid), Ordering::Relaxed);
         line += &hw_fields.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(win) = window.and_then(|w| w.handle) {
             line.push(SEP);

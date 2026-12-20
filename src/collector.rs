@@ -1036,6 +1036,52 @@ fn p99(mut v: Vec<f64>) -> f64 {
     v.get(((v.len() as f64) * 0.99) as usize).or(v.last()).copied().unwrap_or(0.0)
 }
 
+/// Turns the call stack walk on the DXGI present events on or off in the running session, keeping the
+/// same event id filter, level and keywords as at the start. For measuring what the walks cost the game.
+pub fn set_present_stacks(session: &str, on: bool) -> Result<(), String> {
+    use windows::core::{GUID, HSTRING};
+    use windows::Win32::System::Diagnostics::Etw::{
+        ControlTraceW, EnableTraceEx2, CONTROLTRACE_HANDLE, ENABLE_TRACE_PARAMETERS, ENABLE_TRACE_PARAMETERS_VERSION_2,
+        EVENT_CONTROL_CODE_ENABLE_PROVIDER, EVENT_ENABLE_PROPERTY_STACK_TRACE, EVENT_FILTER_DESCRIPTOR,
+        EVENT_FILTER_TYPE_EVENT_ID, EVENT_TRACE_CONTROL_QUERY, EVENT_TRACE_PROPERTIES,
+    };
+    let props_size = std::mem::size_of::<EVENT_TRACE_PROPERTIES>();
+    let total = props_size + 2 * 1024 * 2;
+    let mut buf = vec![0u64; total.div_ceil(8)];
+    let props = buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES;
+    // EVENT_FILTER_EVENT_ID: FilterIn, reserved, count, then the ids.
+    let ids = [DXGI_PRESENT_START, DXGI_PRESENT_STOP, DXGI_PRESENT_MPO_START, DXGI_PRESENT_MPO_STOP];
+    let mut filter = vec![1u8, 0];
+    filter.extend((ids.len() as u16).to_le_bytes());
+    for id in ids {
+        filter.extend(id.to_le_bytes());
+    }
+    unsafe {
+        (*props).Wnode.BufferSize = total as u32;
+        (*props).LoggerNameOffset = props_size as u32;
+        (*props).LogFileNameOffset = (props_size + 2048) as u32;
+        let err = ControlTraceW(CONTROLTRACE_HANDLE { Value: 0 }, &HSTRING::from(session), props, EVENT_TRACE_CONTROL_QUERY);
+        if err.0 != 0 {
+            return Err(format!("query session: error {}", err.0));
+        }
+        let handle = CONTROLTRACE_HANDLE { Value: (*props).Wnode.Anonymous1.HistoricalContext };
+        let mut desc = EVENT_FILTER_DESCRIPTOR { Ptr: filter.as_ptr() as u64, Size: filter.len() as u32, Type: EVENT_FILTER_TYPE_EVENT_ID };
+        let params = ENABLE_TRACE_PARAMETERS {
+            Version: ENABLE_TRACE_PARAMETERS_VERSION_2,
+            EnableProperty: if on { EVENT_ENABLE_PROPERTY_STACK_TRACE } else { 0 },
+            EnableFilterDesc: &mut desc,
+            FilterDescCount: 1,
+            ..Default::default()
+        };
+        let guid = GUID::from_u128(0xca11c036_0102_4a2d_a6ad_f03cfed5d3c9);
+        let err = EnableTraceEx2(handle, &guid, EVENT_CONTROL_CODE_ENABLE_PROVIDER.0, 5, 0, 0, 0, Some(&params));
+        if err.0 != 0 {
+            return Err(format!("enable provider: error {}", err.0));
+        }
+    }
+    Ok(())
+}
+
 /// Asks DxgKrnl to report the devices, contexts and hardware queues that already exist
 /// (EVENT_CONTROL_CODE_CAPTURE_STATE), as PresentMon does. The session's event id filter still applies.
 fn request_dxgk_rundown(session: &str) -> Result<(), String> {
