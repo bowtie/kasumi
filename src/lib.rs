@@ -12,4 +12,5 @@ pub mod update;
 pub mod settings_ui;
 pub mod status;
 pub mod theme;
+pub mod thread_cpu;
 pub mod themes_data;

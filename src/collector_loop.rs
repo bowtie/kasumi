@@ -86,6 +86,7 @@ pub fn run(stop: &AtomicBool, on_line: &mut dyn FnMut(&str) -> bool) -> Result<(
         let (fields, pid_cell, stop_flag) = (hw_fields.clone(), hw_pid.clone(), hw_stop.0.clone());
         let worker = HwWorker { nvml, gpu_mem, system };
         std::thread::spawn(move || {
+            crate::thread_cpu::name_current("hardware");
             let mut worker = worker; // the whole struct moves, not its fields one by one
             while !stop_flag.load(Ordering::Relaxed) {
                 let game_pid = Some(pid_cell.load(Ordering::Relaxed)).filter(|&p| p != 0);

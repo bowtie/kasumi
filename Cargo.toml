@@ -40,3 +40,9 @@ lto = "fat"
 codegen-units = 1
 strip = true
 panic = "abort"
+
+# Release speed with symbols, for profilers (WPR/WPA, Superluminal): `cargo build --profile profiling`.
+[profile.profiling]
+inherits = "release"
+strip = false
+debug = "line-tables-only"

@@ -216,7 +216,9 @@ fn main() {
     let text = Arc::new(Mutex::new(String::from("name=Kasumi\u{1f}status=starting the collector…")));
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (collector_text, collector_stop) = (text.clone(), stop.clone());
+    kasumi::thread_cpu::start_logger();
     std::thread::spawn(move || {
+        kasumi::thread_cpu::name_current("collector loop");
         while !collector_stop.load(Ordering::Relaxed) {
             kasumi::collector::startup_log("overlay", "starting in-process collector");
             let mut on_line = |line: &str| {

@@ -1677,6 +1677,7 @@ impl Collector {
         let (trace, handle) = trace;
         // Process events on our own thread; it runs until the collector is dropped.
         std::thread::spawn(move || {
+            crate::thread_cpu::name_current("etw consumer");
             let _ = UserTrace::process_from_handle(handle);
         });
 
@@ -2163,6 +2164,7 @@ fn start_image_trace(session: &str, state: Arc<Mutex<State>>) -> Option<KernelTr
         .map_err(|e| startup_log("collector", &format!("image load trace: {e:?}")))
         .ok()?;
     std::thread::spawn(move || {
+        crate::thread_cpu::name_current("etw image trace");
         let _ = KernelTrace::process_from_handle(handle);
     });
     Some(trace)
