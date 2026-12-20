@@ -140,6 +140,7 @@ fn main() {
         let text = Arc::new(Mutex::new(String::from("name=Kasumi\u{1f}status=starting the demo…")));
         let demo_text = text.clone();
         std::thread::spawn(move || run_demo(&demo_text));
+        kasumi::thread_cpu::start_logger();
         let mut settings = None;
         if let Err(e) = unsafe { run(&text, &mut settings) } {
             error_box(&format!("Overlay failed: {e}"));
