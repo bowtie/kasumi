@@ -326,9 +326,9 @@ fn game_groups(rec: &Record, hist: &History, cfg: &Config, limit: [f32; 2], fram
         let shown = if system { used } else { game };
         chip(label, format!("{} GB", num(shown, 1)), color, pct.map_or(th().dim, load), 0.0)
     };
-    let usage = |label: &str, color: u32, key: &str, limit: f32| {
+    let usage = |label: &str, color: u32, key: &str, limit: f32, warn: fn(f32) -> u32| {
         let u = rec.f(key);
-        chip(label, format!("{}%", num(u, 0)), color, u.map_or(th().comment, load), limit)
+        chip(label, format!("{}%", num(u, 0)), color, u.map_or(th().comment, warn), limit)
     };
     let ring = hist.lows(LOW_CUTOFFS);
     let frame_gen = frame_gen_label(rec);
@@ -354,7 +354,7 @@ fn game_groups(rec: &Record, hist: &History, cfg: &Config, limit: [f32; 2], fram
                 };
                 chip("FPS", fps, th().green, if lost_notice(rec).is_some() { th().yellow } else { th().fg }, 0.0)
             }
-            BarGroup::Api if lost_notice(rec).is_some() => badge("DATA LOST", th().orange),
+            BarGroup::Api if lost_notice(rec).is_some() => badge(if rec.s("halt").is_some() { "NO FRAMES" } else { "DATA LOST" }, th().orange),
             BarGroup::Api => match rec.s("api") {
                 Some(api) => badge(api_short(api), th().blue),
                 None => continue,
@@ -377,8 +377,8 @@ fn game_groups(rec: &Record, hist: &History, cfg: &Config, limit: [f32; 2], fram
                 chip("LOW", format!("{} / {}", num(one, 0), num(tenth, 0)), th().yellow, color, 0.0)
             }
             // The part that limits the frame rate: its chip deepens.
-            BarGroup::Gpu => usage("GPU", th().teal, "gpu_util", limit[0]),
-            BarGroup::Cpu => usage("CPU", th().orange, "cpu_pct", limit[1]),
+            BarGroup::Gpu => usage("GPU", th().teal, "gpu_util", limit[0], |_| th().dim),
+            BarGroup::Cpu => usage("CPU", th().orange, "cpu_pct", limit[1], load),
             BarGroup::Vram => mem("VRAM", th().blue, "vram_used", "vram_total", "vram_game", cfg.bar_vram_system),
             BarGroup::Ram => mem("RAM", th().magenta, "ram_used", "ram_total", "ram_game", cfg.bar_ram_system),
             BarGroup::Latency => {

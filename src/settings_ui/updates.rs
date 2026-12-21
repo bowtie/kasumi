@@ -301,7 +301,6 @@ impl Settings {
             .py(px(4.0))
             .child(setting_row(
                 "refresh",
-                th().green,
                 "Check for updates",
                 div().w(px(100.0)).flex_none().child(slide_switch(
                     4,

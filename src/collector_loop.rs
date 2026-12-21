@@ -74,6 +74,8 @@ pub enum Source {
     /// Times to draw but not to judge by: events were lost, or frame generation runs and the screen times
     /// are incomplete.
     Unsteady,
+    /// The same while the game is in the background, or has only just come back: the statistics wait for it.
+    Away,
 }
 
 /// How long after the game gets focus, or events were lost, the frame times are unsteady: the statistics
@@ -84,9 +86,11 @@ const SETTLE: Duration = Duration::from_millis(1200);
 /// `settled`: focused, and nothing lost, for a while.
 fn source_of(frame_gen: bool, shown: bool, focused: bool, settled: bool, lost: bool) -> Source {
     match (frame_gen, shown && focused && settled) {
+        (true, _) if !focused => Source::Away,
         _ if lost => Source::Unsteady,
         (false, _) => Source::Present,
         (true, true) => Source::Screen,
+        (true, false) if !settled => Source::Away,
         (true, false) => Source::Unsteady,
     }
 }
@@ -98,6 +102,8 @@ struct FrameCursors {
     unsteady: Option<Instant>,
     /// Whether frame generation runs, and since when the ratio says otherwise.
     frame_gen: (bool, Option<Instant>),
+    /// The last record with frames, its process and when it was made, to hold on to while the game halts.
+    last: Option<(u32, String, Instant)>,
     ft: i64,
     fp: i64,
     fl: [i64; 5],
@@ -105,18 +111,19 @@ struct FrameCursors {
 
 impl Default for FrameCursors {
     fn default() -> Self {
-        FrameCursors { game: String::new(), unsteady: None, frame_gen: (false, None), ft: i64::MIN, fp: i64::MIN, fl: [i64::MIN; 5] }
+        FrameCursors { game: String::new(), unsteady: None, frame_gen: (false, None), last: None, ft: i64::MIN, fp: i64::MIN, fl: [i64::MIN; 5] }
     }
 }
 
 impl FrameCursors {
     /// Whether frame generation runs, by the ratio of presented to real frames. A change counts once it has
-    /// lasted a second: the ratio wavers when the frame rate jumps.
-    fn frame_gen(&mut self, now_on: bool) -> bool {
+    /// lasted a second: the ratio wavers when the frame rate jumps. Games switch it off in the background and
+    /// take a moment to start it again, which is no change: it only goes off while `settled`, after 3 seconds.
+    fn frame_gen(&mut self, now_on: bool, settled: bool) -> bool {
         let (on, since) = &mut self.frame_gen;
-        if now_on == *on {
+        if now_on == *on || (*on && !settled) {
             *since = None;
-        } else if since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(1) {
+        } else if since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(if *on { 3 } else { 1 }) {
             (*on, *since) = (now_on, None);
         }
         *on
@@ -124,6 +131,7 @@ impl FrameCursors {
 
     fn reset(&mut self) {
         self.frame_gen = (false, None);
+        self.last = None;
         self.ft = i64::MIN;
         self.fp = i64::MIN;
         self.fl = [i64::MIN; 5];
@@ -290,7 +298,7 @@ pub fn run(stop: &AtomicBool, on_line: &mut dyn FnMut(&str, Frames) -> bool) -> 
                 if stats.as_ref().is_some_and(|s| s.presented_fps > 0) {
                     game = Some((pid, Instant::now()));
                     record(pid, pid == fg, stats, &mut apis, &mut detected, detail, &mut cursors, &mut frames)
-                } else if last_frames.elapsed() > GAME_TIMEOUT {
+                } else if last_frames.elapsed() > if pid == fg { HALT_TIMEOUT } else { GAME_TIMEOUT } {
                     game = None;
                     detail_at = None;
                     cursors.reset();
@@ -361,8 +369,10 @@ struct WindowInfo {
 /// How often the game's window is looked up again.
 const WINDOW_INTERVAL: Duration = Duration::from_millis(150);
 
-/// A game stops being shown after this long without frames (closed, or stuck on a loading screen).
-const GAME_TIMEOUT: Duration = Duration::from_secs(5);
+/// A game stops being shown after this long halted without focus (most likely closed), and while it has the
+/// focus (loading). Both on top of `HALT`.
+const GAME_TIMEOUT: Duration = Duration::from_secs(3);
+const HALT_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How often to look for a game that is on screen but not focused, while none is shown.
 const SCAN_INTERVAL: Duration = Duration::from_secs(1);
@@ -457,6 +467,11 @@ fn record(pid: u32, focused: bool, stats: Option<Stats>, apis: &mut crate::hw::A
         let _ = write!(r, "{SEP}{k}={v}");
     };
     let Some(st) = stats.filter(|s| s.presented_fps > 0) else {
+        // A game that halts (a loading screen, shaders compiling) keeps its last figures and its history, as
+        // in PresentMon, with the frame rate at 0 and how long it has been.
+        if let Some((_, last, at)) = cursors.last.as_ref().filter(|(p, ..)| *p == pid) {
+            return halted(last, at.elapsed());
+        }
         cursors.reset();
         frames.reset = true;
         field("status", "no frames yet".into());
@@ -498,11 +513,10 @@ fn record(pid: u32, focused: bool, stats: Option<Stats>, apis: &mut crate::hw::A
         }
     }
     // Frames on screen are tracked for direct flips only. A game that DWM composes (windowed, or
-    // fullscreen without focus) shows none; its presented frames stand in.
-    if st.displayed_fps > 0 {
-        field("ms", format!("{:.3}", st.display_avg_ms));
-    } else {
-        field("ms", format!("{:.3}", st.present_avg_ms));
+    // fullscreen without focus) shows none; its presented frames stand in. A single frame has no time.
+    let ms = if st.displayed_fps > 0 { st.display_avg_ms } else { st.present_avg_ms };
+    if ms > 0.0 {
+        field("ms", format!("{ms:.3}"));
     }
     field("gpu_ms", format!("{:.2}", st.gpu_ms));
     if let Some(c) = &st.cpu {
@@ -514,7 +528,9 @@ fn record(pid: u32, focused: bool, stats: Option<Stats>, apis: &mut crate::hw::A
     if let Some(cap) = st.cap_fps() {
         field("cap", format!("{cap:.0}"));
     }
-    field("pms", format!("{:.3}", st.present_avg_ms));
+    if st.present_avg_ms > 0.0 {
+        field("pms", format!("{:.3}", st.present_avg_ms));
+    }
     // Without focus Windows may compose the game's frames and some screen times go missing. The animation
     // error compares two frames that were shown, whatever came between, so it only needs most of them;
     // dropped frames would count every missing one, so they need the focus.
@@ -552,7 +568,11 @@ fn record(pid: u32, focused: bool, stats: Option<Stats>, apis: &mut crate::hw::A
         cursors.unsteady = Some(Instant::now());
     }
     let settled = cursors.unsteady.is_none_or(|t| t.elapsed() >= SETTLE);
-    let frame_gen = cursors.frame_gen(st.frame_gen_ratio().is_some_and(|r| r > 1.05));
+    let frame_gen = match st.frame_gen_ratio() {
+        // Too slow to tell: as it was.
+        None if st.presented_fps < 10 => cursors.frame_gen.0,
+        ratio => cursors.frame_gen(ratio.is_some_and(|r| r > 1.05), focused && settled),
+    };
     frames.source = source_of(frame_gen, st.displayed_fps * 2 > st.presented_fps, focused, settled, st.lost);
     if st.present_gaps.is_empty() {
         send_new(&st.frame_times, &mut cursors.ft, &mut frames.ft);
@@ -566,7 +586,16 @@ fn record(pid: u32, focused: bool, stats: Option<Stats>, apis: &mut crate::hw::A
     for (i, series) in [&pts.sim, &pts.submit, &pts.scanout, &pts.cpu, &pts.gpu].into_iter().enumerate() {
         send_new(series, &mut cursors.fl[i], &mut frames.fl[i]);
     }
+    cursors.last = Some((pid, r.clone(), Instant::now()));
     r
+}
+
+/// The record of a game that has shown no frame for a while, from its last one: a field given twice counts as
+/// given last, an empty one as missing.
+fn halted(last: &str, since: Duration) -> String {
+    // The last record came as the newest frame left the stats window.
+    let secs = (since + crate::collector::HALT).as_secs();
+    format!("{last}{SEP}fps=0{SEP}ms={SEP}pms={SEP}real={SEP}ratio={SEP}verdict={SEP}cap={SEP}dropped={SEP}halt={secs}")
 }
 
 /// Adds the samples newer than `cursor` to `out` and moves the cursor to the last one. The collector
@@ -645,18 +674,38 @@ mod tests {
         // (frame generation, shown, focused, settled, lost)
         assert_eq!(source_of(false, false, false, false, false), Source::Present);
         assert_eq!(source_of(true, true, true, true, false), Source::Screen);
-        assert_eq!(source_of(true, true, false, true, false), Source::Unsteady, "without focus screen times go missing");
-        assert_eq!(source_of(true, true, true, false, false), Source::Unsteady, "just focused");
+        assert_eq!(source_of(true, true, false, true, false), Source::Away, "without focus screen times go missing");
+        assert_eq!(source_of(true, true, false, false, true), Source::Away, "without focus, events lost");
+        assert_eq!(source_of(true, true, true, false, false), Source::Away, "just focused");
         assert_eq!(source_of(true, false, true, true, false), Source::Unsteady, "composed: few screen times");
         assert_eq!(source_of(false, true, true, true, true), Source::Unsteady, "events lost");
         // A ratio that wavers for a moment changes nothing.
         let mut c = FrameCursors::default();
-        assert!(!c.frame_gen(true));
-        assert!(!c.frame_gen(false));
-        assert!(!c.frame_gen(true));
-        c.frame_gen.1 = Instant::now().checked_sub(Duration::from_secs(2));
-        assert!(c.frame_gen(true));
-        assert!(c.frame_gen(false));
+        let ago = |secs| Instant::now().checked_sub(Duration::from_secs(secs));
+        assert!(!c.frame_gen(true, true));
+        assert!(!c.frame_gen(false, true));
+        assert!(!c.frame_gen(true, true));
+        c.frame_gen.1 = ago(2);
+        assert!(c.frame_gen(true, true));
+        assert!(c.frame_gen(false, true));
+        // Off in the background for however long: still on, and coming back starts the count anew.
+        c.frame_gen.1 = ago(60);
+        assert!(c.frame_gen(false, false));
+        assert!(c.frame_gen(false, true));
+        c.frame_gen.1 = ago(4);
+        assert!(!c.frame_gen(false, true), "switched off in the game");
+    }
+
+    #[test]
+    fn a_halted_game_keeps_its_figures() {
+        let last = format!("name=game{SEP}api=Direct3D 12{SEP}fps=60{SEP}pms=16.7{SEP}lat=9.1");
+        let line = halted(&last, Duration::from_secs(4));
+        let last_of = |key: &str| line.split(SEP).filter_map(|f| f.split_once('=')).rfind(|f| f.0 == key).map(|f| f.1);
+        assert_eq!(last_of("fps"), Some("0"));
+        assert_eq!(last_of("pms"), Some(""));
+        assert_eq!(last_of("lat"), Some("9.1"));
+        assert_eq!(last_of("api"), Some("Direct3D 12"));
+        assert_eq!(last_of("halt"), Some("7"));
     }
 
     #[test]

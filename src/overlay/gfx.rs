@@ -50,7 +50,6 @@ pub struct Gfx {
     /// Brushes made once and recoloured per draw call, instead of a new COM object each time.
     pub brush: ID2D1SolidColorBrush,
     pub shadow: ID2D1SolidColorBrush,
-    pub outline: ID2D1SolidColorBrush,
     /// Text layouts by format and string: shaped once, drawn for every shadow pass and every frame.
     pub layouts: std::cell::RefCell<HashMap<usize, HashMap<String, (IDWriteTextLayout, f32)>>>,
     pub layout_count: std::cell::Cell<usize>,
@@ -60,6 +59,8 @@ pub struct Gfx {
     pub scratch: std::cell::RefCell<Scratch>,
     pub f_head: IDWriteTextFormat,
     pub f_big: IDWriteTextFormat,
+    /// A widget's one leading figure.
+    pub f_mid: IDWriteTextFormat,
     pub f_val: IDWriteTextFormat,
     pub f_unit: IDWriteTextFormat,
     /// The widgets' body text.
@@ -102,8 +103,8 @@ pub struct Shared {
     d2d_device: ID2D1Device,
     dcomp: IDCompositionDevice,
     dw: IDWriteFactory,
-    /// Head, big, val, unit, small, text, bar.
-    formats: [IDWriteTextFormat; 7],
+    /// Head, big, val, unit, small, text, bar, mid.
+    formats: [IDWriteTextFormat; 8],
 }
 
 pub unsafe fn create_shared() -> Result<Shared> {
@@ -140,13 +141,14 @@ pub unsafe fn create_shared() -> Result<Shared> {
         Ok(f)
     };
     let formats = [
-        format(17.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
+        format(15.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
         format(46.0, DWRITE_FONT_WEIGHT_BOLD)?,
         format(17.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
         format(12.0, DWRITE_FONT_WEIGHT_MEDIUM)?,
         format(12.0, DWRITE_FONT_WEIGHT_MEDIUM)?,
         format(13.0, DWRITE_FONT_WEIGHT_MEDIUM)?,
         format(14.0, DWRITE_FONT_WEIGHT_MEDIUM)?,
+        format(26.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
     ];
     Ok(Shared { dxgi_device, dxgi_factory, d2d_device, dcomp, dw, formats })
 }
@@ -189,7 +191,6 @@ pub unsafe fn create_gfx(sh: &Shared, swapchain: IDXGISwapChain1, dc: ID2D1Devic
         factory: dc.GetFactory()?,
         brush: solid()?,
         shadow: solid()?,
-        outline: solid()?,
         layouts: Default::default(),
         layout_count: Default::default(),
         fades: Default::default(),
@@ -202,6 +203,7 @@ pub unsafe fn create_gfx(sh: &Shared, swapchain: IDXGISwapChain1, dc: ID2D1Devic
         f_small: f[4].clone(),
         f_text: f[5].clone(),
         f_bar: f[6].clone(),
+        f_mid: f[7].clone(),
         dw: sh.dw.clone(),
         _dcomp: sh.dcomp.clone(),
         _target: target,

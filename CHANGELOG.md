@@ -12,7 +12,11 @@
 - **GPU latency in the latency widget.** Shows how long the GPU takes from the game's Present call until that frame's GPU work is done (PresentMon's *Render Present Latency*), separately from the time to reach the screen. The widget now calls that time *To screen* instead of *Scanout*; its frame-interval cell was removed because Frame pacing already shows it.
 
 ### Changed
-- **Readouts update at a readable pace.** The numbers on the panel and widgets now refresh ten times a second by default, like PresentMon's overlay (*Readouts* on the General page: 0.1 s, 0.5 s, 1 s or 2 s) instead of thirty times a second; the graphs keep their own faster clock.
+- **All graphs move at the same speed.** Frame pacing and latency moved by frames, so they raced at high frame rates; now they scroll with the clock like the stats panel's.
+- **Colours mean one thing.** Limits and dropped frames are yellow, so orange is the CPU's; the latency graph's *To screen* line is purple, apart from the CPU's; a fully used GPU is no longer red. What limits the frame rate looks and reads the same in the panel and the latency widget.
+- **Clearer names.** The latency widget's *Total frame* is now *Total latency*, and in the settings *Verdict* is *Bottleneck* and *Readouts* is *Update rate*. Frame pacing's figures cover the last 2 seconds, as its graph does, rather than 120 frames, and its title row no longer repeats the time to screen.
+- **A calmer look.** Values stand out, labels and units step back, and colour is kept for the graphs and for what needs a look. Slim bars and space replace the heavy bars and divider lines, the graphs fill their boxes, frame pacing's figures each have a fixed place, and the settings window follows the same style.
+- **Readouts update at a readable pace.** The numbers on the panel and widgets now refresh ten times a second by default, like PresentMon's overlay (*Update rate* on the General page: 0.1 s, 0.5 s, 1 s or 2 s) instead of thirty times a second; the graphs keep their own faster clock.
 - **Lows cover the last minute.** They were worked out over the last 1000 frames, which is 17 seconds at 60 fps but only 3 at 360. A low shows once it is the average of at least two frames, so the 0.1% low takes about 25 seconds to appear at 60 fps.
 - **Lows and hitches follow the screen with frame generation.** They now use the times frames reach the display instead of the Present calls, which come in uneven pairs. Frame pacing's graph and variation do too.
 - **Lost data is shown.** When Windows drops tracing events, the panel and widgets say so, leave out the figures that would be wrong and keep those frames out of the lows.
@@ -22,6 +26,11 @@
 - **Less CPU while a game runs.** Readouts and the latency widget's numbers redraw only when their clock ticks, and the collector no longer gathers per-frame averages nothing displays.
 
 ### Fixed
+- **Loading screens and shader compiling no longer wipe the overlay.** When a game stops drawing, the last figures and graphs stay, the frame rate reads 0 and the panel says how long it has been, instead of "no frames yet". Below 8 fps the figures cover up to 3 seconds, so they hold still, and a game crawling through a load is no longer called "vsync".
+- **Tabbing out no longer starts the lows over.** With frame generation, the average, the lows and the time they cover now wait while the game is in the background and go on when you return.
+- **Hitches of over a second count.** They could miss the graphs and the lows.
+- **Frame pacing fits slow games.** Its scale grows when frames take longer than the graph is tall.
+- **The latency graph can be read.** It shows three lines (GPU busy, CPU busy, to screen) instead of seven, on a scale of round times that one spike no longer squashes flat. In every graph the tallest spike has its time beside it.
 - **The overlay no longer blinks when focusing or unfocusing the game.** It returns above the game on the next display refresh, shows its first frame complete, and stops re-inserting itself into the z-order when nothing changed.
 - **Clicking the game no longer makes the widgets vanish for a moment.** They now stay above the game while it takes focus, and step behind another window only where that window covers them.
 - **A capped game no longer reads as CPU bound.** For games without NVIDIA Reflex, CPU busy leaves out the time the game only waits, for example for its own frame limiter, and the latency widget names the cap (*60 fps cap*).

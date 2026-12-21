@@ -52,12 +52,12 @@ pub(super) fn hover_fade<E: IntoElement + 'static>(el: E, hover: Option<Hover>, 
 }
 
 /// One setting: its icon tile, name and a line under it, with its control at the right.
-pub(super) fn setting_row(symbol: &'static str, color: u32, title: &'static str, control: impl IntoElement) -> Div {
+pub(super) fn setting_row(symbol: &'static str, title: &'static str, control: impl IntoElement) -> Div {
     h_flex()
         .py(px(8.0))
         .gap(px(10.0))
         .items_center()
-        .child(chip(symbol, color))
+        .child(chip(symbol, th().text_2))
         .child(
             v_flex()
                 .flex_1()
@@ -293,10 +293,10 @@ pub(super) fn scrollbar_overlay(id: &'static str, handle: &gpui::ScrollHandle) -
 
 /// A group of settings on the Settings page: a card with the group's icon and name over its rows.
 pub(super) fn group(title: &'static str, content: impl IntoElement) -> Div {
-    let (symbol, color) = match title {
-        "General" => ("tune", th().magenta),
-        "Hotkeys" => ("keyboard", th().teal),
-        _ => ("desktop_windows", th().blue),
+    let symbol = match title {
+        "General" => "tune",
+        "Hotkeys" => "keyboard",
+        _ => "desktop_windows",
     };
     v_flex()
         .px(px(12.0))
@@ -309,7 +309,7 @@ pub(super) fn group(title: &'static str, content: impl IntoElement) -> Div {
             h_flex()
                 .gap(px(10.0))
                 .items_center()
-                .child(chip(symbol, color))
+                .child(chip(symbol, th().text_2))
                 .child(div().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(th().text)).child(title)),
         )
         .child(content)
@@ -388,8 +388,8 @@ pub(super) fn slide_switch(
         .into_any_element()
 }
 
-/// One section of the panel, the same in every style: a tick box in its colour, its name, and for
-/// the Bar a grip to drag it by. Tinted in its colour while it shows, dim while it doesn't. `on` is
+/// One section of the panel, the same in every style: a tick box, its colour on the panel, its name, and
+/// for the Bar a grip to drag it by. Dim while it doesn't show. `on` is
 /// None for an item that always shows. The caller makes the click flip it.
 pub(super) fn tick_row(id: impl Into<gpui::ElementId>, name: &'static str, hex: u32, on: Option<bool>, grip: bool) -> gpui::Stateful<Div> {
     let shown = on.unwrap_or(true);
@@ -401,8 +401,8 @@ pub(super) fn tick_row(id: impl Into<gpui::ElementId>, name: &'static str, hex: 
         .items_center()
         .rounded(px(6.0))
         .cursor_pointer()
-        .bg(if shown { rgb(hex).opacity(0.12) } else { rgb(th().bg_deep).opacity(0.6) })
-        .hover(move |s| s.bg(if shown { rgb(hex).opacity(0.2) } else { rgb(th().bg_deep).opacity(1.0) }))
+        .bg(rgb(th().bg_deep).opacity(if shown { 0.45 } else { 0.0 }))
+        .hover(|s| s.bg(rgb(th().bg_deep).opacity(0.8)))
         .when(grip, |d| d.child(icon("grip", 14.0, th().faint)))
         .child(
             div()
@@ -412,9 +412,10 @@ pub(super) fn tick_row(id: impl Into<gpui::ElementId>, name: &'static str, hex: 
                 .flex()
                 .items_center()
                 .justify_center()
-                .when(shown, |d| d.bg(rgb(hex)).child(icon("check", 10.0, th().bg_deep)))
+                .when(shown, |d| d.bg(rgb(th().primary)).child(icon("check", 10.0, th().on_primary)))
                 .when(!shown, |d| d.border_1().border_color(rgb(th().faint))),
         )
+        .child(div().flex_none().size(px(8.0)).rounded(px(2.5)).bg(rgb(hex).opacity(if shown { 1.0 } else { 0.35 })))
         .child(
             div()
                 .flex_1()

@@ -75,7 +75,7 @@ const DEFAULT: Colors = Colors {
 };
 
 /// Colour `a` mixed with `b`: `t` = 0 is `a`, 1 is `b`.
-fn mix(a: u32, b: u32, t: f32) -> u32 {
+pub fn mix(a: u32, b: u32, t: f32) -> u32 {
     let ch = |shift: u32| {
         let (x, y) = (((a >> shift) & 0xff) as f32, ((b >> shift) & 0xff) as f32);
         (x + (y - x) * t).round().clamp(0.0, 255.0) as u32
@@ -324,18 +324,6 @@ pub fn list() -> &'static [(&'static str, &'static str, Colors)] {
 /// Whether `id` names a theme (the empty id, Kasumi's own, does).
 pub fn exists(id: &str) -> bool {
     all().iter().any(|t| t.0 == id)
-}
-
-/// The theme's own scale for loads and spreads, from good to bad: its green, yellow, orange and red,
-/// in steps, so every widget stays in the theme's palette. The widgets use it for the frame-time line,
-/// the load gauges, the lows bars and the variation.
-pub fn heat(colors: &Colors, t: f32) -> u32 {
-    match t {
-        t if t < 0.3 => colors.green,
-        t if t < 0.55 => colors.yellow,
-        t if t < 0.8 => colors.orange,
-        _ => colors.red,
-    }
 }
 
 #[cfg(test)]

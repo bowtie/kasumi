@@ -9,8 +9,9 @@ pub fn th() -> &'static kasumi::theme::Colors {
 }
 
 /// Strength of the text shadow: the more see-through the panel, the more the text needs it to stay readable.
+/// On a solid panel it is faint, so small text stays crisp.
 pub fn shadow_alpha(opacity: f32) -> f32 {
-    0.55 + (1.0 - opacity.clamp(0.0, 1.0)) * 0.35
+    (0.15 + (1.0 - opacity.clamp(0.0, 1.0)) * 1.5).min(0.85)
 }
 
 pub fn rgb(hex: u32, a: f32) -> D2D1_COLOR_F {
@@ -26,14 +27,14 @@ pub fn pt(x: f32, y: f32) -> Vector2 {
     Vector2::new(x, y)
 }
 
-/// Green when relaxed, yellow when busy, red when maxed out.
+/// Plain while relaxed, yellow when busy, red when maxed out: colour is kept for what needs a look.
 pub fn load_color(pct: f32) -> u32 {
     if pct >= 95.0 {
         th().red
     } else if pct >= 80.0 {
         th().yellow
     } else {
-        th().green
+        th().fg
     }
 }
 
@@ -67,11 +68,6 @@ pub fn mix_rgb(a: u32, b: u32, t: f32) -> u32 {
     let ch = |c: u32, s: u32| ((c >> s) & 0xff) as f32;
     let m = |s: u32| ((ch(a, s) + (ch(b, s) - ch(a, s)) * t).round() as u32) << s;
     m(16) | m(8) | m(0)
-}
-
-/// A colour on the theme's scale from good (green) to bad (red), 0 to 1.
-pub fn heat(t: f32) -> u32 {
-    kasumi::theme::heat(th(), t)
 }
 
 /// The GPU's and the CPU's colours, the same in every widget (the stats panel's GPU and CPU rows).

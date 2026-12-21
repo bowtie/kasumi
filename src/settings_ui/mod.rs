@@ -147,14 +147,6 @@ impl Part {
         }
     }
 
-    fn color(self) -> u32 {
-        match self {
-            Part::Panel => th().blue,
-            Part::Pacing => th().green,
-            Part::Latency => th().orange,
-        }
-    }
-
     fn shown(self, cfg: &Config) -> bool {
         match self {
             Part::Panel => cfg.show_panel,

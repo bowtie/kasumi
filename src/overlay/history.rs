@@ -38,11 +38,18 @@ pub struct History {
     game: String,
     /// Right edge of the frame graph last drawn (100 ns units); the view only moves forward.
     pub view_end: f64,
+    /// The same for the pacing and the latency graph.
+    pub pacing_end: f64,
+    pub lat_end: f64,
+    /// How far the latency series trail the clock, eased: a frame's figures are complete only once it is shown.
+    pub lat_lag: f64,
     /// The last minute's frame times (end time in 100 ns units, ms), for the lows, the average and the
     /// hitches.
     window: VecDeque<(i64, f32)>,
     /// What the window's times are: from present to present, or from screen to screen.
     window_source: Source,
+    /// The game is in the background: the window waits for it as it is.
+    paused: bool,
     /// The newest present-to-present times, for the pacing widget's graph and variation.
     pub pframes: VecDeque<(i64, f32)>,
     /// Where frame time goes, one point per frame over the last second, for the latency widget: (time,
@@ -114,24 +121,19 @@ pub fn ring_stats(frames: &VecDeque<(i64, f32)>, pct: [f32; 2]) -> RingStats {
     }
 }
 
-/// The latency graph's series, in `History::lat` order.
-pub const LAT_SIM: usize = 0;
-
-pub const LAT_SUBMIT: usize = 1;
+/// Series of `History::lat` the latency graph draws; 0 and 1 are simulation and render submit.
 pub const LAT_SCAN: usize = 2;
 pub const LAT_CPU: usize = 3;
 pub const LAT_GPU: usize = 4;
 
-/// Space between two frames in the frame pacing and latency graphs (px): RTSS-style, one point per
-/// frame, so the graphs scroll by frames.
-pub const GRAPH_STEP: f32 = 2.0;
-
 /// Frames each graph series keeps: more than the widest graph shows.
-pub const GRAPH_KEEP: usize = 1000;
+pub const GRAPH_KEEP: usize = 4000;
 
 pub const HISTORY_LEN: usize = 60; // 6 s, one sample per 100 ms
 pub const TICKS_PER_MS: f64 = 10_000.0;
 pub const GRAPH_SPAN: f64 = 2_000.0 * TICKS_PER_MS; // the frame graph shows 2 s
+/// How far the frame graph scrolls past the newest frame.
+pub const GRAPH_HOLD: f64 = 500.0 * TICKS_PER_MS;
 pub const MIN_LAG: f64 = 40.0 * TICKS_PER_MS;
 pub const MAX_LAG: f64 = 1_000.0 * TICKS_PER_MS;
 
@@ -143,6 +145,14 @@ pub const EASE_HZ: f32 = 72.0;
 /// `EASE_HZ`; long pauses are clamped so the value does not snap to its target.
 pub fn ease_rate(rate: f32, dt: f32) -> f32 {
     1.0 - (1.0 - rate).powf(dt.clamp(0.0, 0.25) * EASE_HZ)
+}
+
+/// Takes in how late the newest data came. The lag rises quickly when that is later than expected and settles
+/// slowly, so the view does not jerk back and forth; new frames then slide in at the right edge.
+fn ease_lag(lag: &mut f64, late: i64) {
+    let measured = late as f64 + 15.0 * TICKS_PER_MS;
+    let rate = if measured > *lag { 0.3 } else { 0.02 };
+    *lag = (*lag + (measured - *lag) * rate).clamp(MIN_LAG, MAX_LAG);
 }
 
 /// The system clock in 100 ns units since 1601: the clock event tracing timestamps use.
@@ -173,7 +183,10 @@ impl History {
             self.frames.clear();
             self.graph_top = 0.0;
             self.view_end = 0.0;
+            self.pacing_end = 0.0;
+            self.lat_end = 0.0;
             self.window.clear();
+            self.paused = false;
             self.pframes.clear();
             self.lat.iter_mut().for_each(VecDeque::clear);
             self.spans_top = 0.0;
@@ -182,8 +195,16 @@ impl History {
             self.hitch_seen = 0;
             self.bar.clear_warnings();
         }
+        if let Some(&(end, ms)) = frames.fp.first() {
+            if frames.source == Source::Away {
+                self.paused = true;
+            } else if std::mem::take(&mut self.paused) {
+                self.close_gap(end - (ms as f64 * TICKS_PER_MS) as i64);
+            }
+        }
         // Lows of the two kinds of times can't be mixed: start over when frame generation goes on or off.
-        if frames.source != Source::Unsteady && frames.source != self.window_source && !frames.fp.is_empty() {
+        let steady = matches!(frames.source, Source::Present | Source::Screen);
+        if steady && frames.source != self.window_source && !frames.fp.is_empty() {
             self.window_source = frames.source;
             self.window.clear();
             self.hitch_seen = 0;
@@ -204,18 +225,14 @@ impl History {
         // Measure the delivery lag only when new frames came in: a stutter (no frames for a while) is not
         // a delivery delay, and counting it would push the view back and make the graph rubber-band.
         if let (true, Some(&(newest, _))) = (added, self.frames.back()) {
-            // Rise quickly when data comes later than expected, settle slowly, so the view does not
-            // jerk back and forth; new frames then slide in at the right edge.
-            let measured = (now - newest) as f64 + 15.0 * TICKS_PER_MS;
-            let rate = if measured > self.lag { 0.3 } else { 0.02 };
-            self.lag = (self.lag + (measured - self.lag) * rate).clamp(MIN_LAG, MAX_LAG);
+            ease_lag(&mut self.lag, now - newest);
         }
         // The same times for the pacing widget (what Special K measures).
         let newest_known = self.pframes.back().map_or(i64::MIN, |f| f.0);
         for &(t, ms) in &frames.fp {
             if t > newest_known {
                 self.pframes.push_back((t, ms));
-                if frames.source != Source::Unsteady {
+                if steady {
                     self.window.push_back((t, ms));
                 }
             }
@@ -225,15 +242,17 @@ impl History {
         }
         // By the newest frame of any kind, so old figures don't stay while the times are unsteady.
         let newest = self.pframes.back().map_or(0, |f| f.0);
-        while self.window.front().is_some_and(|f| f.0 < newest - LOWS_SPAN) {
+        while !self.paused && self.window.front().is_some_and(|f| f.0 < newest - LOWS_SPAN) {
             self.window.pop_front();
         }
-        while self.frames.front().is_some_and(|f| (f.0 as f64) < now as f64 - GRAPH_SPAN - MAX_LAG - 1.0e7) {
+        let end = self.frames.back().map_or(now, |f| f.0.min(now)) as f64;
+        while self.frames.front().is_some_and(|f| (f.0 as f64) < end - GRAPH_SPAN - MAX_LAG - 1.0e7) {
             self.frames.pop_front();
         }
 
         // The latency graph's points: one per frame, absolute timestamps and the value.
         if rec.s("status").is_none() {
+            let had = self.lat.each_ref().map(|q| q.back().map(|p| p.0));
             for i in 0..self.lat.len() {
                 let newest = self.lat[i].back().map_or(i64::MIN, |p| p.0);
                 for &(t, ms) in &frames.fl[i] {
@@ -244,6 +263,11 @@ impl History {
                 while self.lat[i].len() > GRAPH_KEEP {
                     self.lat[i].pop_front();
                 }
+            }
+            // By the series that comes in last, of those that did now.
+            let came = [LAT_SCAN, LAT_CPU, LAT_GPU].into_iter().filter_map(|i| self.lat[i].back().map(|p| p.0).filter(|t| had[i] != Some(*t)));
+            if let Some(newest) = came.min() {
+                ease_lag(&mut self.lat_lag, now - newest);
             }
         }
 
@@ -260,6 +284,15 @@ impl History {
                 }
             }
         }
+    }
+
+    /// Moves the window up to `start`, where the first frame after a pause began, so the time away neither ages
+    /// it nor counts in what it covers.
+    fn close_gap(&mut self, start: i64) {
+        let gap = self.window.back().map_or(0, |f| (start - f.0).max(0));
+        self.window.iter_mut().for_each(|f| f.0 += gap);
+        // The hitches in it were already counted.
+        self.hitch_seen += gap;
     }
 
     /// Eases the frame graph's scale toward `target` (about half a second at 60 redraws a second).
@@ -390,6 +423,38 @@ mod tests {
         send(&mut hist, Source::Screen, 1, 30.0);
         hist.note_hitches();
         assert_eq!(hist.hitches.len(), 1);
+    }
+
+    #[test]
+    fn time_in_the_background_pauses_the_window() {
+        let rec = Record::parse("name=game");
+        let mut hist = History::default();
+        let mut t = now_ticks() - 400 * 10_000_000;
+        let mut send = |hist: &mut History, source: Source, secs: f32, ms: f32| {
+            let fp = (0..(secs * 1000.0 / ms) as usize).map(|_| { t += (ms as f64 * TICKS_PER_MS) as i64; (t, ms) }).collect();
+            hist.ingest(&rec, Frames { fp, source, ..Default::default() });
+        };
+        let span = |hist: &History| hist.lows(LOW_CUTOFFS).span_secs.round();
+        send(&mut hist, Source::Screen, 39.9, 5.0);
+        send(&mut hist, Source::Screen, 0.1, 20.0);
+        hist.note_hitches();
+        assert_eq!(hist.hitches.len(), 5);
+        let before = hist.lows(LOW_CUTOFFS);
+        // Two minutes away at 30 fps, then a halt's record, which has no frames: nothing moves.
+        send(&mut hist, Source::Away, 120.0, 33.3);
+        send(&mut hist, Source::Present, 0.0, 5.0);
+        assert_eq!(hist.lows(LOW_CUTOFFS), before);
+        // Back: it goes on from where it was, and still covers a minute at most.
+        send(&mut hist, Source::Away, 1.2, 5.0);
+        send(&mut hist, Source::Screen, 10.0, 5.0);
+        assert_eq!(span(&hist), 50.0);
+        hist.note_hitches();
+        assert_eq!(hist.hitches.len(), 0, "over a minute old, and not counted again");
+        send(&mut hist, Source::Screen, 30.0, 5.0);
+        assert_eq!(span(&hist), 60.0);
+        // Unsteady times in front of the player still let old figures go.
+        send(&mut hist, Source::Unsteady, 70.0, 5.0);
+        assert_eq!(hist.window.len(), 0);
     }
 
     #[test]

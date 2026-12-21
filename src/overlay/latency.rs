@@ -2,13 +2,13 @@
 
 use std::time::Instant;
 use crate::overlay::gfx::Gfx;
-use crate::overlay::history::{ease_rate, History, LAT_CPU, LAT_GPU, LAT_SCAN, LAT_SIM, LAT_SUBMIT, now_ticks, Record};
+use crate::overlay::history::{ease_rate, History, LAT_CPU, LAT_GPU, LAT_SCAN, Record};
 use crate::overlay::names::{cpu_name, gpu_name};
 use crate::overlay::painter::Painter;
-use crate::overlay::style::{cpu_color, gpu_color, pt, rect, rgb, th};
-use crate::overlay::widget::{cell, fill_under, frame_points, gpu_limit, gridline, lost_notice, PAD, widget_frame, with_limit};
+use crate::overlay::style::{cpu_color, gpu_color, rect, rgb, th};
+use crate::overlay::widget::{bottleneck, cell, HEAD_CY, lost_notice, PAD, pill, PLOT_RADIUS, SCALE_FADE, scroll_points, spike_label, swatch, time_scale, view_end, widget_frame};
 use kasumi::config::Config;
-use windows::Win32::Graphics::Direct2D::*;
+use kasumi::theme::mix;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Dxgi::DXGI_PRESENT;
 use windows::core::Result;
@@ -16,68 +16,55 @@ use windows::core::Result;
 /// The stages of a frame, each in its own colour of the theme: (label, colour). Present has no line
 /// in the graph (it is a short span), only its number and its part of the latency bar.
 pub fn stage_colors() -> [(&'static str, u32); 4] {
-    [("Simulation", th().blue), ("Render submit", th().magenta), ("Present", th().green), ("To screen", th().yellow)]
+    [("Simulation", th().blue), ("Render submit", th().yellow), ("Present", th().green), ("To screen", th().magenta)]
 }
 
-/// The parts of a frame in the latency graph: label, colour, series, line opacity.
-pub fn span_series() -> [(&'static str, u32, usize, f32); 5] {
-    let s = stage_colors();
-    [
-        (s[0].0, s[0].1, LAT_SIM, 0.9),
-        (s[1].0, s[1].1, LAT_SUBMIT, 0.9),
-        (s[3].0, s[3].1, LAT_SCAN, 0.9),
-        ("GPU busy", gpu_color(), LAT_GPU, 0.95),
-        ("CPU busy", cpu_color(), LAT_CPU, 0.95),
-    ]
+/// The lines of the latency graph: series, colour, strength of the fill. Three that say where the time
+/// goes; the shorter stages are in the figures and the bar under it.
+pub fn span_series() -> [(usize, u32, f32); 3] {
+    [(LAT_SCAN, stage_colors()[3].1, 0.0), (LAT_CPU, cpu_color(), 0.22), (LAT_GPU, gpu_color(), 0.3)]
 }
 
-/// A name and a value in a coloured chip, for the latency widget's header. Returns its right edge.
-pub unsafe fn chip(p: &Painter, x: f32, cy: f32, name: &str, value: Option<String>, color: u32) -> Result<f32> {
+/// The GPU or CPU in the header: its colour, its name and the frame rate it could reach. Returns its right
+/// edge.
+pub unsafe fn part(p: &Painter, x: f32, name: &str, busy_ms: Option<f32>, color: u32) -> Result<f32> {
     let g = p.gfx;
-    let nw = p.width(name, &g.f_text)?;
-    let vw = match &value {
-        Some(v) => p.width(v, &g.f_text)? + 16.0,
-        None => 0.0,
-    };
-    let right = x + nw + 16.0 + vw;
-    p.rounded(rect(x, cy - 11.0, right, cy + 11.0), 6.0, color, 0.22)?;
-    p.text(name, &g.f_text, x + 8.0, cy, color)?;
-    if let Some(v) = value {
-        p.rounded(rect(x + nw + 16.0, cy - 11.0, right, cy + 11.0), 6.0, color, 0.55)?;
-        p.text(&v, &g.f_text, x + nw + 24.0, cy, th().fg)?;
-    }
-    Ok(right)
+    let x = p.text(name, &g.f_text, swatch(p, x, HEAD_CY, color)?, HEAD_CY, th().dim)?;
+    let Some(ms) = busy_ms else { return Ok(x) };
+    let x = p.text(&format!("{:.0}", 1000.0 / ms), &g.f_head, x + 10.0, HEAD_CY, th().fg)?;
+    p.text("fps", &g.f_unit, x + 4.0, HEAD_CY + 1.0, th().comment)
 }
 
-/// The latency graph layer's rect in widget coordinates: the full content width at the graph's
-/// height, so the axis labels on either side of the plot fit inside the layer.
+/// The latency graph layer's rect in widget coordinates: the graph's box.
 pub fn latency_graph_rect(w: f32) -> D2D_RECT_F {
-    rect(PAD, 54.0, w - PAD, 238.0)
+    rect(PAD, 46.0, w - PAD, 238.0)
 }
 
-/// The latency widget's scrolling plot alone, in its own composition layer. The plot sits inside
-/// the layer with 64 px of room for the ms labels on the left and 72 px for the fps labels on the
-/// right (see `latency_graph_rect`).
+/// The latency widget's scrolling graph alone, in its own composition layer.
 pub unsafe fn draw_latency_graph(gfx: &Gfx, hist: &mut History, w: f32, h: f32, cfg: &Config) -> Result<()> {
     let p = Painter::new(gfx, cfg.opacity);
-    let g = gfx;
     gfx.dc.BeginDraw();
     gfx.dc.Clear(Some(&rgb(0, 0.0)));
-    let plot = rect(64.0, 0.0, w - 72.0, h);
-    p.rounded(plot, 6.0, th().section, 0.5 * cfg.opacity)?;
+    // The graph fills its box edge to edge.
+    let plot = rect(0.0, 0.0, w, h);
+    p.rounded(plot, PLOT_RADIUS, th().section, 0.6 * cfg.opacity)?;
 
-    // One point per frame, the newest at the right edge, as RTSS draws (see `frame_points`). The
-    // newest data trails the clock by the delivery lag; redrawn every refresh.
-    let edge = now_ticks() - hist.lag as i64;
+    // The lines scroll with the clock, as in the other graphs.
+    let newest = span_series().iter().filter_map(|s| hist.lat[s.0].back()).map(|f| f.0).max();
+    let end = view_end(&mut hist.lat_end, newest, hist.lat_lag);
     let (mut lines, top) = {
         let mut scratch = gfx.scratch.borrow_mut();
         let s = &mut *scratch;
-        for i in 0..5 {
-            frame_points(&hist.lat[i], edge, plot, &mut s.lines[i]);
+        s.sorted.clear();
+        for (i, ..) in span_series() {
+            scroll_points(&hist.lat[i], end, plot, &mut s.slice_max, &mut s.lines[i]);
+            s.sorted.extend(s.lines[i].iter().map(|p| p.Y));
         }
-        // Scale: the largest value in view with 12.5% headroom, eased so the graph does not jump.
-        let max = s.lines.iter().flatten().map(|p| p.Y).fold(0.0f32, f32::max);
-        let target = (max * 1.125).max(1.0);
+        // Scale: from what nearly every frame stays under, so a spike runs into the top edge instead of
+        // squashing the rest flat. Eased so the graph does not jump.
+        s.sorted.sort_by(f32::total_cmp);
+        let usual = s.sorted.get(s.sorted.len() * 9 / 10).copied().unwrap_or(0.0);
+        let target = (usual * 1.5).max(1.0);
         let now = Instant::now();
         let ease_dt = hist.spans_top_at.map_or(0.0, |t| now.duration_since(t).as_secs_f32());
         hist.spans_top_at = Some(now);
@@ -86,59 +73,33 @@ pub unsafe fn draw_latency_graph(gfx: &Gfx, hist: &mut History, w: f32, h: f32, 
         (std::mem::take(&mut s.lines), hist.spans_top)
     };
     let y = |v: f32| plot.bottom - (v / top).clamp(0.0, 1.0) * (plot.bottom - plot.top);
-    // GPU and CPU busy over the last second, for the bold levels.
-    let recent = |i: usize| -> Option<f32> {
-        let (mut sum, mut count) = (0.0f32, 0usize);
-        for p in hist.lat[i].iter().filter(|p| (edge - p.0) as f64 <= 1.0e7) {
-            sum += p.1;
-            count += 1;
-        }
-        (count > 0).then(|| sum / count as f32)
-    };
-    let levels = [recent(LAT_GPU), recent(LAT_CPU)];
-
-    // Gridlines: ms on the left, the matching fps on the right.
-    for frac in [0.25f32, 0.5, 0.75, 1.0] {
-        let v = top * frac;
-        gridline(&p, plot.left, plot.right, y(v), 0.45)?;
-        p.text_right(&format!("{v:.1} ms"), &g.f_unit, plot.left - 8.0, y(v), th().comment)?;
-        p.text(&format!("{:.0} fps", 1000.0 / v), &g.f_unit, plot.right + 8.0, y(v), th().comment)?;
+    let mut spikes: Vec<(f32, f32)> = Vec::new();
+    for (i, ..) in span_series() {
+        spikes.extend(lines[i].iter().filter(|p| p.Y > top && p.X > SCALE_FADE.1).map(|p| (p.X, p.Y)));
     }
-
-    // Everything in the graph stays inside its box.
     for line in lines.iter_mut() {
         for point in line.iter_mut() {
             point.Y = y(point.Y);
         }
     }
-    p.gfx.dc.PushAxisAlignedClip(&plot, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-    // The GPU busy time is shaded down to the axis.
-    let drawn = (|| -> Result<()> {
-        fill_under(&p, &lines[LAT_GPU], plot.bottom, gpu_color(), 0.28)?;
-        for (_, color, i, alpha) in span_series() {
-            p.polyline(&lines[i], color, alpha, 1.5)?;
-        }
-        // The one-second GPU and CPU busy levels as bold lines (their fps is in the header chips).
-        for (level, color) in [(levels[0], gpu_color()), (levels[1], cpu_color())] {
-            if let Some(lv) = level.filter(|v| *v > 0.0) {
-                let ly = y(lv);
-                p.gfx.dc.DrawLine(pt(plot.left, ly), pt(plot.right, ly), &p.brush(color, 0.95)?, 3.0, None);
-            }
+    time_scale(&p, plot, top)?;
+    let drawn = p.clipped_fade_in(plot, PLOT_RADIUS, SCALE_FADE.0, SCALE_FADE.1, || {
+        for (i, color, fill) in span_series() {
+            p.curve(plot, &lines[i], color, fill)?;
         }
         Ok(())
-    })();
-    p.gfx.dc.PopAxisAlignedClip();
+    });
     gfx.scratch.borrow_mut().lines = lines;
     drawn?;
+    spike_label(&p, plot, &spikes, th().fg)?;
     gfx.dc.EndDraw(None, None)?;
     gfx.swapchain.Present(0, DXGI_PRESENT(0)).ok()?;
     Ok(())
 }
 
-/// Latency, laid out like Special K's: the GPU and CPU with the frame rate each could reach on its
-/// own; the graph of where a frame's time goes in its own layer above (see `draw_latency_graph`);
-/// under it the stage times in the colours of the lines, GPU latency, the frame total and PC latency,
-/// and a bar of the latency's parts.
+/// Latency: the GPU and CPU with the frame rate each could reach on its own; the graph of where a frame's
+/// time goes in its own layer (see `draw_latency_graph`); under it the times, each after its line's
+/// colour, and a bar of the latency's parts.
 pub unsafe fn draw_latency(gfx: &Gfx, rec: &Record, w: f32, h: f32, cfg: &Config) -> Result<bool> {
     let p = Painter::new(gfx, cfg.opacity);
     let g = gfx;
@@ -148,31 +109,20 @@ pub unsafe fn draw_latency(gfx: &Gfx, rec: &Record, w: f32, h: f32, cfg: &Config
     let cpu_ms = rec.f("cpu_ms").filter(|v| *v > 0.0);
     if widget_frame(&p, rec, "", None, w, h, cfg)? {
         // Header: the GPU and CPU, each with the fps it could reach on its own (1000 / busy ms).
-        let x = chip(&p, PAD, 22.0, gpu_name(), gpu_ms.map(|ms| format!("{:.1}", 1000.0 / ms)), gpu_color())?;
-        chip(&p, x + 10.0, 22.0, cpu_name(), cpu_ms.map(|ms| format!("{:.1}", 1000.0 / ms)), cpu_color())?;
+        let x = part(&p, PAD, gpu_name(), gpu_ms, gpu_color())?;
+        part(&p, x + 24.0, cpu_name(), cpu_ms, cpu_color())?;
 
-        // The verdict on the right of the header row: a chip in the colour of the one that limits.
-        let lost = lost_notice(rec);
-        if let Some(v) = lost.or(rec.s("verdict")) {
-            let cap = rec.s("cap").map(|c| format!("{c} fps cap"));
-            let (label, color) = match v {
-                notice if lost.is_some() => (notice, th().orange),
-                "frame cap" => (cap.as_deref().unwrap_or("Frame cap"), th().green),
-                "vsync" => ("VSync", th().green),
-                "GPU bound" => ("GPU bound", gpu_color()),
-                "CPU bound" => ("CPU bound", cpu_color()),
-                _ => ("Balanced", th().green),
-            };
-            let label = &with_limit(label, gpu_limit(rec).filter(|_| lost.is_none()));
-            let lw = p.width(label, &g.f_text)?;
-            p.rounded(rect(w - PAD - lw - 16.0, 11.0, w - PAD, 33.0), 6.0, color, 0.3)?;
-            p.text(label, &g.f_text, w - PAD - lw - 8.0, 22.0, color)?;
+        // What sets the frame rate, on the right of the header row.
+        if let Some(notice) = lost_notice(rec) {
+            pill(&p, w - PAD, HEAD_CY, notice, &g.f_small, th().orange)?;
+        } else {
+            bottleneck(&p, rec, w - PAD, HEAD_CY)?;
         }
 
         // The numbers under the graph, in the colours of the lines: the stages of a frame, how long
         // the GPU takes after Present, the whole frame and how old the input is.
-        p.divider(PAD, w - PAD, 252.0)?;
-        let cw = (w - 2.0 * PAD) / 3.0;
+        let gutter = 36.0;
+        let cw = (w - 2.0 * PAD - 2.0 * gutter) / 3.0;
         let ms = |k: &str| rec.f(k).filter(|v| *v > 0.0);
         let total = match (rec.f("lat"), rec.f("to_screen")) {
             (Some(l), ts) => Some(l + ts.unwrap_or(0.0)),
@@ -182,17 +132,18 @@ pub unsafe fn draw_latency(gfx: &Gfx, rec: &Record, w: f32, h: f32, cfg: &Config
         // without Reflex never reports them, so their cells are left out rather than shown as dashes.
         let reflex = ms("t_sim").is_some() || ms("t_submit").is_some() || ms("t_present").is_some();
         let s = stage_colors();
+        // The parts of the bar and the lines of the graph first, then what is measured across them.
         let cells: Vec<(&str, u32, Option<f32>)> = [
             (s[0].0, s[0].1, ms("t_sim"), true),
             (s[1].0, s[1].1, ms("t_submit"), true),
             (s[2].0, s[2].1, ms("t_present"), true),
             ("Render", s[0].1, ms("lat"), false),
-            ("GPU latency", gpu_color(), ms("gpu_lat"), false),
             (s[3].0, s[3].1, ms("to_screen"), false),
             ("GPU busy", gpu_color(), gpu_ms, false),
             ("CPU busy", cpu_color(), cpu_ms, false),
-            ("Total frame", th().fg, total, false),
-            ("PC latency", th().fg, ms("pc_lat"), true),
+            ("GPU latency", mix(gpu_color(), th().blue, 0.5), ms("gpu_lat"), false),
+            ("Total latency", th().fg, total, false),
+            ("PC latency", th().comment, ms("pc_lat"), true),
         ]
         .into_iter()
         // Render (the frame up to present) stands in for the three Reflex stages when they are missing.
@@ -202,19 +153,15 @@ pub unsafe fn draw_latency(gfx: &Gfx, rec: &Record, w: f32, h: f32, cfg: &Config
         .map(|(n, c, v, _)| (n, c, v))
         .collect();
         for (i, (name, color, value)) in cells.iter().copied().enumerate() {
-            let (digits, unit) = match value {
-                Some(v) => (format!("{v:.2}"), "ms"),
-                None => ("--".to_string(), ""),
-            };
-            cell(&p, PAD + (i % 3) as f32 * cw, cw, 272.0 + (i / 3) as f32 * 24.0, name, color, &digits, unit, th().fg)?;
+            cell(&p, PAD + (i % 3) as f32 * (cw + gutter), cw, 268.0 + (i / 3) as f32 * 24.0, name, color, value)?;
         }
         if !reflex {
-            p.text("Simulation, render submit, present and PC latency need a game with NVIDIA Reflex.", &g.f_unit, PAD, 320.0, th().comment)?;
+            p.text("Games with NVIDIA Reflex also show simulation, render submit, present and PC latency.", &g.f_unit, PAD, 316.0, th().comment)?;
         }
         // A bar of the latency's parts across the bottom, in the same colours, each as its share of
         // their sum, with no text (the cells above name and time them): the stages with Reflex; without it, the frame up
         // to present (render) and time to screen.
-        let bar = rect(PAD, 332.0, w - PAD, 358.0);
+        let bar = rect(PAD, 340.0, w - PAD, 348.0);
         let parts: Vec<(&str, u32, Option<f32>)> = if reflex {
             vec![(s[0].0, s[0].1, ms("t_sim")), (s[1].0, s[1].1, ms("t_submit")), (s[2].0, s[2].1, ms("t_present")), (s[3].0, s[3].1, ms("to_screen"))]
         } else {
@@ -223,7 +170,7 @@ pub unsafe fn draw_latency(gfx: &Gfx, rec: &Record, w: f32, h: f32, cfg: &Config
         let shown: Vec<(&str, u32, f32)> = parts.into_iter().filter_map(|(n, c, v)| v.map(|v| (n, c, v))).collect();
         let sum: f32 = shown.iter().map(|p| p.2).sum();
         if sum > 0.0 {
-            let gap = 2.0;
+            let gap = 3.0;
             let room = bar.right - bar.left - gap * (shown.len() as f32 - 1.0);
             let mut x = bar.left;
             for (_, color, v) in shown {
@@ -232,7 +179,7 @@ pub unsafe fn draw_latency(gfx: &Gfx, rec: &Record, w: f32, h: f32, cfg: &Config
                 x += bw + gap;
             }
         } else {
-            p.rounded(bar, 4.0, th().divider, 0.8)?;
+            p.rounded(bar, 4.0, th().divider, 0.7)?;
         }
     }
     gfx.dc.EndDraw(None, None)?;

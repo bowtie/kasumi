@@ -177,6 +177,12 @@ const OUT_OF_BAND_PRESENT_START: u32 = 11;
 const TICKS_PER_SEC: i64 = 10_000_000; // event timestamps are in 100 ns units
 const TICKS_PER_MS: f64 = 10_000.0;
 const WINDOW: i64 = TICKS_PER_SEC; // stats over the last second
+/// Below `SLOW_FRAMES` frames a second (a loading screen, shaders compiling) one second holds too few frames
+/// to say anything, and at times none: the stats then cover the last `SLOW_FRAMES` frames, up to this long.
+const SLOW_WINDOW: i64 = 3 * TICKS_PER_SEC;
+const SLOW_FRAMES: usize = 8;
+/// Without a frame for this long a game has halted.
+pub const HALT: std::time::Duration = std::time::Duration::from_nanos(SLOW_WINDOW as u64 * 100);
 const KEEP: i64 = 11 * TICKS_PER_SEC; // history kept
 const GRAPH_WINDOW: i64 = 3 * TICKS_PER_SEC; // the overlay shows 2 s, trailing real time a little
 const MAX_QUEUED_PACKETS: usize = 1024;
@@ -1589,6 +1595,17 @@ impl State {
 }
 
 /// The gaps between consecutive (sorted) times, each as (the later time, ms).
+/// Where the stats window starts: a second ago, or earlier while frames are few (see `SLOW_WINDOW`), right
+/// after a present, so that whole frames are counted.
+fn window_start(presents: &VecDeque<i64>, now: i64) -> i64 {
+    let recent = now - WINDOW;
+    let start = match presents.iter().rev().nth(SLOW_FRAMES) {
+        Some(&before) => before + 1,
+        None => presents.front().copied().unwrap_or(recent),
+    };
+    start.clamp(now - SLOW_WINDOW, recent)
+}
+
 fn timed_gaps(times: &[i64]) -> Vec<(i64, f64)> {
     times.windows(2).map(|w| (w[1], (w[1] - w[0]) as f64 / TICKS_PER_MS)).collect()
 }
@@ -1807,7 +1824,8 @@ impl Stats {
             Some(real) if real > 0 => 1000.0 / real as f64,
             _ => self.present_avg_ms,
         };
-        let gpu_idle = frame_ms > 0.0 && self.gpu_ms < frame_ms * 0.75;
+        // Nothing holds a game under 15 fps on purpose: then it is loading or compiling shaders.
+        let gpu_idle = frame_ms > 0.0 && frame_ms < 1000.0 / 15.0 && self.gpu_ms < frame_ms * 0.75;
         // With vsync on (a sync interval of 1 or more) an idle GPU is the display's pacing: say so.
         let vsync = self.sync_interval.is_some_and(|i| i > 0) && !self.allow_tearing;
         // With frame generation the rate a limiter holds is the presented one (an external limiter such as
@@ -1888,7 +1906,8 @@ impl Stats {
     }
 
     pub fn frame_gen_ratio(&self) -> Option<f64> {
-        self.real_fps.filter(|&r| r > 0).map(|r| self.presented_fps as f64 / r as f64)
+        // Of a few frames a second the ratio is chance.
+        self.real_fps.filter(|&r| r > 0 && self.presented_fps >= 10).map(|r| self.presented_fps as f64 / r as f64)
     }
 }
 
@@ -2180,7 +2199,7 @@ impl Collector {
         Ok((Collector { state, session: session.to_string(), _trace: trace, _images: images, lost: Mutex::new((0, None)), checked: Mutex::new((None, None)) }, warning))
     }
 
-    /// Statistics for one process over the last second, or None if it has sent no frame events.
+    /// Statistics for one process over the last second (longer while frames are few, see `SLOW_WINDOW`), or None if it has sent no frame events.
     /// `detail` adds the present threads and stacks, which are only needed for API and frame
     /// generation detection (about once a second, not every tick).
     pub fn stats(&self, pid: u32, detail: bool) -> Option<Stats> {
@@ -2236,14 +2255,22 @@ impl State {
         let none = Chain::default();
         let c = p.chains.get(&p.main).unwrap_or(&none);
         let now = self.now;
-        let from = now - WINDOW;
+        let from = window_start(&c.presents, now);
+        // A count over the window as a rate; one frame is never rounded down to none.
+        let secs = (now - from) as f64 / TICKS_PER_SEC as f64;
+        let per_sec = |n: usize| ((n as f64 / secs).round() as usize).max(n.min(1));
 
         let mut recent: Vec<i64> = c.presents.iter().copied().filter(|&t| t >= from).collect();
         // Events can arrive slightly out of order (they are buffered per processor): the gaps between
         // presents are only right with the times in order.
         recent.sort_unstable();
-        let present_gaps = timed_gaps(&recent);
-        let gaps: Vec<f64> = present_gaps.iter().map(|g| g.1).collect();
+        let gaps: Vec<f64> = timed_gaps(&recent).iter().map(|g| g.1).collect();
+        // Each frame with its time, also when it began before the window: a hitch of over a second must not go
+        // missing. A longer halt is no frame.
+        let mut ends: Vec<i64> = c.presents.iter().copied().filter(|&t| t >= from - SLOW_WINDOW).collect();
+        ends.sort_unstable();
+        let mut present_gaps = timed_gaps(&ends);
+        present_gaps.retain(|&(end, ms)| end >= from && ms < SLOW_WINDOW as f64 / TICKS_PER_MS);
         let real = p.sim_starts.iter().filter(|&&t| t >= from).count();
 
         let mut shown: Vec<i64> = c.displayed.iter().copied().filter(|&t| t >= from).collect();
@@ -2368,16 +2395,16 @@ impl State {
             gpu: pts(&c.gpu_frames),
         };
         Some(Stats {
-            presented_fps: recent.len(),
+            presented_fps: per_sec(recent.len()),
             present_avg_ms: avg(&gaps),
             present_p99_ms: p99(gaps),
-            real_fps: (real > 0).then_some(real),
+            real_fps: (real > 0).then(|| per_sec(real)),
             reflex_seen: self.pcl_events > 0,
-            displayed_fps: shown.len(),
+            displayed_fps: per_sec(shown.len()),
             display_avg_ms: avg(&dgaps),
             display_p99_ms: p99(dgaps),
             modes,
-            gpu_busy_pct: busy_ms / (WINDOW as f64 / TICKS_PER_MS) * 100.0,
+            gpu_busy_pct: busy_ms / (secs * 1000.0) * 100.0,
             gpu_ms,
             cpu,
             latency_ms: (!lat.is_empty()).then(|| avg(&lat)),
@@ -2391,7 +2418,7 @@ impl State {
             // although a later frame of the game already was. A frame still on its way, or one whose
             // screen time is simply not known yet, is not counted. Only while frames are displayed.
             dropped: match newest_shown {
-                Some(newest) if !shown.is_empty() => undisplayed.iter().filter(|&&s| s < newest).count(),
+                Some(newest) if !shown.is_empty() => per_sec(undisplayed.iter().filter(|&&s| s < newest).count()),
                 _ => 0,
             },
             sync_interval: c.sync.map(|s| s.0),
@@ -2699,6 +2726,45 @@ mod tests {
             Present::new(pid, 0, start, true),
         );
         s.by_thread.insert(tid, id);
+    }
+    #[test]
+    fn a_crawling_game_is_not_held_by_vsync() {
+        let verdict = |frame: f64, cpu: f64| {
+            let mut st = stats(frame, 3.0, cpu);
+            st.sync_interval = Some(1);
+            st.verdict()
+        };
+        assert_eq!(verdict(16.7, 5.0), Some("vsync"));
+        assert_eq!(verdict(321.0, 300.0), Some("CPU bound"));
+    }
+    #[test]
+    fn a_slow_game_is_measured_over_more_than_a_second() {
+        let now = 100 * TICKS_PER_SEC;
+        let every = |ms: i64| -> VecDeque<i64> { (0..200).rev().map(|i| now - i * ms * 10_000 - 1).filter(|t| *t > now - KEEP).collect() };
+        assert_eq!(window_start(&every(16), now), now - WINDOW);
+        assert_eq!(window_start(&every(1500), now), now - SLOW_WINDOW, "never further back than this");
+        let rate = |ms: i64| {
+            let mut s = State { now, ..Default::default() };
+            s.procs.entry(42).or_default().chains.entry(0).or_default().presents = every(ms);
+            s.stats(42, false).unwrap()
+        };
+        assert_eq!(rate(10).presented_fps, 100);
+        assert_eq!(rate(200).presented_fps, 5);
+        assert!((rate(200).present_avg_ms - 200.0).abs() < 0.01);
+        assert_eq!(rate(1500).presented_fps, 1);
+        // A hitch of 2 s, then 20 fast frames: its time is among them. A halt of 5 s is not.
+        let after = |gap: i64| {
+            let mut s = State { now, ..Default::default() };
+            let first = now - 20 * 40_000;
+            s.procs.entry(42).or_default().chains.entry(0).or_default().presents = std::iter::once(first - gap).chain((0..20).map(|i| first + i * 40_000)).collect();
+            s.stats(42, false).unwrap().present_gaps.iter().map(|g| g.1).fold(0.0, f64::max)
+        };
+        assert_eq!(after(2 * TICKS_PER_SEC), 2000.0);
+        assert_eq!(after(5 * TICKS_PER_SEC), 4.0);
+        // Halted: nothing left to measure.
+        let mut s = State { now, ..Default::default() };
+        s.procs.entry(42).or_default().chains.entry(0).or_default().presents = [now - 4 * TICKS_PER_SEC].into();
+        assert_eq!(s.stats(42, false).unwrap().presented_fps, 0);
     }
     #[test]
     fn modes_and_dropped_come_from_one_pass_over_presents() {

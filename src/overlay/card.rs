@@ -4,7 +4,7 @@ use crate::overlay::gfx::Gfx;
 use crate::overlay::history::{History, LOW_CUTOFFS, Record};
 use crate::overlay::painter::Painter;
 use crate::overlay::style::{load_color, lows_color, rect, rgb, temp_color, th};
-use crate::overlay::widget::{frame_gen_color, frame_graph, gpu_limit, lost_notice, mode_text, PAD, with_limit};
+use crate::overlay::widget::{bottleneck, frame_gen_color, frame_graph, gpu_limit, labelled, lost_notice, mode_text, PAD};
 use kasumi::config::{Config, PANEL_RADIUS};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Dxgi::DXGI_PRESENT;
@@ -17,9 +17,12 @@ pub const COLS: [f32; 4] = [118.0, 202.0, 266.0, 330.0];
 
 pub const SPARK: (f32, f32) = (342.0, 406.0);
 
-/// The Card frame graph's rect in panel coordinates.
+/// The corners of the box with the frame rate and its graph.
+const SECTION_RADIUS: f32 = 10.0;
+
+/// The Card frame graph's rect in panel coordinates: the lower part of its box, edge to edge.
 pub fn card_graph_plot() -> D2D_RECT_F {
-    rect(PAD + 10.0, 124.0, kasumi::config::PANEL_WIDTH - PAD - 10.0, 174.0)
+    rect(PAD, 122.0, kasumi::config::PANEL_WIDTH - PAD, 182.0)
 }
 
 /// The Card frame graph alone, in its own composition layer.
@@ -28,7 +31,8 @@ pub unsafe fn draw_card_graph(gfx: &Gfx, hist: &mut History, w: f32, h: f32, cfg
     let plot = rect(0.0, 0.0, w, h);
     gfx.dc.BeginDraw();
     gfx.dc.Clear(Some(&rgb(0, 0.0)));
-    frame_graph(&p, plot, hist)?;
+    // The box's bottom corners; its top ones are above the graph.
+    p.clipped(rect(0.0, -2.0 * SECTION_RADIUS, w, h), SECTION_RADIUS, || frame_graph(&p, plot, hist))?;
     gfx.dc.EndDraw(None, None)?;
     gfx.swapchain.Present(0, DXGI_PRESENT(0)).ok()?;
     Ok(())
@@ -61,19 +65,17 @@ pub unsafe fn draw(gfx: &Gfx, rec: &Record, hist: &mut History, w: f32, cfg: &Co
 
     // Header: render API and display mode.
     let api = rec.s("api").unwrap_or("Kasumi");
-    p.text(api, &g.f_head, PAD, 24.0, th().blue)?;
+    p.text(api, &g.f_head, PAD, 27.0, th().fg)?;
     let lost = lost_notice(rec);
     let mode = rec.s("mode").map(|m| mode_text(rec, m, false));
     if let Some(mode) = lost.or(mode.as_deref()) {
         let ok = lost.is_none() && rec.s("mode_ok") == Some("1");
-        let mw = p.width(mode, &g.f_head)?;
-        p.text(mode, &g.f_head, w - PAD - mw, 24.0, if ok { th().green } else { th().orange })?;
+        p.text_right(mode, &g.f_small, w - PAD, 27.5, if ok { th().dim } else { th().orange })?;
     }
-    p.divider(PAD, w - PAD, 44.0)?;
 
     // Frame section: displayed fps, frame time, lows, real fps / frame generation, frame-time graph.
     let sec = rect(PAD, sec_top, w - PAD, sec_top + sec_h);
-    p.rounded(sec, 10.0, th().section, 0.9 * cfg.opacity)?;
+    p.rounded(sec, SECTION_RADIUS, th().section, 0.6 * cfg.opacity)?;
     match rec.s("status") {
         Some(status) => {
             p.text(status, &g.f_val, sec.left + 14.0, sec_top + sec_h / 2.0, th().dim)?;
@@ -82,7 +84,7 @@ pub unsafe fn draw(gfx: &Gfx, rec: &Record, hist: &mut History, w: f32, cfg: &Co
             let fps = rec.s("fps").unwrap_or("0");
             // The numbers sit centred in the part above the graph.
             let mid = sec_top + if cfg.show_graph { 33.0 } else { sec_h / 2.0 };
-            let right = p.text(fps, &g.f_big, sec.left + 12.0, mid, th().green)?;
+            let right = p.text(fps, &g.f_big, sec.left + 12.0, mid, th().fg)?;
             // Frame generation and the real frames, only while it runs, under the frame time.
             let fg_line = match (cfg.show_framegen, rec.s("real"), rec.f("ratio")) {
                 (true, Some(real), Some(r)) if r > 1.05 => {
@@ -91,11 +93,15 @@ pub unsafe fn draw(gfx: &Gfx, rec: &Record, hist: &mut History, w: f32, cfg: &Co
                 }
                 _ => None,
             };
+            if let Some(secs) = rec.s("halt") {
+                let x = p.text(secs, &g.f_val, right + 16.0, mid, th().fg)?;
+                p.text("s without a frame", &g.f_small, x + 5.0, mid + 1.0, th().dim)?;
+            }
             if let Some(ms) = rec.f("pms").or(rec.f("ms")).map(|v| format!("{v:.1}")) {
                 let ms = ms.as_str();
                 let vw = p.width(ms, &g.f_val)?;
                 let cy = if fg_line.is_some() { mid - 11.0 } else { mid };
-                p.value_unit(ms, "ms", right + 16.0 + vw + 3.0 + p.width("ms", &g.f_val)?, cy, th().fg)?;
+                p.value_unit(ms, "ms", right + 16.0 + vw + 4.0 + p.width("ms", &g.f_unit)?, cy, th().fg)?;
             }
             // The frame generation kind in the vendor's colour, then the real frame rate.
             if let Some((kind, real, color)) = fg_line {
@@ -127,18 +133,13 @@ pub unsafe fn draw(gfx: &Gfx, rec: &Record, hist: &mut History, w: f32, cfg: &Co
             }
         }
     }
-    // The divider only separates the frame section from rows or a footer under it.
-    if row_count > 0 || footer_shown {
-        p.divider(PAD, w - PAD, divider_y)?;
-    }
-
     // Hardware rows. The limit chip marks the CPU or GPU when it sets the frame rate.
     let verdict = rec.s("verdict");
     let limit = gpu_limit(rec);
     let row = |label: &str, color: u32, cy: f32, limit: bool| -> Result<()> {
         if limit {
             let lw = p.width(label, &g.f_head)?;
-            p.rounded(rect(PAD - 6.0, cy - 13.0, PAD + lw + 6.0, cy + 13.0), 6.0, color, 0.28)?;
+            p.rounded(rect(PAD - 6.0, cy - 11.0, PAD + lw + 6.0, cy + 11.0), 6.0, color, 0.2)?;
         }
         p.text(label, &g.f_head, PAD, cy, color)?;
         Ok(())
@@ -150,18 +151,19 @@ pub unsafe fn draw(gfx: &Gfx, rec: &Record, hist: &mut History, w: f32, cfg: &Co
     if cfg.show_gpu {
         row("GPU", th().teal, cy, verdict == Some("GPU bound"))?;
         if let Some(u) = rec.f("gpu_util") {
-            p.value_unit(&format!("{u:.0}"), "%", COLS[0], cy, load_color(u))?;
+            // Never a warning: a game that uses the whole GPU is as it should be.
+            p.value_unit(&format!("{u:.0}"), "%", COLS[0], cy, th().fg)?;
         }
         if let Some(ms) = rec.f("gpu_ms").filter(|&v| v > 0.0) {
             p.value_unit(&format!("{ms:.1}"), "ms", COLS[1], cy, th().fg)?;
         }
         if let Some(t) = rec.s("gpu_temp") {
-            let color = if limit == Some("heat limit") { th().orange } else { t.parse().map_or(th().fg, temp_color) };
+            let color = if limit == Some("heat limit") { th().yellow } else { t.parse().map_or(th().fg, temp_color) };
             p.value_unit(t, "°C", COLS[2], cy, color)?;
         }
         if let Some(pw) = rec.s("gpu_power") {
             let limited = matches!(limit, Some("power limit" | "PSU limit"));
-            p.value_unit(pw, "W", COLS[3], cy, if limited { th().orange } else { th().fg })?;
+            p.value_unit(pw, "W", COLS[3], cy, if limited { th().yellow } else { th().fg })?;
         }
         p.area(spark(cy), hist.gpu.as_slices(), 100.0, th().teal)?;
         cy += 32.0;
@@ -200,12 +202,14 @@ pub unsafe fn draw(gfx: &Gfx, rec: &Record, hist: &mut History, w: f32, cfg: &Co
         row(label, color, cy, false)?;
         let (used, total) = (rec.f(used_key), rec.f(total_key));
         if let (Some(used), Some(total)) = (used, total) {
-            p.value_unit(&format!("{used:.1} / {total:.1}"), "GB", COLS[1], cy, th().fg)?;
-            p.bar(rect(SPARK.0, cy - 3.0, SPARK.1, cy + 3.0), if total > 0.0 { used / total } else { 0.0 }, color)?;
+            // The used part lines up with the loads above, what it is out of beside it.
+            p.text_right(&format!("{used:.1}"), &g.f_val, COLS[0], cy, th().fg)?;
+            p.text(&format!("/ {total:.0} GB"), &g.f_unit, COLS[0] + 6.0, cy + 2.0, th().comment)?;
+            p.bar(rect(SPARK.0, cy - 2.0, SPARK.1, cy + 2.0), if total > 0.0 { used / total } else { 0.0 }, color)?;
         }
         if let Some(game) = rec.s(game_key) {
-            p.value_unit(game, "GB", COLS[2] + 8.0, cy, th().dim)?;
-            p.text("game", &g.f_small, COLS[2] + 14.0, cy + 2.0, th().comment)?;
+            p.text_right(&format!("{game} GB"), &g.f_small, COLS[2], cy, th().dim)?;
+            p.text("game", &g.f_small, COLS[2] + 6.0, cy, th().comment)?;
         }
         cy += 32.0;
     }
@@ -216,14 +220,11 @@ pub unsafe fn draw(gfx: &Gfx, rec: &Record, hist: &mut History, w: f32, cfg: &Co
             // Frame start -> on screen: the CPU part, then present -> scanout when it is known.
             if let Some(lat) = rec.f("lat") {
                 let total = lat + rec.f("to_screen").unwrap_or(0.0);
-                p.text(&format!("latency {total:.1} ms"), &g.f_small, PAD, footer_cy, th().comment)?;
+                labelled(&p, PAD, footer_cy, "Latency", &format!("{total:.1}"), "ms", th().fg)?;
             }
         }
-        if cfg.show_verdict && let Some(v) = verdict {
-            let text = with_limit(v, limit);
-            let vw = p.width(&text, &g.f_small)?;
-            let color = if matches!(v, "balanced" | "frame cap" | "vsync") { th().green } else { th().orange };
-            p.text(&text, &g.f_small, w - PAD - vw, footer_cy, color)?;
+        if cfg.show_verdict {
+            bottleneck(&p, rec, w - PAD, footer_cy)?;
         }
     }
 

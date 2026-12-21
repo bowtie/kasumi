@@ -72,7 +72,7 @@ pub(super) fn section_toggles(cfg: &Config, switch_moved: [bool; 7], cx: &mut Co
             ("VRAM", th().blue, cfg.show_vram, |c| c.show_vram = !c.show_vram),
             ("RAM", th().magenta, cfg.show_ram, |c| c.show_ram = !c.show_ram),
             ("Latency", th().comment, cfg.show_latency, |c| c.show_latency = !c.show_latency),
-            ("Verdict", th().orange, cfg.show_verdict, |c| c.show_verdict = !c.show_verdict),
+            ("Bottleneck", th().orange, cfg.show_verdict, |c| c.show_verdict = !c.show_verdict),
         ];
         return v_flex().gap(px(4.0)).children(sections.into_iter().enumerate().map(|(i, (name, hex, on, toggle))| {
             tick_row(("section", i), name, hex, Some(on), false).on_click(cx.listener(move |this: &mut Settings, _: &ClickEvent, _, cx| {
@@ -424,17 +424,17 @@ impl Settings {
                 .items_center()
                 .cursor_pointer()
                 .when(simple, |d| d.rounded(px(RADIUS)).hover(|s| s.bg(rgb(th().surface))))
-                // Its icon in a chip tinted with its colour.
+                // Its icon in a chip.
                 .child(
                     div()
                         .flex_none()
                         .size(px(if simple { 24.0 } else { 28.0 }))
                         .rounded(px(6.0))
-                        .bg(rgb(part.color()).opacity(if on { 0.13 } else { 0.06 }))
+                        .bg(rgb(th().text_2).opacity(if on { 0.13 } else { 0.06 }))
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(icon(part.icon(), if simple { 14.0 } else { 16.0 }, if on { part.color() } else { th().muted })),
+                        .child(icon(part.icon(), if simple { 14.0 } else { 16.0 }, if on { th().text_2 } else { th().muted })),
                 )
                 .child(
                     v_flex()
@@ -445,7 +445,7 @@ impl Settings {
                 .child(
                     div()
                         .id(("part-switch", i))
-                        .child(switch_in("part", i, on, part.color(), self.switch_moving("part", i, on)))
+                        .child(switch_in("part", i, on, th().primary, self.switch_moving("part", i, on)))
                         .on_click(cx.listener(move |this: &mut Settings, _: &ClickEvent, _, cx| {
                             part.toggle(&mut this.cfg);
                             this.selected = part;
@@ -614,7 +614,7 @@ impl Settings {
                 h_flex()
                     .gap(px(10.0))
                     .items_center()
-                    .child(chip("palette", th().magenta))
+                    .child(chip("palette", th().text_2))
                     .child(
                         v_flex()
                             .flex_1()
@@ -638,7 +638,6 @@ impl Settings {
                     .py(px(4.0))
                     .child(setting_row(
                         "opacity",
-                        th().blue,
                         "Transparency",
                         seg(slide_switch(
                             0,
@@ -656,13 +655,11 @@ impl Settings {
                     ))
                     .child(setting_row(
                         "timer",
-                        th().green,
-                        "Readouts",
+                        "Update rate",
                         div().w(px(180.0)).flex_none().child(rate_switch(cfg, self.rate_from, cx)),
                     ))
                     .child(setting_row(
                         "power",
-                        th().orange,
                         "On close",
                         seg(slide_switch(
                             3,
@@ -680,7 +677,6 @@ impl Settings {
                     ))
                     .child(setting_row(
                         "power",
-                        th().teal,
                         "On launch",
                         seg(slide_switch(
                             6,

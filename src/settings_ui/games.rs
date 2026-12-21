@@ -209,6 +209,7 @@ impl Settings {
         let pinned = self.pinned().map(str::to_string);
         let running = self.live.game.as_ref().map(|g| g.exe.clone());
         let row = |id: usize, art: gpui::AnyElement, title: String, sub: String, on: bool, pick: Option<String>, faded: bool| {
+            let running = pick.is_some() && !faded;
             h_flex()
                 .id(("game-row", id))
                 .debug_selector(move || format!("game-row-{id}"))
@@ -232,6 +233,20 @@ impl Settings {
                         .child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(th().text)).child(title))
                         .child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(11.0)).text_color(rgb(th().muted)).child(sub)),
                 )
+                .when(running, |d| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .px(px(7.0))
+                            .py(px(2.0))
+                            .rounded(px(6.0))
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(th().green))
+                            .bg(rgb(th().green).opacity(0.16))
+                            .child("Running"),
+                    )
+                })
                 .when(on, |d| d.child(icon("check", 16.0, th().accent)))
                 .on_click(cx.listener(move |this: &mut Settings, _: &ClickEvent, _, cx| {
                     this.cfg.pinned_game = pick.clone().unwrap_or_default();
@@ -258,8 +273,7 @@ impl Settings {
         for (i, g) in listed.into_iter().enumerate() {
             let on = pinned.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(&g.exe));
             let now = running.as_deref().is_some_and(|r| r.eq_ignore_ascii_case(&g.exe)) || self.running_exes.contains(&g.exe.to_ascii_lowercase());
-            let sub = if now { format!("{} · running", g.exe) } else { g.exe.clone() };
-            rows.push(row(i + 1, self.game_icon(&g.path, 28.0), g.name.clone(), sub, on, Some(g.exe.clone()), !now).into_any_element());
+            rows.push(row(i + 1, self.game_icon(&g.path, 28.0), g.name.clone(), g.exe.clone(), on, Some(g.exe.clone()), !now).into_any_element());
         }
         if self.live.recent.is_empty() {
             rows.push(

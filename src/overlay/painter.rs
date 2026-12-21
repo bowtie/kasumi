@@ -1,7 +1,7 @@
 //! Text and shapes, drawn the way every widget needs them.
 
 use crate::overlay::gfx::Gfx;
-use crate::overlay::style::{mix_rgb, pt, rect, rgb, shadow_alpha, th};
+use crate::overlay::style::{pt, rect, rgb, shadow_alpha, th};
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::DirectWrite::*;
@@ -61,22 +61,13 @@ impl<'a> Painter<'a> {
     /// A value in the value font followed by a smaller unit, ending at `right`.
     pub unsafe fn value_unit(&self, value: &str, unit: &str, right: f32, cy: f32, hex: u32) -> Result<()> {
         let g = self.gfx;
-        // One rule with the Bar: the unit is the value's size, a step dimmer in its colour, a little
-        // apart ("98%" all but touching).
-        let uw = self.width(unit, &g.f_val)?;
-        let vw = self.width(value, &g.f_val)?;
-        let gap = if unit.starts_with('%') { 1.0 } else { 3.0 };
-        let x = right - uw - gap - vw;
-        self.text(value, &g.f_val, x, cy, hex)?;
-        self.text(unit, &g.f_val, x + vw + gap, cy, mix_rgb(hex, th().panel, 0.25))?;
+        // The unit is small and quiet beside its number, on the same baseline.
+        let x = self.text_right(unit, &g.f_unit, right, cy + 2.0, th().comment)?;
+        self.text_right(value, &g.f_val, x - if unit.starts_with('%') { 2.0 } else { 4.0 }, cy, hex)?;
         Ok(())
     }
     pub unsafe fn rounded(&self, r: D2D_RECT_F, radius: f32, hex: u32, a: f32) -> Result<()> {
         self.gfx.dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: radius, radiusY: radius }, &self.brush(hex, a)?);
-        Ok(())
-    }
-    pub unsafe fn divider(&self, x0: f32, x1: f32, y: f32) -> Result<()> {
-        self.gfx.dc.DrawLine(pt(x0, y), pt(x1, y), &self.brush(th().divider, 1.0)?, 1.0, None);
         Ok(())
     }
     /// An area graph of `values` (oldest first, evenly spaced) in `r`, scaled to `top`.
@@ -94,16 +85,17 @@ impl<'a> Painter<'a> {
         }
         let pts = std::mem::take(&mut s.points);
         drop(scratch);
-        let result = self.curve(r, &pts, hex);
+        let result = self.curve(r, &pts, hex, 0.5);
         self.gfx.scratch.borrow_mut().points = pts;
         result
     }
 
-    /// A smooth curve through `pts` (left to right, increasing x) with a soft fill down to the bottom of `r`.
+    /// A smooth curve through `pts` (left to right, increasing x) with a fill, `fill` strong at the top of `r`, fading
+    /// down to its bottom.
     /// Monotone cubic interpolation (Fritsch-Carlson) drawn as Bézier segments: the curve bends smoothly
     /// but never rises above or dips below its neighbouring points, so spikes stay clean peaks without
     /// the bulges a Catmull-Rom spline puts around them.
-    pub unsafe fn curve(&self, r: D2D_RECT_F, pts: &[Vector2], hex: u32) -> Result<()> {
+    pub unsafe fn curve(&self, r: D2D_RECT_F, pts: &[Vector2], hex: u32, fill: f32) -> Result<()> {
         if pts.len() < 2 {
             return Ok(());
         }
@@ -147,15 +139,15 @@ impl<'a> Painter<'a> {
         };
         let result = (|| -> Result<()> {
             let f = &self.gfx.factory;
-            let fill = f.CreatePathGeometry()?;
-            let sink = fill.Open()?;
+            let area = f.CreatePathGeometry()?;
+            let sink = area.Open()?;
             sink.BeginFigure(pt(pts[0].X, r.bottom), D2D1_FIGURE_BEGIN_FILLED);
             sink.AddLine(pts[0]);
             sink.AddBeziers(&segments);
             sink.AddLine(pt(pts[pts.len() - 1].X, r.bottom));
             sink.EndFigure(D2D1_FIGURE_END_CLOSED);
             sink.Close()?;
-            self.gfx.dc.FillGeometry(&fill, &self.fade(hex, r.top, r.bottom, 0.5)?, None);
+            self.gfx.dc.FillGeometry(&area, &self.fade(hex, r.top, r.bottom, fill)?, None);
             let line = f.CreatePathGeometry()?;
             let sink = line.Open()?;
             sink.BeginFigure(pts[0], D2D1_FIGURE_BEGIN_HOLLOW);
@@ -168,6 +160,40 @@ impl<'a> Painter<'a> {
         self.gfx.scratch.borrow_mut().segments = segments;
         result
     }
+    /// Runs `draw` with everything outside `r`, its corners rounded, left out.
+    pub unsafe fn clipped(&self, r: D2D_RECT_F, radius: f32, draw: impl FnOnce() -> Result<()>) -> Result<()> {
+        self.masked(r, radius, None, draw)
+    }
+    /// `clipped`, and fading in from nothing at `from` to full strength at `to` (x).
+    pub unsafe fn clipped_fade_in(&self, r: D2D_RECT_F, radius: f32, from: f32, to: f32, draw: impl FnOnce() -> Result<()>) -> Result<()> {
+        // No colour is above 0xFFFFFF, so this can't meet a vertical fade's key.
+        let key = (u32::MAX, from.to_bits(), to.to_bits(), 0);
+        let cached = self.gfx.fades.borrow().get(&key).cloned();
+        let mask = match cached {
+            Some(brush) => brush,
+            None => self.gradient(key, [rgb(0, 0.0), rgb(0, 1.0)], pt(from, 0.0), pt(to, 0.0))?,
+        };
+        self.masked(r, radius, Some(mask), draw)
+    }
+    unsafe fn masked(&self, r: D2D_RECT_F, radius: f32, mask: Option<ID2D1Brush>, draw: impl FnOnce() -> Result<()>) -> Result<()> {
+        use std::mem::ManuallyDrop;
+        let shape = self.gfx.factory.CreateRoundedRectangleGeometry(&D2D1_ROUNDED_RECT { rect: r, radiusX: radius, radiusY: radius })?;
+        let mut layer = D2D1_LAYER_PARAMETERS1 {
+            contentBounds: r,
+            geometricMask: ManuallyDrop::new(Some(shape.cast()?)),
+            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            maskTransform: windows_numerics::Matrix3x2::identity(),
+            opacity: 1.0,
+            opacityBrush: ManuallyDrop::new(mask),
+            layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+        };
+        self.gfx.dc.PushLayer(&layer, None::<&ID2D1Layer>);
+        ManuallyDrop::drop(&mut layer.geometricMask);
+        ManuallyDrop::drop(&mut layer.opacityBrush);
+        let result = draw();
+        self.gfx.dc.PopLayer();
+        result
+    }
     /// A vertical gradient of `hex`: `alpha` at `top`, fading to almost nothing at `bottom`, for the
     /// fills under graph lines.
     pub unsafe fn fade(&self, hex: u32, top: f32, bottom: f32, alpha: f32) -> Result<ID2D1Brush> {
@@ -175,9 +201,13 @@ impl<'a> Painter<'a> {
         if let Some(b) = self.gfx.fades.borrow().get(&key) {
             return Ok(b.clone());
         }
+        self.gradient(key, [rgb(hex, alpha), rgb(hex, alpha * 0.06)], pt(0.0, top), pt(0.0, bottom))
+    }
+    /// Makes the gradient between two colours and keeps it under `key`.
+    unsafe fn gradient(&self, key: (u32, u32, u32, u32), colors: [D2D1_COLOR_F; 2], start: Vector2, end: Vector2) -> Result<ID2D1Brush> {
         let stops = [
-            D2D1_GRADIENT_STOP { position: 0.0, color: rgb(hex, alpha) },
-            D2D1_GRADIENT_STOP { position: 1.0, color: rgb(hex, alpha * 0.06) },
+            D2D1_GRADIENT_STOP { position: 0.0, color: colors[0] },
+            D2D1_GRADIENT_STOP { position: 1.0, color: colors[1] },
         ];
         let coll = self.gfx.dc.CreateGradientStopCollection(
             &stops,
@@ -187,7 +217,7 @@ impl<'a> Painter<'a> {
             D2D1_EXTEND_MODE_CLAMP,
             D2D1_COLOR_INTERPOLATION_MODE_STRAIGHT,
         )?;
-        let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: pt(0.0, top), endPoint: pt(0.0, bottom) };
+        let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: start, endPoint: end };
         let brush: ID2D1Brush = self.gfx.dc.CreateLinearGradientBrush(&props, None, &coll)?.cast()?;
         let mut fades = self.gfx.fades.borrow_mut();
         if fades.len() >= 64 {
@@ -196,50 +226,19 @@ impl<'a> Painter<'a> {
         fades.insert(key, brush.clone());
         Ok(brush)
     }
-    /// Straight segments through `pts`, no fill.
-    pub unsafe fn polyline(&self, pts: &[Vector2], hex: u32, alpha: f32, width: f32) -> Result<()> {
-        if pts.len() < 2 {
-            return Ok(());
-        }
-        let line = self.gfx.factory.CreatePathGeometry()?;
-        let sink = line.Open()?;
-        sink.BeginFigure(pts[0], D2D1_FIGURE_BEGIN_HOLLOW);
-        sink.AddLines(&pts[1..]);
-        sink.EndFigure(D2D1_FIGURE_END_OPEN);
-        sink.Close()?;
-        self.gfx.dc.DrawGeometry(&line, &self.brush(hex, alpha)?, width, None);
-        Ok(())
-    }
     /// Text whose right edge is at `right`.
     pub unsafe fn text_right(&self, s: &str, format: &IDWriteTextFormat, right: f32, cy: f32, hex: u32) -> Result<f32> {
         let x = right - self.width(s, format)?;
         self.text(s, format, x, cy, hex)?;
         Ok(x)
     }
-    /// Text on a filled bar, snapped to whole pixels so it renders as crisply as the rest. It keeps a
-    /// dark outline so it reads on any fill, but a hard one: one pixel each way, all on whole pixels
-    /// (the half-pixel drop of `text`'s shadow is what made bar labels look soft).
-    pub unsafe fn label(&self, s: &str, format: &IDWriteTextFormat, x: f32, cy: f32, hex: u32) -> Result<f32> {
-        let (layout, w) = self.layout(s, format)?;
-        let (x, cy) = (x.round(), cy.round());
-        let dc = &self.gfx.dc;
-        let outline = &self.gfx.outline;
-        outline.SetColor(&rgb(0x000000, 0.55));
-        for (dx, dy) in [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)] {
-            dc.DrawTextLayout(pt(x + dx, cy - 20.0 + dy), &layout, outline, D2D1_DRAW_TEXT_OPTIONS_NONE);
-        }
-        dc.DrawTextLayout(pt(x, cy - 20.0), &layout, &self.brush(hex, 1.0)?, D2D1_DRAW_TEXT_OPTIONS_NONE);
-        Ok(x + w)
-    }
-    pub unsafe fn label_right(&self, s: &str, format: &IDWriteTextFormat, right: f32, cy: f32, hex: u32) -> Result<f32> {
-        let x = right - self.width(s, format)?;
-        self.label(s, format, x, cy, hex)?;
-        Ok(x)
-    }
-    /// A horizontal fill bar for used / total.
+    /// A slim bar filled to `frac` (0 to 1), round at both ends.
     pub unsafe fn bar(&self, r: D2D_RECT_F, frac: f32, hex: u32) -> Result<()> {
-        self.rounded(r, 2.0, th().divider, 1.0)?;
-        let fill = rect(r.left, r.top, r.left + frac.clamp(0.0, 1.0) * (r.right - r.left), r.bottom);
-        self.rounded(fill, 2.0, hex, 1.0)
+        let h = r.bottom - r.top;
+        self.rounded(r, h / 2.0, th().divider, 0.7)?;
+        if frac <= 0.0 {
+            return Ok(());
+        }
+        self.rounded(rect(r.left, r.top, r.left + (frac.min(1.0) * (r.right - r.left)).max(h), r.bottom), h / 2.0, hex, 1.0)
     }
 }
