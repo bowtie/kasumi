@@ -27,7 +27,11 @@ use ferrisetw::trace::{stop_trace_by_name, KernelTrace, TraceTrait, UserTrace};
 use ferrisetw::EventRecord;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
+use windows::Win32::System::Diagnostics::Etw::{
+    CONTROLTRACE_HANDLE, ControlTraceW, EVENT_TRACE_CONTROL_QUERY, EVENT_TRACE_PROPERTIES, EnableTraceEx2,
+};
+use windows::core::{GUID, HSTRING};
 
 /// A small multiplicative hasher for the hot maps' integer keys (kernel handles, pids, present ids).
 /// The keys come from the OS, not from untrusted input, so HashDoS is not a concern.
@@ -42,11 +46,10 @@ impl Hasher for FastHasher {
     }
 
     fn write(&mut self, bytes: &[u8]) {
-        let mut chunks = bytes.chunks_exact(8);
-        for chunk in &mut chunks {
-            self.write_u64(u64::from_ne_bytes(chunk.try_into().unwrap()));
+        let (chunks, rest) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            self.write_u64(u64::from_ne_bytes(*chunk));
         }
-        let rest = chunks.remainder();
         if !rest.is_empty() {
             let mut buf = [0u8; 8];
             buf[..rest.len()].copy_from_slice(rest);
@@ -64,7 +67,6 @@ impl Hasher for FastHasher {
 }
 
 type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
-
 
 const DXGI: &str = "ca11c036-0102-4a2d-a6ad-f03cfed5d3c9"; // Microsoft-Windows-DXGI
 const D3D9: &str = "783aca0a-790e-4d7f-8451-aa850511c6b9"; // Microsoft-Windows-D3D9
@@ -166,10 +168,7 @@ const INPUT_SAMPLE: u32 = 6;
 const TICKS_PER_SEC: i64 = 10_000_000; // event timestamps are in 100 ns units
 const TICKS_PER_MS: f64 = 10_000.0;
 const WINDOW: i64 = TICKS_PER_SEC; // stats over the last second
-const KEEP: i64 = 11 * TICKS_PER_SEC; // history kept: the 5 s lows window plus a margin
-const LOWS_WINDOW: i64 = 5 * TICKS_PER_SEC;
-/// The short window of the latency graph's samples: about the frames of one overlay update.
-const FAST_WINDOW: i64 = TICKS_PER_SEC / 20;
+const KEEP: i64 = 11 * TICKS_PER_SEC; // history kept
 const GRAPH_WINDOW: i64 = 3 * TICKS_PER_SEC; // the overlay shows 2 s, trailing real time a little
 const MAX_QUEUED_PACKETS: usize = 1024;
 
@@ -210,6 +209,7 @@ struct Present {
     screen: Option<i64>,
     ready: Option<i64>, // when the GPU finished the present's packet
     screen_on_queue_done: bool, // legacy flip without a separate flip event: displayed when the packet completes
+    runtime_present: bool, // started by a DXGI/D3D9 Present call, not synthesized from a kernel flip
 }
 
 /// One Reflex frame's markers.
@@ -226,7 +226,7 @@ struct Proc {
     latency: VecDeque<(i64, f64)>,   // (timestamp, simulation start -> present start ms): pipeline depth
     displayed: VecDeque<i64>,        // screen times
     to_screen: VecDeque<(i64, f64)>, // (screen time, present start -> screen ms)
-    idle: VecDeque<(i64, f64)>,      // (screen time, GPU finished -> screen ms)
+    present_to_gpu: VecDeque<(i64, f64)>, // (GPU ready time, present start -> GPU work complete ms)
     gpu_busy: VecDeque<(i64, i64)>,  // (end, duration) of busy intervals
     gpu_running: u32,
     gpu_run_start: i64,
@@ -236,9 +236,9 @@ struct Proc {
     markers: BTreeMap<u32, u64>, // Reflex marker counts by type (diagnostics)
     last_frame: [u64; 6],        // latest FrameID seen per marker 0-5 (diagnostics)
     spans: [VecDeque<(i64, f64)>; 3], // (end timestamp, ms) of simulation, render submit and present spans
+    input_age: VecDeque<(i64, f64)>, // (present start, input sample -> present start ms)
     // CPU busy without Reflex, as PresentMon measures it: the time from one present call returning
     // to the next present call starting.
-    input_age: VecDeque<(i64, f64)>, // (present start, input sample -> present start ms)
     cpu_busy: VecDeque<(i64, f64)>, // (present start, ms)
     present_tids: VecDeque<(i64, u32)>, // (present start, thread) of runtime presents
     present_stacks: VecDeque<(i64, Vec<u64>)>, // (present start, user-mode return addresses), newest last
@@ -333,7 +333,7 @@ fn present_threads(q: &VecDeque<(i64, u32)>, now: i64) -> Vec<u32> {
         *counts.entry(tid).or_default() += 1;
     }
     let mut v: Vec<(u32, usize)> = counts.into_iter().collect();
-    v.sort_by(|a, b| b.1.cmp(&a.1));
+    v.sort_by_key(|c| std::cmp::Reverse(c.1));
     v.into_iter().map(|(t, _)| t).collect()
 }
 
@@ -418,7 +418,7 @@ fn read_dxgk(id: u16, parser: &Parser) -> Option<DxgkEvent> {
             let count = get!(parser, u32, "FlipEntryCount").map_or(usize::MAX, |c| c as usize);
             let planes = get!(parser, u32, "PlaneCount").map_or(0, |c| c as usize);
             let multi = get!(parser, Vec<u8>, "PlaneAddress").is_some_and(|a| {
-                a.chunks_exact(8).take(planes).skip(1).any(|c| u64::from_ne_bytes(c.try_into().unwrap()) != 0)
+                a.as_chunks::<8>().0.iter().take(planes).skip(1).any(|c| u64::from_ne_bytes(*c) != 0)
             });
             DxgkEvent::VsyncDpcMpo { raw, count, multi, hsync: id == HSYNC_DPC_MPO }
         }
@@ -498,6 +498,32 @@ impl HotCache {
         self.layouts.insert(key, layout);
         layout
     }
+
+    /// Reads a queue event at its fixed offsets, or with `slow` (the schema's own parser) where they are
+    /// not known. The first events of each layout are read both ways: a difference turns its offsets off.
+    fn read(&mut self, rec: &EventRecord, id: u16, slow: impl Fn() -> Option<DxgkEvent>) -> Option<DxgkEvent> {
+        let Some(ev) = self.layout(rec, id).and_then(|o| read_hot(rec, id, o)) else { return slow() };
+        let key = Self::key(rec, id);
+        let verified = self.verify.entry(key).or_default();
+        if *verified < 16 {
+            *verified += 1;
+            let parsed = slow();
+            if Some(&ev) != parsed.as_ref() {
+                self.layouts.insert(key, None);
+                log_hot_mismatch(id, rec.version());
+                return parsed;
+            }
+        }
+        #[cfg(debug_assertions)]
+        {
+            let checked = self.checked.entry(key).or_default();
+            if *checked < 1_000 {
+                *checked += 1;
+                debug_assert_eq!(Some(&ev), slow().as_ref(), "fixed-offset DxgKrnl reader differs from Parser for id {id} v{}", rec.version());
+            }
+        }
+        Some(ev)
+    }
 }
 
 const HOT_DXGK: &[u16] = &[QUEUE_PACKET_START, QUEUE_PACKET_STOP, QUEUE_PACKET_START_WAIT];
@@ -508,7 +534,7 @@ fn event_record_raw(rec: &EventRecord) -> *const windows::Win32::System::Diagnos
     rec as *const EventRecord as *const _
 }
 
-unsafe fn event_user_data<'a>(rec: &'a EventRecord) -> &'a [u8] {
+unsafe fn event_user_data(rec: &EventRecord) -> &[u8] {
     let raw = event_record_raw(rec);
     unsafe {
         let len = (*raw).UserDataLength as usize;
@@ -553,7 +579,7 @@ unsafe fn schema_hot_offsets(rec: &EventRecord, id: u16) -> Option<HotOffsets> {
     if unsafe { TdhGetEventInformation(raw, None, None, &mut size) } != ERROR_INSUFFICIENT_BUFFER.0 || size == 0 {
         return None;
     }
-    let mut buf = vec![0u64; (size as usize + 7) / 8];
+    let mut buf = vec![0u64; (size as usize).div_ceil(8)];
     if unsafe { TdhGetEventInformation(raw, None, Some(buf.as_mut_ptr() as *mut TRACE_EVENT_INFO), &mut size) } != 0 {
         return None;
     }
@@ -666,6 +692,12 @@ fn read_dwm(rec: &EventRecord, parser: &Parser) -> Option<DwmEvent> {
 impl State {
     /// A present call seen by the DXGI or D3D9 runtime (after `new_present`). Measures the CPU busy
     /// time since the previous present call returned.
+    /// Notes an event's arrival.
+    fn arrived(&mut self, ts: i64) {
+        self.now = self.now.max(ts);
+        self.events += 1;
+    }
+
     fn runtime_present(&mut self, pid: u32, ts: i64, runtime: &'static str) {
         let p = self.procs.entry(pid).or_default();
         p.last_runtime_present = ts;
@@ -677,12 +709,21 @@ impl State {
         }
     }
 
-    fn new_present(&mut self, pid: u32, tid: u32, ts: i64) -> u64 {
+    fn new_present(&mut self, pid: u32, tid: u32, ts: i64, runtime_present: bool) -> u64 {
         self.next_id += 1;
         let id = self.next_id;
         self.presents.insert(
             id,
-            Present { pid, start: ts, seq: None, mode: Mode::Unknown, screen: None, ready: None, screen_on_queue_done: false },
+            Present {
+                pid,
+                start: ts,
+                seq: None,
+                mode: Mode::Unknown,
+                screen: None,
+                ready: None,
+                screen_on_queue_done: false,
+                runtime_present,
+            },
         );
         self.unsequenced.entry(pid).or_default().push_back(id);
         self.by_thread.insert(tid, id);
@@ -705,7 +746,7 @@ impl State {
         }
         let cutoff = ts - TICKS_PER_SEC / 5;
         let presents = &self.presents;
-        let Some(q) = self.unsequenced.get_mut(&pid) else { return None };
+        let q = self.unsequenced.get_mut(&pid)?;
         q.retain(|id| presents.get(id).is_some_and(|p| p.seq.is_none() && p.start > cutoff));
         let oldest = q.iter().copied().min_by_key(|id| presents[id].start);
         if q.is_empty() {
@@ -732,7 +773,7 @@ impl State {
         }
     }
 
-    /// The old full scan, kept for the test that compares the index with it.
+    /// The same answer by scanning every present: what the test holds the index against.
     #[cfg(test)]
     fn present_for_flip_scan(&self, pid: u32, tid: u32, ts: i64) -> Option<u64> {
         if let Some(id) = self.thread_present(tid).filter(|id| self.presents[id].seq.is_none()) {
@@ -760,12 +801,8 @@ impl State {
             return;
         }
         p.screen = Some(ts);
-        let (pid, start, ready) = (p.pid, p.start, p.ready);
+        let (pid, start) = (p.pid, p.start);
         let proc_ = self.procs.entry(pid).or_default();
-        if let Some(ready) = ready {
-            proc_.idle.push_back((ts, (ts - ready).max(0) as f64 / TICKS_PER_MS));
-            trim_pairs(&mut proc_.idle, ts);
-        }
         // Animation error (PresentMon's): between consecutive displayed real frames, the screen time
         // delta minus the simulation time delta. The simulation time is the Reflex simulation start of the
         // frame, else the CPU start (the previous present call returning). A repeated simulation time is a
@@ -851,10 +888,8 @@ impl State {
             || (model == MODEL_REDIRECTED_FLIP && mode == Mode::Composed && !self.win32k_seen.contains(&pres))
         {
             self.wait_for_dwm(pres);
-        } else if model == MODEL_REDIRECTED_BLT {
-            if let Some(&hwnd) = self.present_hwnd.get(&pres) {
-                self.last_window.insert(hwnd, pres);
-            }
+        } else if model == MODEL_REDIRECTED_BLT && let Some(&hwnd) = self.present_hwnd.get(&pres) {
+            self.last_window.insert(hwnd, pres);
         }
     }
 
@@ -878,10 +913,8 @@ impl State {
     fn token_surface(&mut self, tid: u32, key: (u64, u64, u64)) {
         let Some(pres) = self.thread_present(tid) else { return };
         self.win32k_seen.insert(pres);
-        if let Some(p) = self.presents.get_mut(&pres) {
-            if p.mode == Mode::Unknown {
-                p.mode = Mode::Composed;
-            }
+        if let Some(p) = self.presents.get_mut(&pres) && p.mode == Mode::Unknown {
+            p.mode = Mode::Composed;
         }
         self.win32k_tokens.insert(key, pres);
         // States may have been delivered before this event (Windows can deliver events out of order).
@@ -951,8 +984,18 @@ impl State {
         else {
             return;
         };
-        if let Some(p) = self.presents.get_mut(&id) {
+        let Some((pid, start, runtime_present)) = self.presents.get_mut(&id).map(|p| {
             p.ready = Some(ts);
+            (p.pid, p.start, p.runtime_present)
+        }) else {
+            return;
+        };
+        // PresentMon's Ms Render Present Latency: Present() call to GPU work complete. Kernel
+        // presents (Vulkan/OpenGL) have no Present() call time to measure from.
+        if runtime_present && ts >= start {
+            let p = self.procs.entry(pid).or_default();
+            p.present_to_gpu.push_back((ts, (ts - start) as f64 / TICKS_PER_MS));
+            trim_pairs(&mut p.present_to_gpu, ts);
         }
     }
 
@@ -1086,7 +1129,7 @@ impl State {
                     Some(p) => p,
                     // No runtime present (Vulkan, OpenGL): the flip itself is the present.
                     None if self.procs.get(&pid).is_none_or(|p| ts - p.last_runtime_present > TICKS_PER_SEC) => {
-                        let id = self.new_present(pid, tid, ts);
+                        let id = self.new_present(pid, tid, ts, false);
                         self.procs.get_mut(&pid).unwrap().runtime = "kernel";
                         id
                     }
@@ -1119,10 +1162,8 @@ impl State {
                 }
             }
             DxgkEvent::PresentHistoryStart { model, token, token_data } => {
-                if model != MODEL_REDIRECTED_GDI {
-                    if let Some(pres) = self.thread_present(tid) {
-                        self.present_history(pres, token, model, token_data);
-                    }
+                if model != MODEL_REDIRECTED_GDI && let Some(pres) = self.thread_present(tid) {
+                    self.present_history(pres, token, model, token_data);
                 }
             }
             DxgkEvent::PresentHistoryInfo { token } => self.present_history_info(token),
@@ -1133,10 +1174,10 @@ impl State {
                 }
             }
             DxgkEvent::QueuePacketStart { packet, seq, ctx, present } => {
-                if packet == PACKET_MMIOFLIP || packet == PACKET_SOFTWARE || present {
-                    if let Some(pres) = self.present_for_flip(pid, tid, ts) {
-                        self.assign_seq(pres, seq);
-                    }
+                if (packet == PACKET_MMIOFLIP || packet == PACKET_SOFTWARE || present)
+                    && let Some(pres) = self.present_for_flip(pid, tid, ts)
+                {
+                    self.assign_seq(pres, seq);
                 }
                 self.claim_context(ctx, pid);
                 if self.contexts.get(&ctx).is_some_and(|c| c.hwqueue) {
@@ -1153,10 +1194,8 @@ impl State {
                 if self.contexts.get(&ctx).is_some_and(|c| c.hwqueue) {
                     self.complete(ctx, seq, ts);
                 }
-                if let Some(pres) = self.present_by_seq(seq) {
-                    if self.presents[&pres].screen_on_queue_done {
-                        self.set_screen(pres, ts);
-                    }
+                if let Some(pres) = self.present_by_seq(seq) && self.presents[&pres].screen_on_queue_done {
+                    self.set_screen(pres, ts);
                 }
             }
             DxgkEvent::MmioFlip { seq, flags } => {
@@ -1204,16 +1243,15 @@ impl State {
                 if cfg!(debug_assertions) && hsync {
                     self.last_hsync = format!("count {count}, raw {:02x?}", &raw[..raw.len().min(32)]);
                 }
-                for chunk in raw.chunks_exact(8).take(count) {
-                    let v = u64::from_ne_bytes(chunk.try_into().unwrap());
+                for chunk in raw.as_chunks::<8>().0.iter().take(count) {
+                    let v = u64::from_ne_bytes(*chunk);
                     let seq = (v >> 32) as u32;
                     if seq != 0 {
-                        if multi {
-                            if let Some(p) = self.present_by_seq(seq).and_then(|pres| self.presents.get_mut(&pres)) {
-                                if matches!(p.mode, Mode::IndependentFlip | Mode::Composed) {
-                                    p.mode = Mode::MpoFlip;
-                                }
-                            }
+                        if multi
+                            && let Some(p) = self.present_by_seq(seq).and_then(|pres| self.presents.get_mut(&pres))
+                            && matches!(p.mode, Mode::IndependentFlip | Mode::Composed)
+                        {
+                            p.mode = Mode::MpoFlip;
                         }
                         self.screen_by_seq(seq, ts);
                     }
@@ -1274,10 +1312,8 @@ impl State {
 
     /// Contexts learned from the rundown have no owner; the first packet a process queues on them names it.
     fn claim_context(&mut self, ctx: u64, pid: u32) {
-        if let (Some(c), Some(pid)) = (self.contexts.get_mut(&ctx), usable_pid(pid)) {
-            if c.pid.is_none() {
-                c.pid = Some(pid);
-            }
+        if let (Some(c), Some(pid)) = (self.contexts.get_mut(&ctx), usable_pid(pid)) && c.pid.is_none() {
+            c.pid = Some(pid);
         }
     }
 
@@ -1315,29 +1351,28 @@ impl State {
             PRESENT_END => Some((PRESENT_START, 2)),
             _ => None,
         };
-        if let Some((start_marker, slot)) = span {
-            if let Some(start) = f.t[start_marker as usize].filter(|&s| ts >= s) {
-                let q = &mut p.spans[slot];
-                q.push_back((ts, (ts - start) as f64 / TICKS_PER_MS));
-                trim_pairs(q, ts);
-            }
+        if let Some((start_marker, slot)) = span && let Some(start) = f.t[start_marker as usize].filter(|&s| ts >= s) {
+            let q = &mut p.spans[slot];
+            q.push_back((ts, (ts - start) as f64 / TICKS_PER_MS));
+            trim_pairs(q, ts);
         }
-        if marker == PRESENT_START {
-            if let Some(input) = f.t[INPUT_SAMPLE as usize].filter(|&i| ts >= i) {
-                p.input_age.push_back((ts, (ts - input) as f64 / TICKS_PER_MS));
-                trim_pairs(&mut p.input_age, ts);
-            }
+        if marker == PRESENT_START && let Some(input) = f.t[INPUT_SAMPLE as usize].filter(|&i| ts >= i) {
+            p.input_age.push_back((ts, (ts - input) as f64 / TICKS_PER_MS));
+            trim_pairs(&mut p.input_age, ts);
         }
-        if marker == PRESENT_START {
-            if let Some(start) = sim_start {
-                p.latency.push_back((ts, (ts - start) as f64 / TICKS_PER_MS));
-                trim_pairs(&mut p.latency, ts);
-            }
+        if marker == PRESENT_START && let Some(start) = sim_start {
+            p.latency.push_back((ts, (ts - start) as f64 / TICKS_PER_MS));
+            trim_pairs(&mut p.latency, ts);
         }
         while p.frames.len() > 256 {
             p.frames.pop_first();
         }
     }
+}
+
+/// The gaps between consecutive (sorted) times, each as (the later time, ms).
+fn timed_gaps(times: &[i64]) -> Vec<(i64, f64)> {
+    times.windows(2).map(|w| (w[1], (w[1] - w[0]) as f64 / TICKS_PER_MS)).collect()
 }
 
 fn avg(v: &[f64]) -> f64 {
@@ -1373,19 +1408,37 @@ fn p99(mut v: Vec<f64>) -> f64 {
     v.get(((v.len() as f64) * 0.99) as usize).or(v.last()).copied().unwrap_or(0.0)
 }
 
+/// Windows' figures for a running tracing session (buffers, events written and lost), or the error code.
+fn query_session(session: &str) -> Result<EVENT_TRACE_PROPERTIES, u32> {
+    let props_size = std::mem::size_of::<EVENT_TRACE_PROPERTIES>();
+    // Windows writes the session's and its log file's name behind the properties.
+    const NAME_BYTES: usize = 1024 * 2;
+    let total = props_size + 2 * NAME_BYTES;
+    let mut buf = vec![0u64; total.div_ceil(8)];
+    let props = buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES;
+    unsafe {
+        (*props).Wnode.BufferSize = total as u32;
+        (*props).LoggerNameOffset = props_size as u32;
+        (*props).LogFileNameOffset = (props_size + NAME_BYTES) as u32;
+        let err = ControlTraceW(CONTROLTRACE_HANDLE { Value: 0 }, &HSTRING::from(session), props, EVENT_TRACE_CONTROL_QUERY);
+        if err.0 == 0 { Ok(*props) } else { Err(err.0) }
+    }
+}
+
+/// The handle of a running tracing session, for changing what it collects.
+fn session_handle(session: &str) -> Result<CONTROLTRACE_HANDLE, String> {
+    let props = query_session(session).map_err(|e| format!("query session: error {e}"))?;
+    Ok(CONTROLTRACE_HANDLE { Value: unsafe { props.Wnode.Anonymous1.HistoricalContext } })
+}
+
 /// Turns the call stack walk on the DXGI present events on or off in the running session, keeping the
 /// same event id filter, level and keywords as at the start. For measuring what the walks cost the game.
 pub fn set_present_stacks(session: &str, on: bool) -> Result<(), String> {
-    use windows::core::{GUID, HSTRING};
     use windows::Win32::System::Diagnostics::Etw::{
-        ControlTraceW, EnableTraceEx2, CONTROLTRACE_HANDLE, ENABLE_TRACE_PARAMETERS, ENABLE_TRACE_PARAMETERS_VERSION_2,
-        EVENT_CONTROL_CODE_ENABLE_PROVIDER, EVENT_ENABLE_PROPERTY_STACK_TRACE, EVENT_FILTER_DESCRIPTOR,
-        EVENT_FILTER_TYPE_EVENT_ID, EVENT_TRACE_CONTROL_QUERY, EVENT_TRACE_PROPERTIES,
+        ENABLE_TRACE_PARAMETERS, ENABLE_TRACE_PARAMETERS_VERSION_2, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
+        EVENT_ENABLE_PROPERTY_STACK_TRACE, EVENT_FILTER_DESCRIPTOR, EVENT_FILTER_TYPE_EVENT_ID,
     };
-    let props_size = std::mem::size_of::<EVENT_TRACE_PROPERTIES>();
-    let total = props_size + 2 * 1024 * 2;
-    let mut buf = vec![0u64; total.div_ceil(8)];
-    let props = buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES;
+    let handle = session_handle(session)?;
     // EVENT_FILTER_EVENT_ID: FilterIn, reserved, count, then the ids.
     let ids = [DXGI_PRESENT_START, DXGI_PRESENT_STOP, DXGI_PRESENT_MPO_START, DXGI_PRESENT_MPO_STOP];
     let mut filter = vec![1u8, 0];
@@ -1393,362 +1446,33 @@ pub fn set_present_stacks(session: &str, on: bool) -> Result<(), String> {
     for id in ids {
         filter.extend(id.to_le_bytes());
     }
-    unsafe {
-        (*props).Wnode.BufferSize = total as u32;
-        (*props).LoggerNameOffset = props_size as u32;
-        (*props).LogFileNameOffset = (props_size + 2048) as u32;
-        let err = ControlTraceW(CONTROLTRACE_HANDLE { Value: 0 }, &HSTRING::from(session), props, EVENT_TRACE_CONTROL_QUERY);
-        if err.0 != 0 {
-            return Err(format!("query session: error {}", err.0));
-        }
-        let handle = CONTROLTRACE_HANDLE { Value: (*props).Wnode.Anonymous1.HistoricalContext };
-        let mut desc = EVENT_FILTER_DESCRIPTOR { Ptr: filter.as_ptr() as u64, Size: filter.len() as u32, Type: EVENT_FILTER_TYPE_EVENT_ID };
-        let params = ENABLE_TRACE_PARAMETERS {
-            Version: ENABLE_TRACE_PARAMETERS_VERSION_2,
-            EnableProperty: if on { EVENT_ENABLE_PROPERTY_STACK_TRACE } else { 0 },
-            EnableFilterDesc: &mut desc,
-            FilterDescCount: 1,
-            ..Default::default()
-        };
-        let guid = GUID::from_u128(0xca11c036_0102_4a2d_a6ad_f03cfed5d3c9);
-        let err = EnableTraceEx2(handle, &guid, EVENT_CONTROL_CODE_ENABLE_PROVIDER.0, 5, 0, 0, 0, Some(&params));
-        if err.0 != 0 {
-            return Err(format!("enable provider: error {}", err.0));
-        }
-    }
-    Ok(())
+    let mut desc = EVENT_FILTER_DESCRIPTOR { Ptr: filter.as_ptr() as u64, Size: filter.len() as u32, Type: EVENT_FILTER_TYPE_EVENT_ID };
+    let params = ENABLE_TRACE_PARAMETERS {
+        Version: ENABLE_TRACE_PARAMETERS_VERSION_2,
+        EnableProperty: if on { EVENT_ENABLE_PROPERTY_STACK_TRACE } else { 0 },
+        EnableFilterDesc: &mut desc,
+        FilterDescCount: 1,
+        ..Default::default()
+    };
+    let guid = GUID::from_u128(0xca11c036_0102_4a2d_a6ad_f03cfed5d3c9);
+    let err = unsafe { EnableTraceEx2(handle, &guid, EVENT_CONTROL_CODE_ENABLE_PROVIDER.0, 5, 0, 0, 0, Some(&params)) };
+    if err.0 == 0 { Ok(()) } else { Err(format!("enable provider: error {}", err.0)) }
 }
 
 /// Asks DxgKrnl to report the devices, contexts and hardware queues that already exist
 /// (EVENT_CONTROL_CODE_CAPTURE_STATE), as PresentMon does. The session's event id filter still applies.
 fn request_dxgk_rundown(session: &str) -> Result<(), String> {
-    use windows::core::{GUID, HSTRING};
-    use windows::Win32::System::Diagnostics::Etw::{
-        ControlTraceW, EnableTraceEx2, CONTROLTRACE_HANDLE, EVENT_CONTROL_CODE_CAPTURE_STATE, EVENT_TRACE_CONTROL_QUERY,
-        EVENT_TRACE_PROPERTIES,
-    };
-    let props_size = std::mem::size_of::<EVENT_TRACE_PROPERTIES>();
-    let total = props_size + 2 * 1024 * 2;
-    let mut buf = vec![0u64; total.div_ceil(8)];
-    let props = buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES;
-    unsafe {
-        (*props).Wnode.BufferSize = total as u32;
-        (*props).LoggerNameOffset = props_size as u32;
-        (*props).LogFileNameOffset = (props_size + 2048) as u32;
-        let err = ControlTraceW(CONTROLTRACE_HANDLE { Value: 0 }, &HSTRING::from(session), props, EVENT_TRACE_CONTROL_QUERY);
-        if err.0 != 0 {
-            return Err(format!("query session: error {}", err.0));
-        }
-        let handle = CONTROLTRACE_HANDLE { Value: (*props).Wnode.Anonymous1.HistoricalContext };
-        let guid = GUID::from_u128(0x802ec45a_1e99_4b83_9920_87c98277ba9d);
-        let err = EnableTraceEx2(handle, &guid, EVENT_CONTROL_CODE_CAPTURE_STATE.0, 0, DXGK_RUNDOWN_KEYWORDS, 0, 0, None);
-        if err.0 != 0 {
-            return Err(format!("capture state: error {}", err.0));
-        }
-    }
-    Ok(())
-}
-
-pub fn foreground_pid() -> u32 {
-    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
-    let mut pid = 0u32;
-    unsafe {
-        let hwnd = GetForegroundWindow();
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-    }
-    pid
-}
-
-/// The window handle of a process's main window (as a number), for placing the overlay above it.
-pub fn game_window(pid: u32) -> Option<isize> {
-    main_window(pid).map(|(h, _)| h.0 as isize)
-}
-
-/// The largest visible, non-minimized top-level window of a process.
-fn main_window(pid: u32) -> Option<(windows::Win32::Foundation::HWND, windows::Win32::Foundation::RECT)> {
-    use windows::core::BOOL;
-    use windows::Win32::Foundation::{HWND, LPARAM, RECT};
-    use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-    };
-    struct Ctx {
-        pid: u32,
-        best: Option<(HWND, RECT, i64)>,
-    }
-    unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        unsafe {
-            let ctx = &mut *(lparam.0 as *mut Ctx);
-            let mut wpid = 0u32;
-            GetWindowThreadProcessId(hwnd, Some(&mut wpid));
-            if wpid != ctx.pid || !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
-                return BOOL(1);
-            }
-            let mut r = RECT::default();
-            if GetWindowRect(hwnd, &mut r).is_err() {
-                return BOOL(1);
-            }
-            let area = (r.right - r.left).max(0) as i64 * (r.bottom - r.top).max(0) as i64;
-            if area > 0 && ctx.best.is_none_or(|(_, _, a)| area > a) {
-                ctx.best = Some((hwnd, r, area));
-            }
-        }
-        BOOL(1)
-    }
-    let mut ctx = Ctx { pid, best: None };
-    unsafe {
-        let _ = EnumWindows(Some(collect), LPARAM(&mut ctx as *mut Ctx as isize));
-    }
-    ctx.best.map(|(h, r, _)| (h, r))
-}
-
-/// The cached main window handle, if it is still a visible, non-minimized top-level window of `pid`.
-fn valid_main_window(pid: u32, hwnd: windows::Win32::Foundation::HWND) -> Option<(windows::Win32::Foundation::HWND, windows::Win32::Foundation::RECT)> {
-    use windows::Win32::Foundation::RECT;
-    use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible};
-    unsafe {
-        if !IsWindow(Some(hwnd)).as_bool() || !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
-            return None;
-        }
-        let mut wpid = 0u32;
-        GetWindowThreadProcessId(hwnd, Some(&mut wpid));
-        if wpid != pid {
-            return None;
-        }
-        let mut r = RECT::default();
-        if GetWindowRect(hwnd, &mut r).is_err() {
-            return None;
-        }
-        let area = (r.right - r.left).max(0) as i64 * (r.bottom - r.top).max(0) as i64;
-        (area > 0).then_some((hwnd, r))
-    }
-}
-
-/// The processes that have a visible, non-minimized top-level window, each once.
-pub fn visible_window_pids() -> Vec<u32> {
-    use windows::core::BOOL;
-    use windows::Win32::Foundation::{HWND, LPARAM};
-    use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId, IsIconic, IsWindowVisible};
-    unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        unsafe {
-            let pids = &mut *(lparam.0 as *mut Vec<u32>);
-            if IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() {
-                let mut pid = 0u32;
-                GetWindowThreadProcessId(hwnd, Some(&mut pid));
-                if pid != 0 && !pids.contains(&pid) {
-                    pids.push(pid);
-                }
-            }
-        }
-        BOOL(1)
-    }
-    let mut pids = Vec::new();
-    unsafe {
-        let _ = EnumWindows(Some(collect), LPARAM(&mut pids as *mut Vec<u32> as isize));
-    }
-    pids
-}
-
-/// The in-front check samples the game window at GRID x GRID points; the game counts as in front
-/// while at least MIN_SHOWING of them (1/16 of the window) show it.
-const GRID: i32 = 8;
-const MIN_SHOWING: i32 = 4;
-
-/// Whether the process has a visible, non-minimized top-level window that is in focus or still
-/// showing: at least 1/16 of it not covered by other windows. Focus elsewhere (another monitor, or a
-/// window over part of the game, such as the settings window) leaves the game visible, so this
-/// stays true; a window covering (nearly) the whole game makes it false.
-pub fn window_in_front(pid: u32) -> bool {
-    window_in_front_of(pid, None)
-}
-
-/// `window_in_front` with the process's main window already looked up (`None`: look it up).
-fn window_in_front_of(pid: u32, main: Option<(windows::Win32::Foundation::HWND, windows::Win32::Foundation::RECT)>) -> bool {
-    use windows::Win32::Foundation::{POINT};
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GA_ROOT, GetAncestor, GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId,
-        WindowFromPoint,
-    };
-    unsafe fn pid_of(hwnd: windows::Win32::Foundation::HWND) -> u32 {
-        let mut pid = 0u32;
-        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-        pid
-    }
-    unsafe {
-        let fg = GetForegroundWindow();
-        if !fg.0.is_null() && pid_of(fg) == pid {
-            return true;
-        }
-        let Some((_, r)) = main.or_else(|| main_window(pid)) else { return false };
-        // What is on top at a grid of points across the game window right now? The game counts as
-        // in front while enough of it still shows, so a window over part of it (the settings window,
-        // a chat) does not hide the overlay; one covering (nearly) all of it does.
-        let shows_game = |p: POINT| -> bool {
-            let hit = WindowFromPoint(p);
-            if hit.0.is_null() {
-                return false;
-            }
-            let root = GetAncestor(hit, GA_ROOT);
-            let at = if !root.0.is_null() { root } else { hit };
-            if pid_of(at) == pid {
-                return true;
-            }
-            // The overlay itself is click-through and must not count as covering the game.
-            let mut class = [0u16; 64];
-            let n = GetClassNameW(at, &mut class).max(0) as usize;
-            String::from_utf16_lossy(&class[..n.min(class.len())]) == "KasumiWindow"
-        };
-        let (w, h) = ((r.right - r.left) as i64, (r.bottom - r.top) as i64);
-        let mut showing = 0;
-        for row in 0..GRID {
-            for col in 0..GRID {
-                let p = POINT {
-                    x: r.left + ((2 * col + 1) as i64 * w / (2 * GRID) as i64) as i32,
-                    y: r.top + ((2 * row + 1) as i64 * h / (2 * GRID) as i64) as i32,
-                };
-                if shows_game(p) {
-                    showing += 1;
-                    if showing >= MIN_SHOWING {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
-    }
-}
-
-/// The area (left, top, right, bottom) the overlay is placed in, on the monitor the process's main
-/// window is on: the whole monitor when the window covers it, else the work area (without the
-/// taskbar).
-pub fn overlay_area(pid: u32) -> Option<(i32, i32, i32, i32)> {
-    area_of(main_window(pid)?.0)
-}
-
-/// The game window's handle, the overlay area and whether the game is in front, from one walk over
-/// the desktop's windows (three separate lookups walked it three times).
-pub fn game_window_info(pid: u32) -> (Option<isize>, Option<(i32, i32, i32, i32)>, bool) {
-    game_window_info_for(pid, None)
-}
-
-/// Like `game_window_info`, using `hint` as the process's main window when it is still valid; only
-/// falls back to walking every window when that check fails.
-pub fn game_window_info_for(pid: u32, hint: Option<windows::Win32::Foundation::HWND>) -> (Option<isize>, Option<(i32, i32, i32, i32)>, bool) {
-    let main = hint.and_then(|h| valid_main_window(pid, h)).or_else(|| main_window(pid));
-    (main.map(|(h, _)| h.0 as isize), main.and_then(|(h, _)| area_of(h)), window_in_front_of(pid, main))
-}
-
-fn area_of(hwnd: windows::Win32::Foundation::HWND) -> Option<(i32, i32, i32, i32)> {
-    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
-    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
-    unsafe {
-        let mut r = windows::Win32::Foundation::RECT::default();
-        if GetWindowRect(hwnd, &mut r).is_err() {
-            return None;
-        }
-        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
-            return None;
-        }
-        // A game covering the whole monitor (fullscreen or borderless) hides the taskbar: use the
-        // whole monitor then, so the widgets sit at the real screen edges.
-        let m = info.rcMonitor;
-        let area = if r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom { m } else { info.rcWork };
-        Some((area.left, area.top, area.right, area.bottom))
-    }
-}
-
-/// Whether the process's main window covers its whole monitor (fullscreen or borderless).
-pub fn covers_monitor(pid: u32) -> bool {
-    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
-    let Some((hwnd, r)) = main_window(pid) else { return false };
-    unsafe {
-        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
-            return false;
-        }
-        let m = info.rcMonitor;
-        r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom
-    }
-}
-
-/// The full path of a process's executable.
-pub fn process_path(pid: u32) -> Option<String> {
-    use windows::core::PWSTR;
-    use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::System::Threading::{
-        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
-    };
-    unsafe {
-        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let mut buf = [0u16; 260];
-        let mut len = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_FORMAT(0), PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
-        let _ = CloseHandle(h);
-        if !ok {
-            return None;
-        }
-        Some(String::from_utf16_lossy(&buf[..len as usize]))
-    }
-}
-
-/// The file name of a process's executable ("game.exe").
-///
-/// The collector loop asks for the same few pids 30 times a second, and each lookup is three system
-/// calls, so answers are kept for `NAME_TTL`. A pid is not reused by another program within that.
-pub fn process_name(pid: u32) -> Option<String> {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    use std::time::{Duration, Instant};
-    const NAME_TTL: Duration = Duration::from_secs(2);
-    static NAMES: OnceLock<Mutex<HashMap<u32, (Instant, Option<String>)>>> = OnceLock::new();
-    let cache = NAMES.get_or_init(Default::default);
-    if let Some((at, name)) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&pid) {
-        if at.elapsed() < NAME_TTL {
-            return name.clone();
-        }
-    }
-    let name = process_path(pid).and_then(|p| p.rsplit('\\').next().map(str::to_string));
-    let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if c.len() > 64 {
-        c.retain(|_, (at, _)| at.elapsed() < NAME_TTL);
-    }
-    c.insert(pid, (Instant::now(), name.clone()));
-    name
-}
-
-/// The file names (lower case) of every running process's executable, for telling which listed games
-/// are running now. Processes Windows won't describe are left out.
-pub fn running_exes() -> Vec<String> {
-    use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
-    };
-    // One snapshot holds every process's executable name: no process has to be opened one by one.
-    let mut names: Vec<String> = Vec::new();
-    unsafe {
-        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return names };
-        let mut entry = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-        let mut more = Process32FirstW(snapshot, &mut entry).is_ok();
-        while more {
-            if entry.th32ProcessID != 0 {
-                let n = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
-                names.push(String::from_utf16_lossy(&entry.szExeFile[..n]).to_ascii_lowercase());
-            }
-            more = Process32NextW(snapshot, &mut entry).is_ok();
-        }
-        let _ = CloseHandle(snapshot);
-    }
-    names.sort();
-    names.dedup();
-    names
+    use windows::Win32::System::Diagnostics::Etw::EVENT_CONTROL_CODE_CAPTURE_STATE;
+    let handle = session_handle(session)?;
+    let guid = GUID::from_u128(0x802ec45a_1e99_4b83_9920_87c98277ba9d);
+    let err = unsafe { EnableTraceEx2(handle, &guid, EVENT_CONTROL_CODE_CAPTURE_STATE.0, 0, DXGK_RUNDOWN_KEYWORDS, 0, 0, None) };
+    if err.0 == 0 { Ok(()) } else { Err(format!("capture state: error {}", err.0)) }
 }
 
 // ---- Public API ----
 
 /// CPU busy per real frame, from Reflex markers.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug)]
 pub struct CpuStats {
     pub ms: f64,
     /// "game thread", "render thread", "present" (the slowest parallel span) or "serial" (spans summed).
@@ -1760,18 +1484,8 @@ pub struct CpuStats {
     pub pairs: u32,
 }
 
-/// Where a frame's time goes over the last 50 ms (the latency graph's samples), ms.
-#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
-pub struct FastStats {
-    pub sim: Option<f64>,
-    pub submit: Option<f64>,
-    pub cpu: Option<f64>,
-    pub gpu: Option<f64>,
-    pub total: Option<f64>,
-}
-
 /// Per-frame stage times, each (time, ms), oldest first.
-#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default)]
 pub struct FramePts {
     pub sim: Vec<(i64, f64)>,
     pub submit: Vec<(i64, f64)>,
@@ -1781,7 +1495,7 @@ pub struct FramePts {
 }
 
 /// One process's frame statistics over the last second.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug)]
 pub struct Stats {
     pub presented_fps: usize,
     pub present_avg_ms: f64,
@@ -1801,61 +1515,39 @@ pub struct Stats {
     pub cpu: Option<CpuStats>,
     /// Simulation start -> present start (pipeline latency), ms.
     pub latency_ms: Option<f64>,
+    /// Present call -> GPU work complete (PresentMon's Ms Render Present Latency), ms; None for
+    /// kernel-synthesized presents or ones with no GPU completion event.
+    pub render_present_ms: Option<f64>,
     /// Present start -> on screen (GPU render, queued frames, waiting for scanout), ms; None if no
     /// frame was displayed.
     pub to_screen_ms: Option<f64>,
     /// Input sample to the end of the frame, ms (games that send Reflex input markers).
     pub input_age_ms: Option<f64>,
-    /// GPU finished -> on screen, ms (Special K's GPU idle time); None if no frame was displayed.
-    #[serde(default)]
-    pub idle_ms: Option<f64>,
     /// Mean absolute animation error over the last second, ms; None without screen times.
-    #[serde(default)]
     pub anim_error_ms: Option<f64>,
     /// Presented frames of the last second that never reached the screen (only counted while frames
     /// are being displayed).
-    #[serde(default)]
     pub dropped: usize,
     /// SyncInterval of the game's latest present, and whether it allowed tearing.
-    #[serde(default)]
     pub sync_interval: Option<u32>,
-    #[serde(default)]
     pub allow_tearing: bool,
-    /// Standard deviation of the displayed frame times over the last second (frame pacing), ms.
-    pub display_stddev_ms: f64,
-    /// Times between displayed frames over the last 3 s, oldest first (presented frames if none were
-    /// displayed). For the frame-time graph.
-    pub frame_times_ms: Vec<f64>,
-    /// Timestamp (100 ns units since 1601, UTC: the system clock) of the frame before the first entry of
-    /// `frame_times_ms`; frame i ends at this plus the sum of the first i + 1 frame times.
-    pub frame_times_t0: i64,
-    /// Times between presents over the last second, oldest first (what Special K's frame pacing
-    /// measures), and the timestamp of the present before the first one.
-    #[serde(default)]
-    pub present_gaps_ms: Vec<f64>,
-    #[serde(default)]
-    pub present_t0: i64,
+    /// Displayed frames over the last 3 s, oldest first (presented frames if none were displayed), as
+    /// (when the frame ended, ms since the one before). For the frame-time graph. Times are the events'
+    /// own (100 ns units since 1601, UTC: the system clock), so a frame has the same one every tick.
+    pub frame_times: Vec<(i64, f64)>,
+    /// Presents over the last second, the same way (what Special K's frame pacing measures).
+    pub present_gaps: Vec<(i64, f64)>,
     /// One point per frame over the last second: (time, ms) of simulation, render submit, scanout,
     /// CPU busy and GPU busy, for the latency graph.
-    #[serde(default)]
     pub frame_pts: FramePts,
-    /// The same stage times over the last 50 ms only.
-    #[serde(default)]
-    pub fast: FastStats,
     /// How frames reach Windows: "DXGI", "D3D9" or "kernel" (DxgKrnl flips only: Vulkan or OpenGL).
     pub runtime: String,
-    /// Frame rate at the 99th / 99.9th percentile frame time over the last 5 s (displayed frames).
-    pub low1_fps: Option<f64>,
-    pub low01_fps: Option<f64>,
     /// Threads that called present in the last second, most calls first.
-    #[serde(default)]
     pub present_threads: Vec<u32>,
     /// User-mode call stacks of recent presents (innermost first), up to 16.
-    #[serde(default)]
     pub present_stacks: Vec<Vec<u64>>,
     /// The images the process has loaded, as (lower-case file name, base, size), from the kernel's
     /// image load events; empty when that trace isn't running.
-    #[serde(default)]
     pub images: Arc<Vec<(String, u64, u64)>>,
 }
 
@@ -1897,7 +1589,7 @@ impl Stats {
     /// the typical one (a ceiling). A rate that merely lands near a round number says nothing: a game
     /// that keeps going above it, or varies freely around it, has no cap there.
     fn pinned(&self) -> bool {
-        let mut gaps: Vec<f64> = self.present_gaps_ms.iter().copied().filter(|g| *g > 0.0).collect();
+        let mut gaps: Vec<f64> = self.present_gaps.iter().map(|g| g.1).filter(|g| *g > 0.0).collect();
         if gaps.len() < 20 {
             return false;
         }
@@ -1946,6 +1638,144 @@ impl Stats {
     }
 }
 
+/// Locks the state; a panic in another thread does not stop the statistics.
+fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
+    state.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Handles present calls: the `starts` and `stops` event ids of one graphics runtime.
+fn on_present(state: Arc<Mutex<State>>, starts: &'static [u16], stops: &'static [u16], runtime: &'static str) -> impl FnMut(&EventRecord, &SchemaLocator) + Send + Sync + 'static {
+    move |rec: &EventRecord, schemas: &SchemaLocator| {
+        let id = rec.event_id();
+        let (start, stop) = (starts.contains(&id), stops.contains(&id));
+        if !start && !stop {
+            return;
+        }
+        let ts = rec.raw_timestamp();
+        // Read the event's own fields before taking the lock: the schema lookup is slow, and
+        // every other event waits behind the lock.
+        let sync = if start && runtime == "DXGI" {
+            schemas.event_schema(rec).ok().and_then(|schema| {
+                let parser = Parser::create(rec, &schema);
+                let interval = get!(parser, u32, "SyncInterval")?;
+                let tearing = get!(parser, u32, "Flags").is_some_and(|f| f & DXGI_PRESENT_ALLOW_TEARING != 0);
+                Some((interval, tearing))
+            })
+        } else {
+            None
+        };
+        let stack = if start { present_stack(rec) } else { None };
+        let mut s = lock(&state);
+        s.arrived(ts);
+        let pid = rec.process_id();
+        if stop {
+            let p = s.procs.entry(pid).or_default();
+            p.last_present_stop = Some(ts);
+            p.stops.push_back(ts);
+            trim(&mut p.stops, ts);
+            return;
+        }
+        s.new_present(pid, rec.thread_id(), ts, true);
+        s.runtime_present(pid, ts, runtime);
+        if let Some(sync) = sync {
+            s.procs.entry(pid).or_default().sync = Some(sync);
+        }
+        let p = s.procs.entry(pid).or_default();
+        p.present_tids.push_back((ts, rec.thread_id()));
+        trim_pairs(&mut p.present_tids, ts);
+        if let Some(stack) = stack {
+            p.present_stacks.push_back((ts, stack));
+            trim_pairs(&mut p.present_stacks, ts);
+            while p.present_stacks.len() > 32 {
+                p.present_stacks.pop_front();
+            }
+        }
+    }
+}
+
+/// Handles Reflex markers.
+fn on_pcl(state: Arc<Mutex<State>>) -> impl FnMut(&EventRecord, &SchemaLocator) + Send + Sync + 'static {
+    move |rec: &EventRecord, schemas: &SchemaLocator| {
+        let Ok(schema) = schemas.event_schema(rec) else { return };
+        let parser = Parser::create(rec, &schema);
+        let (Ok(marker), Ok(frame)) = (parser.try_parse::<u32>("Marker"), parser.try_parse::<u64>("FrameID"))
+        else {
+            return;
+        };
+        let ts = rec.raw_timestamp();
+        let mut s = lock(&state);
+        s.arrived(ts);
+        s.pcl(rec.process_id(), marker, frame, ts);
+    }
+}
+
+/// Handles the graphics kernel's events: flips, blits, queue packets and vertical blanks.
+fn on_dxgk(state: Arc<Mutex<State>>) -> impl FnMut(&EventRecord, &SchemaLocator) + Send + Sync + 'static {
+    let mut hot = HotCache::new();
+    move |rec: &EventRecord, schemas: &SchemaLocator| {
+        let id = rec.event_id();
+        let slow = || match schemas.event_schema(rec) {
+            Ok(schema) => read_dxgk(id, &Parser::create(rec, &schema)),
+            Err(_) => None,
+        };
+        let ev = if id == FLIP_MPO {
+            Some(DxgkEvent::Flip { mmio: None })
+        } else if id == BLIT_CANCEL {
+            Some(DxgkEvent::BlitCancel)
+        } else if HOT_DXGK.contains(&id) {
+            hot.read(rec, id, slow)
+        } else {
+            slow()
+        };
+        let (ts, pid, tid) = (rec.raw_timestamp(), rec.process_id(), rec.thread_id());
+        let mut s = lock(&state);
+        s.arrived(ts);
+        if cfg!(debug_assertions) {
+            *s.dxgk_counts.entry(id).or_default() += 1;
+        }
+        let ok = ev.is_some_and(|ev| s.apply_dxgk(ev, pid, tid, ts).is_some());
+        if cfg!(debug_assertions) && !ok {
+            *s.dxgk_parse_errors.entry(id).or_default() += 1;
+        }
+    }
+}
+
+/// Handles composition token events (see `Mode::Composed`).
+fn on_win32k(state: Arc<Mutex<State>>) -> impl FnMut(&EventRecord, &SchemaLocator) + Send + Sync + 'static {
+    move |rec: &EventRecord, schemas: &SchemaLocator| {
+        let ev = schemas.event_schema(rec).ok().and_then(|schema| read_win32k(rec, &Parser::create(rec, &schema)));
+        let mut s = lock(&state);
+        s.arrived(rec.raw_timestamp());
+        if let Some(ev) = ev {
+            s.apply_win32k(ev);
+        }
+    }
+}
+
+/// Handles the desktop compositor's events.
+fn on_dwm(state: Arc<Mutex<State>>) -> impl FnMut(&EventRecord, &SchemaLocator) + Send + Sync + 'static {
+    move |rec: &EventRecord, schemas: &SchemaLocator| {
+        let id = rec.event_id();
+        let ev = if id == DWM_GET_PRESENT_HISTORY || id == DWM_SCHEDULE_PRESENT_START {
+            Some(if id == DWM_GET_PRESENT_HISTORY {
+                DwmEvent::GetPresentHistory
+            } else {
+                DwmEvent::SchedulePresentStart { tid: rec.thread_id() }
+            })
+        } else {
+            match schemas.event_schema(rec) {
+                Ok(schema) => read_dwm(rec, &Parser::create(rec, &schema)),
+                Err(_) => None,
+            }
+        };
+        let mut s = lock(&state);
+        s.arrived(rec.raw_timestamp());
+        if let Some(ev) = ev {
+            s.apply_dwm(ev);
+        }
+    }
+}
+
 /// A running ETW session. Dropping it stops the session.
 pub struct Collector {
     state: Arc<Mutex<State>>,
@@ -1971,171 +1801,7 @@ impl Collector {
         startup_log("collector", "starting the tracing session");
         let state = Arc::new(Mutex::new(State::default()));
 
-        let present = |state: Arc<Mutex<State>>, starts: &'static [u16], stops: &'static [u16], runtime: &'static str| {
-            move |rec: &EventRecord, schemas: &SchemaLocator| {
-                let id = rec.event_id();
-                let (start, stop) = (starts.contains(&id), stops.contains(&id));
-                if !start && !stop {
-                    return;
-                }
-                let ts = rec.raw_timestamp();
-                // Read the event's own fields before taking the lock: the schema lookup is slow, and
-                // every other event waits behind the lock.
-                let sync = if start && runtime == "DXGI" {
-                    schemas.event_schema(rec).ok().and_then(|schema| {
-                        let parser = Parser::create(rec, &schema);
-                        let interval = get!(parser, u32, "SyncInterval")?;
-                        let tearing = get!(parser, u32, "Flags").is_some_and(|f| f & DXGI_PRESENT_ALLOW_TEARING != 0);
-                        Some((interval, tearing))
-                    })
-                } else {
-                    None
-                };
-                let stack = if start { present_stack(rec) } else { None };
-                let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
-                s.now = s.now.max(ts);
-                s.events += 1;
-                let pid = rec.process_id();
-                if stop {
-                    let p = s.procs.entry(pid).or_default();
-                    p.last_present_stop = Some(ts);
-                    p.stops.push_back(ts);
-                    trim(&mut p.stops, ts);
-                    return;
-                }
-                s.new_present(pid, rec.thread_id(), ts);
-                s.runtime_present(pid, ts, runtime);
-                if let Some(sync) = sync {
-                    s.procs.entry(pid).or_default().sync = Some(sync);
-                }
-                let p = s.procs.entry(pid).or_default();
-                p.present_tids.push_back((ts, rec.thread_id()));
-                trim_pairs(&mut p.present_tids, ts);
-                if let Some(stack) = stack {
-                    p.present_stacks.push_back((ts, stack));
-                    trim_pairs(&mut p.present_stacks, ts);
-                    while p.present_stacks.len() > 32 {
-                        p.present_stacks.pop_front();
-                    }
-                }
-            }
-        };
-
-        let pcl_state = state.clone();
-        let pcl = move |rec: &EventRecord, schemas: &SchemaLocator| {
-            let Ok(schema) = schemas.event_schema(rec) else { return };
-            let parser = Parser::create(rec, &schema);
-            let (Ok(marker), Ok(frame)) = (parser.try_parse::<u32>("Marker"), parser.try_parse::<u64>("FrameID"))
-            else {
-                return;
-            };
-            let ts = rec.raw_timestamp();
-            let mut s = pcl_state.lock().unwrap_or_else(|e| e.into_inner());
-            s.now = s.now.max(ts);
-            s.events += 1;
-            s.pcl(rec.process_id(), marker, frame, ts);
-        };
-
-        let dxgk_state = state.clone();
-        let mut hot = HotCache::new();
-        let dxgk = move |rec: &EventRecord, schemas: &SchemaLocator| {
-            let id = rec.event_id();
-            let slow = || match schemas.event_schema(rec) {
-                Ok(schema) => read_dxgk(id, &Parser::create(rec, &schema)),
-                Err(_) => None,
-            };
-            let ev = if id == FLIP_MPO {
-                Some(DxgkEvent::Flip { mmio: None })
-            } else if id == BLIT_CANCEL {
-                Some(DxgkEvent::BlitCancel)
-            } else if HOT_DXGK.contains(&id) {
-                let key = HotCache::key(rec, id);
-                if let Some(o) = hot.layout(rec, id) {
-                    if let Some(ev) = read_hot(rec, id, o) {
-                        let verify = hot.verify.get(&key).copied().unwrap_or(0) < 16;
-                        #[cfg(debug_assertions)]
-                        let debug_check = hot.checked.get(&key).copied().unwrap_or(0) < 1_000;
-                        #[cfg(not(debug_assertions))]
-                        let debug_check = false;
-                        if verify || debug_check {
-                            let parsed = slow();
-                            if verify {
-                                *hot.verify.entry(key).or_default() += 1;
-                                if Some(&ev) != parsed.as_ref() {
-                                    hot.layouts.insert(key, None);
-                                    log_hot_mismatch(id, rec.version());
-                                }
-                            }
-                            #[cfg(debug_assertions)]
-                            if debug_check {
-                                *hot.checked.entry(key).or_default() += 1;
-                                debug_assert_eq!(
-                                    Some(&ev),
-                                    parsed.as_ref(),
-                                    "fixed-offset DxgKrnl reader differs from Parser for id {id} v{}",
-                                    rec.version()
-                                );
-                            }
-                            if verify && Some(&ev) != parsed.as_ref() { parsed } else { Some(ev) }
-                        } else {
-                            Some(ev)
-                        }
-                    } else {
-                        slow()
-                    }
-                } else {
-                    slow()
-                }
-            } else {
-                slow()
-            };
-            let (ts, pid, tid) = (rec.raw_timestamp(), rec.process_id(), rec.thread_id());
-            let mut s = dxgk_state.lock().unwrap_or_else(|e| e.into_inner());
-            s.now = s.now.max(ts);
-            s.events += 1;
-            if cfg!(debug_assertions) {
-                *s.dxgk_counts.entry(id).or_default() += 1;
-            }
-            let ok = ev.is_some_and(|ev| s.apply_dxgk(ev, pid, tid, ts).is_some());
-            if cfg!(debug_assertions) && !ok {
-                *s.dxgk_parse_errors.entry(id).or_default() += 1;
-            }
-        };
-
-        let win32k_state = state.clone();
-        let win32k = move |rec: &EventRecord, schemas: &SchemaLocator| {
-            let ev = schemas.event_schema(rec).ok().and_then(|schema| read_win32k(rec, &Parser::create(rec, &schema)));
-            let mut s = win32k_state.lock().unwrap_or_else(|e| e.into_inner());
-            s.now = s.now.max(rec.raw_timestamp());
-            s.events += 1;
-            if let Some(ev) = ev {
-                s.apply_win32k(ev);
-            }
-        };
-        let dwm_state = state.clone();
-        let dwm = move |rec: &EventRecord, schemas: &SchemaLocator| {
-            let id = rec.event_id();
-            let ev = if id == DWM_GET_PRESENT_HISTORY || id == DWM_SCHEDULE_PRESENT_START {
-                Some(if id == DWM_GET_PRESENT_HISTORY {
-                    DwmEvent::GetPresentHistory
-                } else {
-                    DwmEvent::SchedulePresentStart { tid: rec.thread_id() }
-                })
-            } else {
-                match schemas.event_schema(rec) {
-                    Ok(schema) => read_dwm(rec, &Parser::create(rec, &schema)),
-                    Err(_) => None,
-                }
-            };
-            let mut s = dwm_state.lock().unwrap_or_else(|e| e.into_inner());
-            s.now = s.now.max(rec.raw_timestamp());
-            s.events += 1;
-            if let Some(ev) = ev {
-                s.apply_dwm(ev);
-            }
-        };
-
-        let trace = UserTrace::new()
+        let (trace, handle) = UserTrace::new()
             .named(session.to_string())
             // Room for bursts: with Windows' default of a few small buffers, a short stall of the thread
             // that reads events (the overlay drawing, say) made Windows drop flip events, and frames
@@ -2154,17 +1820,17 @@ impl Collector {
                     // Only the present events are wanted (and so only they get a stack walk, inside
                     // every game and browser on the system).
                     .add_filter(EventFilter::ByEventIds(vec![DXGI_PRESENT_START, DXGI_PRESENT_STOP, DXGI_PRESENT_MPO_START, DXGI_PRESENT_MPO_STOP]))
-                    .add_callback(present(state.clone(), &[DXGI_PRESENT_START, DXGI_PRESENT_MPO_START], &[DXGI_PRESENT_STOP, DXGI_PRESENT_MPO_STOP], "DXGI"))
+                    .add_callback(on_present(state.clone(), &[DXGI_PRESENT_START, DXGI_PRESENT_MPO_START], &[DXGI_PRESENT_STOP, DXGI_PRESENT_MPO_STOP], "DXGI"))
                     .build(),
             )
-            .enable(Provider::by_guid(D3D9).add_filter(EventFilter::ByEventIds(vec![D3D9_PRESENT_START, D3D9_PRESENT_STOP])).add_callback(present(state.clone(), &[D3D9_PRESENT_START], &[D3D9_PRESENT_STOP], "D3D9")).build())
-            .enable(Provider::by_guid(PCL).add_callback(pcl).build())
+            .enable(Provider::by_guid(D3D9).add_filter(EventFilter::ByEventIds(vec![D3D9_PRESENT_START, D3D9_PRESENT_STOP])).add_callback(on_present(state.clone(), &[D3D9_PRESENT_START], &[D3D9_PRESENT_STOP], "D3D9")).build())
+            .enable(Provider::by_guid(PCL).add_callback(on_pcl(state.clone())).build())
             .enable(
                 Provider::by_guid(DXGK)
                     .any(DXGK_KEYWORDS)
                     .level(4)
                     .add_filter(EventFilter::ByEventIds(DXGK_EVENTS.to_vec()))
-                    .add_callback(dxgk)
+                    .add_callback(on_dxgk(state.clone()))
                     .build(),
             )
             .enable(
@@ -2172,7 +1838,7 @@ impl Collector {
                     .any(WIN32K_KEYWORDS)
                     .level(4)
                     .add_filter(EventFilter::ByEventIds(WIN32K_EVENTS.to_vec()))
-                    .add_callback(win32k)
+                    .add_callback(on_win32k(state.clone()))
                     .build(),
             )
             .enable(
@@ -2180,12 +1846,11 @@ impl Collector {
                     .any(DWM_KEYWORDS)
                     .level(5)
                     .add_filter(EventFilter::ByEventIds(DWM_EVENTS.to_vec()))
-                    .add_callback(dwm)
+                    .add_callback(on_dwm(state.clone()))
                     .build(),
             )
             .start()
             .map_err(|e| format!("could not start event tracing: {e:?} (needs admin rights or the Performance Log Users group)"))?;
-        let (trace, handle) = trace;
         // Process events on our own thread; it runs until the collector is dropped.
         std::thread::spawn(move || {
             crate::thread_cpu::name_current("etw consumer");
@@ -2222,7 +1887,7 @@ impl Collector {
             (due(&mut c.0), due(&mut c.1))
         };
         let lost_recently = self.lost_recently(ask_lost);
-        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = lock(&self.state);
         if clean {
             s.cleanup();
         }
@@ -2238,7 +1903,7 @@ impl Collector {
     /// Whether the session lost events in the last 2 s (logged when it happens).
     fn lost_recently(&self, ask: bool) -> bool {
         let mut lost = self.lost.lock().unwrap_or_else(|e| e.into_inner());
-        let now_lost = if ask { self.query().ok().map(|p| p.EventsLost as u64 + p.RealTimeBuffersLost as u64) } else { None };
+        let now_lost = if ask { query_session(&self.session).ok().map(|p| p.EventsLost as u64 + p.RealTimeBuffersLost as u64) } else { None };
         if let Some(now_lost) = now_lost.filter(|&n| n > lost.0) {
             startup_log("collector", &format!("events lost: {} (Windows' session buffers were full)", now_lost - lost.0));
             *lost = (now_lost, Some(std::time::Instant::now()));
@@ -2248,7 +1913,7 @@ impl Collector {
 
     /// Diagnostic lines (event counts, flip statuses, Reflex markers). Resets the per-interval counters.
     pub fn debug_text(&self, pid: u32) -> String {
-        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = lock(&self.state);
         s.debug_text(pid)
     }
 }
@@ -2263,39 +1928,21 @@ impl State {
         // Events can arrive slightly out of order (they are buffered per processor): the gaps between
         // presents are only right with the times in order.
         recent.sort_unstable();
-        let gaps: Vec<f64> = recent.windows(2).map(|w| (w[1] - w[0]) as f64 / TICKS_PER_MS).collect();
-        let present_gaps_ms = gaps.clone();
-        let present_t0 = recent.first().copied().unwrap_or(0);
+        let present_gaps = timed_gaps(&recent);
+        let gaps: Vec<f64> = present_gaps.iter().map(|g| g.1).collect();
         let real = p.sim_starts.iter().filter(|&&t| t >= from).count();
 
         let mut shown: Vec<i64> = p.displayed.iter().copied().filter(|&t| t >= from).collect();
         shown.sort_unstable();
         let dgaps: Vec<f64> = shown.windows(2).map(|w| (w[1] - w[0]) as f64 / TICKS_PER_MS).collect();
-        // Frame times for the graph: displayed frames over the last 2 s, or presents if none were displayed.
+        // Frame times for the graph: displayed frames over `GRAPH_WINDOW`, or presents if none were displayed.
         let graph_from = now - GRAPH_WINDOW;
         let mut graph_src: Vec<i64> = p.displayed.iter().copied().filter(|&t| t >= graph_from).collect();
         if graph_src.len() < 2 {
             graph_src = p.presents.iter().copied().filter(|&t| t >= graph_from).collect();
         }
         graph_src.sort_unstable();
-        let frame_times_ms: Vec<f64> = graph_src.windows(2).map(|w| (w[1] - w[0]) as f64 / TICKS_PER_MS).collect();
-        let frame_times_t0 = graph_src.first().copied().unwrap_or(0);
-        // 1% and 0.1% lows: the frame rate at the 99th and 99.9th percentile frame time over the last 5 s.
-        let lows_from = now - LOWS_WINDOW;
-        let mut lows_src: Vec<i64> = p.displayed.iter().copied().filter(|&t| t >= lows_from).collect();
-        if lows_src.len() < 2 {
-            lows_src = p.presents.iter().copied().filter(|&t| t >= lows_from).collect();
-        }
-        lows_src.sort_unstable();
-        let mut long: Vec<f64> = lows_src.windows(2).map(|w| (w[1] - w[0]) as f64 / TICKS_PER_MS).collect();
-        long.sort_by(|a, b| a.total_cmp(b));
-        let pct = |q: f64| long.get(((long.len() as f64 * q) as usize).min(long.len().saturating_sub(1))).copied();
-        let (low1_fps, low01_fps) = if long.len() >= 20 {
-            (pct(0.99).filter(|ms| *ms > 0.0).map(|ms| 1000.0 / ms), pct(0.999).filter(|ms| *ms > 0.0).map(|ms| 1000.0 / ms))
-        } else {
-            (None, None)
-        };
-
+        let frame_times = timed_gaps(&graph_src);
         let mut modes: BTreeMap<Mode, usize> = BTreeMap::new();
         let mut newest_shown: Option<i64> = None;
         let mut undisplayed: Vec<i64> = Vec::new();
@@ -2310,7 +1957,7 @@ impl State {
             }
         }
         let mut modes: Vec<(String, usize)> = modes.into_iter().map(|(m, n)| (m.name().to_string(), n)).collect();
-        modes.sort_by(|a, b| b.1.cmp(&a.1));
+        modes.sort_by_key(|m| std::cmp::Reverse(m.1));
 
         let mut busy: i64 = p.gpu_busy.iter().filter(|&&(end, _)| end > from).map(|&(end, d)| d.min(end - from)).sum();
         if p.gpu_running > 0 {
@@ -2381,49 +2028,7 @@ impl State {
             lat = busy;
         }
         let to_screen: Vec<f64> = p.to_screen.iter().filter(|&&(t, _)| t >= from).map(|&(_, ms)| ms).collect();
-        // Pacing of displayed frames, or of presents while nothing is tracked to the screen.
-        let display_stddev_ms = stddev(if dgaps.is_empty() { &gaps } else { &dgaps });
-
-        // The same stage times over the last 50 ms, for a graph that moves with the frames.
-        let ff = now - FAST_WINDOW;
-        let fspan = |slot: usize| {
-            let v: Vec<f64> = p.spans[slot].iter().filter(|&&(t, _)| t >= ff).map(|&(_, ms)| ms).collect();
-            (!v.is_empty()).then(|| avg(&v))
-        };
-        let (f_sim, f_submit, f_present) = (fspan(0), fspan(1), fspan(2));
-        let f_busy: Vec<f64> = p.cpu_busy.iter().filter(|&&(t, _)| t >= ff).map(|&(_, ms)| ms).collect();
-        let f_cpu = match cpu.as_ref().map(|c| c.limiter.as_str()) {
-            Some("game thread") => f_sim,
-            Some("render thread") => f_submit,
-            Some("present") => f_present,
-            Some("serial") => f_sim.map(|s| s + f_submit.unwrap_or(0.0) + f_present.unwrap_or(0.0)),
-            Some(_) => (!f_busy.is_empty()).then(|| avg(&f_busy)),
-            None => None,
-        };
-        let f_lat: Vec<f64> = p.latency.iter().filter(|&&(t, _)| t >= ff).map(|&(_, ms)| ms).collect();
-        let f_lat = if f_lat.is_empty() { f_busy.clone() } else { f_lat };
-        let f_screen: Vec<f64> = p.to_screen.iter().filter(|&&(t, _)| t >= ff).map(|&(_, ms)| ms).collect();
-        let f_frames = {
-            let real = p.sim_starts.iter().filter(|&&t| t >= ff).count();
-            if real > 0 { real } else { recent.iter().filter(|&&t| t >= ff).count() }
-        };
-        let mut f_gpu_busy: i64 = p.gpu_busy.iter().filter(|&&(end, _)| end > ff).map(|&(end, d)| d.min(end - ff)).sum();
-        if p.gpu_running > 0 {
-            f_gpu_busy += now - p.gpu_run_start.max(ff);
-        }
-        let fast = FastStats {
-            sim: f_sim,
-            submit: f_submit,
-            cpu: f_cpu,
-            gpu: (f_frames > 0 && f_gpu_busy > 0).then(|| f_gpu_busy as f64 / TICKS_PER_MS / f_frames as f64),
-            total: match (f_lat.is_empty(), f_screen.is_empty()) {
-                (true, true) => None,
-                (false, true) => Some(avg(&f_lat)),
-                (true, false) => Some(avg(&f_screen)),
-                (false, false) => Some(avg(&f_lat) + avg(&f_screen)),
-            },
-        };
-
+        let present_to_gpu: Vec<f64> = p.present_to_gpu.iter().filter(|&&(t, _)| t >= from).map(|&(_, ms)| ms).collect();
         let pts = |q: &VecDeque<(i64, f64)>| -> Vec<(i64, f64)> {
             let mut v: Vec<(i64, f64)> = q.iter().copied().filter(|&(t, _)| t >= from).collect();
             v.sort_by_key(|x| x.0);
@@ -2479,6 +2084,7 @@ impl State {
             gpu_ms,
             cpu,
             latency_ms: (!lat.is_empty()).then(|| avg(&lat)),
+            render_present_ms: (!present_to_gpu.is_empty()).then(|| avg(&present_to_gpu)),
             to_screen_ms: (!to_screen.is_empty()).then(|| avg(&to_screen)),
             anim_error_ms: {
                 let v: Vec<f64> = p.anim.iter().filter(|&&(t, _)| t >= from).map(|&(_, e)| e.abs()).collect();
@@ -2493,21 +2099,13 @@ impl State {
             },
             sync_interval: p.sync.map(|s| s.0),
             allow_tearing: p.sync.is_some_and(|s| s.1),
-            idle_ms: {
-                let v: Vec<f64> = p.idle.iter().filter(|&&(t, _)| t >= from).map(|&(_, ms)| ms).collect();
-                (!v.is_empty()).then(|| avg(&v))
-            },
             input_age_ms: {
                 let v: Vec<f64> = p.input_age.iter().filter(|&&(t, _)| t >= from).map(|&(_, ms)| ms).collect();
                 // To the end of the frame: the time to present start, then on to the screen.
                 (!v.is_empty()).then(|| avg(&v) + if to_screen.is_empty() { 0.0 } else { avg(&to_screen) })
             },
-            display_stddev_ms,
-            frame_times_ms,
-            frame_times_t0,
-            present_gaps_ms,
-            present_t0,
-            fast,
+            frame_times,
+            present_gaps,
             frame_pts,
             runtime: p.runtime.to_string(),
             present_threads: if detail { present_threads(&p.present_tids, now) } else { Vec::new() },
@@ -2517,8 +2115,6 @@ impl State {
                 Vec::new()
             },
             images: self.images.get(&pid).map(Arc::clone).unwrap_or_default(),
-            low1_fps,
-            low01_fps,
         })
     }
 
@@ -2566,7 +2162,7 @@ impl Collector {
     /// Total events received since the start, and how many presents the busiest process made in the
     /// last second (with its pid). For telling "no events at all" from "events, but not for this window".
     pub fn health(&self) -> (u64, Option<(u32, usize)>) {
-        let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let s = lock(&self.state);
         let from = s.now - WINDOW;
         let busiest = s
             .procs
@@ -2579,50 +2175,26 @@ impl Collector {
 }
 
 impl Collector {
-    /// Windows' figures for this tracing session (buffers, events written and lost), or the error code.
-    fn query(&self) -> Result<windows::Win32::System::Diagnostics::Etw::EVENT_TRACE_PROPERTIES, u32> {
-        use windows::core::HSTRING;
-        use windows::Win32::System::Diagnostics::Etw::{
-            ControlTraceW, CONTROLTRACE_HANDLE, EVENT_TRACE_CONTROL_QUERY, EVENT_TRACE_PROPERTIES,
-        };
-        let props_size = std::mem::size_of::<EVENT_TRACE_PROPERTIES>();
-        let total = props_size + 2 * 1024 * 2;
-        let mut buf = vec![0u64; total.div_ceil(8)];
-        let props = buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES;
-        unsafe {
-            (*props).Wnode.BufferSize = total as u32;
-            (*props).LoggerNameOffset = props_size as u32;
-            (*props).LogFileNameOffset = (props_size + 2048) as u32;
-            let err = ControlTraceW(CONTROLTRACE_HANDLE { Value: 0 }, &HSTRING::from(self.session.as_str()), props, EVENT_TRACE_CONTROL_QUERY);
-            if err.0 != 0 {
-                return Err(err.0);
-            }
-            Ok(*props)
-        }
-    }
-
     /// What Windows reports about this tracing session: buffers, events written and lost. For telling
     /// "the session collects nothing" from "it collects but nothing is delivered to us".
     pub fn session_report(&self) -> String {
-        let p = match self.query() {
+        let p = match query_session(&self.session) {
             Ok(p) => p,
             Err(err) => return format!("session \"{}\": query error {err}", self.session),
         };
-        {
-            let (events, _) = self.health();
-            format!(
-                "session \"{}\": events received {events} | buffers {} (free {}) written {} | events lost {} | real-time buffers lost {} | log buffers lost {} | flush timer {} s | mode 0x{:x}",
-                self.session,
-                p.NumberOfBuffers,
-                p.FreeBuffers,
-                p.BuffersWritten,
-                p.EventsLost,
-                p.RealTimeBuffersLost,
-                p.LogBuffersLost,
-                p.FlushTimer,
-                p.LogFileMode
-            )
-        }
+        let (events, _) = self.health();
+        format!(
+            "session \"{}\": events received {events} | buffers {} (free {}) written {} | events lost {} | real-time buffers lost {} | log buffers lost {} | flush timer {} s | mode 0x{:x}",
+            self.session,
+            p.NumberOfBuffers,
+            p.FreeBuffers,
+            p.BuffersWritten,
+            p.EventsLost,
+            p.RealTimeBuffersLost,
+            p.LogBuffersLost,
+            p.FlushTimer,
+            p.LogFileMode
+        )
     }
 }
 
@@ -2657,7 +2229,7 @@ fn start_image_trace(session: &str, state: Arc<Mutex<State>>) -> Option<KernelTr
         };
         let file = file.rsplit(['\\', '/']).next().unwrap_or(&file).to_lowercase();
         let (base, size) = (*base as u64, *size as u64);
-        let mut s = image_state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = lock(&image_state);
         let list = Arc::make_mut(s.images.entry(pid).or_default());
         list.retain(|&(_, b, _)| b != base);
         if op != 2 {
@@ -2671,7 +2243,7 @@ fn start_image_trace(session: &str, state: Arc<Mutex<State>>) -> Option<KernelTr
         }
         let Ok(schema) = schemas.event_schema(rec) else { return };
         if let Some(pid) = get!(Parser::create(rec, &schema), u32, "ProcessId") {
-            let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut s = lock(&state);
             s.images.remove(&pid);
             // A reused pid starts clean instead of inheriting this process's counters.
             s.procs.remove(&pid);
@@ -2767,7 +2339,16 @@ mod tests {
         let mut s = State::default();
         s.presents.insert(
             1,
-            Present { pid: 42, start: 1_000_000, seq: None, mode: Mode::Unknown, screen: None, ready: None, screen_on_queue_done: false },
+            Present {
+                pid: 42,
+                start: 1_000_000,
+                seq: None,
+                mode: Mode::Unknown,
+                screen: None,
+                ready: None,
+                screen_on_queue_done: false,
+                runtime_present: true,
+            },
         );
         s.set_screen(1, 1_000_000 + 125_000); // 12.5 ms later
         let p = &s.procs[&42];
@@ -2778,10 +2359,37 @@ mod tests {
         assert_eq!(s.procs[&42].to_screen.len(), 1);
     }
 
+    #[test]
+    fn render_present_latency_is_measured_from_the_present_call() {
+        let mut s = State::default();
+        let start = 10 * TICKS_PER_SEC;
+        s.now = start + TICKS_PER_SEC / 2;
+        let id = s.new_present(42, 7, start, true);
+        s.assign_seq(id, 9);
+        s.set_ready(9, start + 32_500); // 3.25 ms
+        let st = s.stats(42, false).unwrap();
+        assert!((st.render_present_ms.unwrap() - 3.25).abs() < 1e-9);
+        // A kernel-synthesized present has no Present() call time to measure from.
+        let kernel = s.new_present(42, 8, start + 1000, false);
+        s.assign_seq(kernel, 10);
+        s.set_ready(10, start + 1000 + 500_000); // 50 ms
+        let st = s.stats(42, false).unwrap();
+        assert!((st.render_present_ms.unwrap() - 3.25).abs() < 1e-9);
+    }
+
     fn present(s: &mut State, id: u64, pid: u32, tid: u32, start: i64) {
         s.presents.insert(
             id,
-            Present { pid, start, seq: None, mode: Mode::Unknown, screen: None, ready: None, screen_on_queue_done: false },
+            Present {
+                pid,
+                start,
+                seq: None,
+                mode: Mode::Unknown,
+                screen: None,
+                ready: None,
+                screen_on_queue_done: false,
+                runtime_present: true,
+            },
         );
         s.by_thread.insert(tid, id);
     }
@@ -2821,13 +2429,13 @@ mod tests {
     fn present_for_flip_index_matches_the_full_scan() {
         let mut s = State::default();
         s.now = 10 * TICKS_PER_SEC;
-        let old = s.new_present(42, 1, s.now - TICKS_PER_SEC / 5 - 1);
-        let recent = s.new_present(42, 2, s.now - 1000);
-        let sequenced = s.new_present(42, 3, s.now - 500);
+        let old = s.new_present(42, 1, s.now - TICKS_PER_SEC / 5 - 1, true);
+        let recent = s.new_present(42, 2, s.now - 1000, true);
+        let sequenced = s.new_present(42, 3, s.now - 500, true);
         s.assign_seq(sequenced, 77);
-        s.new_present(7, 4, s.now - TICKS_PER_SEC / 5 - 1);
-        s.new_present(7, 5, s.now - 100);
-        s.new_present(99, 6, s.now - 100);
+        s.new_present(7, 4, s.now - TICKS_PER_SEC / 5 - 1, true);
+        s.new_present(7, 5, s.now - 100, true);
+        s.new_present(99, 6, s.now - 100, true);
         assert_eq!(s.present_for_flip(42, 999, s.now), Some(recent), "thread miss takes the oldest recent unsequenced");
         assert_eq!(s.present_for_flip(7, 999, s.now), Some(5));
         assert_eq!(s.present_for_flip(42, 3, s.now), Some(recent), "a sequenced thread present falls to the index");
@@ -2902,26 +2510,20 @@ mod tests {
                 pairs: 0,
             }),
             latency_ms: None,
+            render_present_ms: None,
             to_screen_ms: None,
             input_age_ms: None,
-            idle_ms: None,
             anim_error_ms: None,
             dropped: 0,
             sync_interval: None,
             allow_tearing: false,
-            display_stddev_ms: 0.0,
-            frame_times_ms: vec![],
-            frame_times_t0: 0,
-            present_gaps_ms: vec![],
-            present_t0: 0,
-            fast: Default::default(),
+            frame_times: vec![],
+            present_gaps: vec![],
             frame_pts: Default::default(),
             runtime: String::from("DXGI"),
             present_threads: Vec::new(),
             present_stacks: Vec::new(),
             images: Default::default(),
-            low1_fps: None,
-            low01_fps: None,
         }
     }
 
@@ -2929,7 +2531,7 @@ mod tests {
     fn capped_unity_game_is_not_cpu_bound() {
         // Measured in Hollow Knight Silksong: 144 fps cap, GPU 2 ms, CPU busy fills the frame.
         let mut st = stats(6.99, 2.2, 6.89);
-        st.present_gaps_ms = (0..140).map(|i| 6.99 + if i % 2 == 0 { 0.05 } else { -0.05 }).collect();
+        st.present_gaps = (0..140).map(|i| (i, 6.99 + if i % 2 == 0 { 0.05 } else { -0.05 })).collect();
         assert_eq!(st.verdict(), Some("frame cap"));
         assert_eq!(st.cap_fps(), Some(144.0));
     }
@@ -2938,7 +2540,7 @@ mod tests {
     fn a_round_rate_alone_is_no_cap() {
         // 144 fps on average but loose, with frames far faster than the average: nothing holds it there.
         let mut st = stats(6.99, 2.2, 6.89);
-        st.present_gaps_ms = (0..140).map(|i| if i % 2 == 0 { 4.5 } else { 9.5 }).collect();
+        st.present_gaps = (0..140).map(|i| (i, if i % 2 == 0 { 4.5 } else { 9.5 })).collect();
         assert_eq!(st.verdict(), Some("CPU bound"));
         assert_eq!(st.cap_fps(), None);
         // No gaps to judge by: the same.
@@ -2959,7 +2561,7 @@ mod tests {
         // RTSS at 60 over DLSS frame generation: 30 real frames, 60 presented in an even 16.7 ms rhythm.
         let mut st = stats(16.67, 10.4, 33.2);
         st.real_fps = Some(30);
-        st.present_gaps_ms = (0..60).map(|i| 16.67 + if i % 2 == 0 { 0.1 } else { -0.1 }).collect();
+        st.present_gaps = (0..60).map(|i| (i, 16.67 + if i % 2 == 0 { 0.1 } else { -0.1 })).collect();
         assert_eq!(st.verdict(), Some("frame cap"));
         assert_eq!(st.cap_fps(), Some(60.0));
     }

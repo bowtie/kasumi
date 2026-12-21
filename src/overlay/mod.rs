@@ -1,0 +1,563 @@
+//! The overlay's window loop: takes the collector's records, decides what shows and draws the widgets.
+
+pub mod bar;
+pub mod card;
+pub mod demo;
+pub mod gfx;
+pub mod history;
+pub mod hotkeys;
+pub mod latency;
+pub mod names;
+pub mod pacing;
+pub mod painter;
+pub mod settings_process;
+pub mod startup;
+pub mod style;
+pub mod surface;
+pub mod tray;
+pub mod widget;
+
+use std::sync::Mutex;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+use crate::overlay::bar::{bar_view_width, draw_bar};
+use crate::overlay::card::{card_graph_plot, draw, draw_card_graph};
+use crate::overlay::gfx::{create_shared, Shared};
+use crate::overlay::history::{History, Record};
+use crate::overlay::hotkeys::{hotkey_being_recorded, HotkeySet, or_none, toggle_part, toggle_shown};
+use crate::overlay::latency::{draw_latency, draw_latency_graph, latency_graph_rect};
+use crate::overlay::pacing::{draw_pacing, draw_pacing_graph, pacing_plot};
+use crate::overlay::settings_process::{open_or_focus_settings, SettingsProcess};
+use crate::overlay::surface::{refresh_hz, Surface};
+use crate::overlay::tray::{refresh_tray_icon, TASKBAR_CREATED, TRAY_SETTINGS, TRAY_TOGGLE, TrayIcon, wndproc};
+use crate::overlay::widget::frame_gen_label;
+use kasumi::collector_loop::Frames;
+use kasumi::config::{Config, HotkeyAction, LATENCY_SIZE, PACING_SIZE, PanelStyle};
+use windows::Win32::Foundation::{HMODULE, HWND};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem, SetProcessDpiAwarenessContext,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, GetForegroundWindow, MSG, PeekMessageW, PM_REMOVE, RegisterClassW,
+    RegisterWindowMessageW, TranslateMessage, WM_QUIT, WNDCLASSW,
+};
+use windows::core::{Result, w};
+
+// The panel window fits the widest style (a bar with every section); a smaller panel is drawn at its
+// top left and the rest of the window stays transparent and click-through.
+pub const WIDTH: f32 = kasumi::config::PANEL_WINDOW_WIDTH; // in 96-dpi units
+
+/// The full panel height with every section enabled. Shorter panels leave transparent, click-through space.
+pub const HEIGHT: f32 = 356.0;
+
+pub const MARGIN: f32 = 20.0;
+
+/// The overlay's windows and everything they are drawn from.
+struct Overlay {
+    /// Physical pixels per 96-dpi unit.
+    scale: f32,
+    panel: Surface,
+    pacing: Surface,
+    latency: Surface,
+    cfg: Config,
+    /// The config as saved; `cfg` is the same but for an opacity that eases to the saved one, so a
+    /// switch between transparent and opaque fades.
+    cfg_file: Config,
+    cfg_stamp: Option<(std::time::SystemTime, u64)>,
+    cfg_checked: Instant,
+    opacity_at: Instant,
+    hotkeys: HotkeySet,
+    /// Set when the show/hide hotkey is pressed while no game is in front: shows the waiting/error panel
+    /// even though the game is not in front yet.
+    forced: bool,
+    game_in_front: bool,
+    /// When the game stopped being in front with its window still there, for `FRONT_HOLD`.
+    lost_front: Option<Instant>,
+    game_mon: Option<(i32, i32, i32, i32)>,
+    game_win: Option<HWND>,
+    hist: History,
+    /// The collector's newest record, its number and its text (kept to reuse the allocation).
+    rec: Record,
+    seq: u64,
+    text: String,
+    /// When the numbers on screen were last redrawn: they update on their own slower clock.
+    osd_at: Option<Instant>,
+    /// What the settings window's preview shows: the game followed now and the recent ones.
+    live: kasumi::status::Live,
+    live_at: Option<Instant>,
+    exe_cache: (u32, String),
+}
+
+pub unsafe fn run(text: &Mutex<(u64, String, Frames)>, settings: &mut Option<SettingsProcess>) -> Result<()> {
+    let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    let instance = GetModuleHandleW(None)?;
+    RegisterClassW(&WNDCLASSW {
+        lpfnWndProc: Some(wndproc),
+        hInstance: instance.into(),
+        lpszClassName: w!("KasumiWindow"),
+        ..Default::default()
+    });
+    let shared = create_shared()?;
+    let mut overlay = Overlay::new(&shared, instance)?;
+    TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
+    let _tray = TrayIcon::add(overlay.panel.hwnd);
+    if _tray.is_none() {
+        eprintln!("Could not add the tray icon");
+    }
+    println!("Overlay running. {} shows/hides it.", or_none(&overlay.cfg.hotkeys.toggle));
+
+    // The foreground window last seen, so a focus change triggers a placement pass at once.
+    let mut foreground = GetForegroundWindow();
+    let mut drawn_once = false;
+    let quit = kasumi::quit::QuitSignal::listen();
+    // Nothing on screen last round: wait for a short while instead of one display refresh at a time.
+    let mut idle = false;
+    let mut refresh_count = 0u32;
+    loop {
+        if quit.as_ref().is_some_and(|q| q.requested()) {
+            kasumi::collector::startup_log("overlay", "quit requested, stopping");
+            return Ok(());
+        }
+        if !pump_messages() {
+            return Ok(());
+        }
+        if TRAY_SETTINGS.swap(false, Ordering::Relaxed) {
+            open_or_focus_settings(settings);
+        }
+        overlay.reload_config();
+        // One redraw per display refresh, timed by DWM itself: it returns once the desktop has been
+        // composed, so the graphs move by the same amount every frame (no sleep-timer jitter). The
+        // swap chains present without waiting (sync interval 0), so three widgets cost one wait.
+        let mut draw_due = true;
+        if idle {
+            std::thread::sleep(Duration::from_millis(16));
+        } else if windows::Win32::Graphics::Dwm::DwmFlush().is_err() {
+            std::thread::sleep(Duration::from_millis(8));
+        } else {
+            refresh_count = refresh_count.wrapping_add(1);
+            // Draw on every Nth display refresh so the graphs still move evenly at high refresh
+            // rates, without drawing more than about 120 times a second.
+            draw_due = refresh_count.is_multiple_of(draw_stride(refresh_hz(overlay.game_mon)));
+        }
+        // A focus change raises the activated window above the overlay; come back on this refresh
+        // instead of waiting for a draw pass, so the z-order repair is not delayed by the stride.
+        let fg = GetForegroundWindow();
+        if fg != foreground {
+            foreground = fg;
+            draw_due = true;
+        }
+        overlay.ease_opacity();
+        if !draw_due {
+            continue;
+        }
+        // Polling rides the draw/idle passes, so a pass that only waits on DWM never touches the keyboard.
+        overlay.take_input();
+        overlay.take_record(text);
+
+        // The overlay is shown only while the game is the window in front, and only when it is switched on
+        // (cfg.enabled: the hotkey, the tray menu and the settings window share it).
+        let o = &overlay;
+        let visible = overlay_visible(o.cfg.enabled, o.forced, o.game_in_front, o.lost_front, Instant::now());
+        idle = !visible;
+        overlay.draw_panel(visible)?;
+        overlay.draw_widget(WidgetKind::Pacing, visible)?;
+        overlay.draw_widget(WidgetKind::Latency, visible)?;
+        if visible && !drawn_once {
+            drawn_once = true;
+            kasumi::collector::startup_log("overlay", "first frame drawn");
+        }
+    }
+}
+
+/// Handles the messages waiting for this thread's windows. Returns false when asked to quit.
+unsafe fn pump_messages() -> bool {
+    let mut msg = MSG::default();
+    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+        if msg.message == WM_QUIT {
+            return false;
+        }
+        let _ = TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    true
+}
+
+impl Overlay {
+    unsafe fn new(shared: &Shared, instance: HMODULE) -> Result<Overlay> {
+        let scale = GetDpiForSystem() as f32 / 96.0;
+        let mut panel = Surface::create(shared, instance, w!("Kasumi"), (WIDTH, HEIGHT), scale)?;
+        kasumi::collector::startup_log("overlay", "panel ready");
+        let mut pacing = Surface::create(shared, instance, w!("Kasumi frame pacing"), PACING_SIZE, scale)?;
+        let mut latency = Surface::create(shared, instance, w!("Kasumi latency"), LATENCY_SIZE, scale)?;
+        pacing.add_graph(shared, pacing_plot(PACING_SIZE.0), scale)?;
+        latency.add_graph(shared, latency_graph_rect(LATENCY_SIZE.0), scale)?;
+        panel.add_graph(shared, card_graph_plot(), scale)?;
+        kasumi::collector::startup_log("overlay", "widgets ready");
+
+        let cfg = Config::load();
+        kasumi::theme::set(&cfg.theme);
+        let mut hotkeys = HotkeySet::default();
+        hotkeys.apply(&cfg.hotkeys, hotkey_being_recorded());
+        // A game left over from the last run is gone.
+        let mut live = kasumi::status::Live::load();
+        if live.game.take().is_some() {
+            live.save();
+        }
+        Ok(Overlay {
+            scale,
+            panel,
+            pacing,
+            latency,
+            cfg_file: cfg.clone(),
+            cfg,
+            cfg_stamp: None,
+            cfg_checked: Instant::now(),
+            opacity_at: Instant::now(),
+            hotkeys,
+            forced: false,
+            game_in_front: false,
+            lost_front: None,
+            game_mon: None,
+            game_win: None,
+            hist: History::default(),
+            rec: Record::parse(""),
+            seq: 0,
+            text: String::new(),
+            osd_at: None,
+            live,
+            live_at: None,
+            exe_cache: (0, String::new()),
+        })
+    }
+
+    /// Has every window redraw its numbers on the next pass that shows it.
+    fn redraw_all(&mut self) {
+        for s in [&mut self.panel, &mut self.pacing, &mut self.latency] {
+            s.dirty = true;
+        }
+    }
+
+    /// Takes in what the settings window saved, looking four times a second.
+    unsafe fn reload_config(&mut self) {
+        if self.cfg_checked.elapsed() < Duration::from_millis(250) {
+            return;
+        }
+        self.cfg_checked = Instant::now();
+        // Let the hotkeys go while the settings window records a new one.
+        self.hotkeys.apply(&self.cfg.hotkeys, hotkey_being_recorded());
+        let Some(fresh) = Config::load_if_changed(&mut self.cfg_stamp).filter(|fresh| *fresh != self.cfg_file) else { return };
+        self.cfg_file = fresh.clone();
+        self.cfg = Config { opacity: self.cfg.opacity, ..fresh };
+        kasumi::theme::set(&self.cfg.theme);
+        refresh_tray_icon(self.panel.hwnd);
+        self.hotkeys.apply(&self.cfg.hotkeys, hotkey_being_recorded());
+        for s in [&mut self.panel, &mut self.pacing, &mut self.latency] {
+            s.last_pos = None;
+        }
+        self.redraw_all();
+        self.osd_at = None;
+    }
+
+    /// Moves the opacity on screen toward the one set.
+    fn ease_opacity(&mut self) {
+        let (before, target) = (self.cfg.opacity, self.cfg_file.opacity);
+        let dt = self.opacity_at.elapsed().as_secs_f32();
+        self.opacity_at = Instant::now();
+        self.cfg.opacity += (target - before) * (dt * 10.0).min(1.0);
+        if (target - self.cfg.opacity).abs() < 0.002 {
+            self.cfg.opacity = target;
+        }
+        if self.cfg.opacity != before {
+            self.redraw_all();
+        }
+    }
+
+    /// Acts on the hotkeys and the tray menu's show/hide.
+    fn take_input(&mut self) {
+        // These save the config: never with an opacity part way through a fade.
+        let fading = std::mem::replace(&mut self.cfg.opacity, self.cfg_file.opacity);
+        let mut saved = false;
+        for action in self.hotkeys.pressed() {
+            match action {
+                HotkeyAction::Toggle => toggle_shown(&mut self.cfg, self.game_in_front, &mut self.forced),
+                part => toggle_part(&mut self.cfg, part),
+            }
+            saved = true;
+        }
+        if TRAY_TOGGLE.swap(false, Ordering::Relaxed) {
+            toggle_shown(&mut self.cfg, self.game_in_front, &mut self.forced);
+            saved = true;
+        }
+        if saved {
+            // What this process just wrote is the file's content now: reading it back would re-apply
+            // it and reset the widgets' positions.
+            self.cfg_file = self.cfg.clone();
+            self.redraw_all();
+        }
+        self.cfg.opacity = fading;
+    }
+
+    /// Takes in the collector's record when there is a new one (about 30 times a second, not once per
+    /// refresh): its frames and usage once, parsed once for all the drawing.
+    unsafe fn take_record(&mut self, text: &Mutex<(u64, String, Frames)>) {
+        let frames = {
+            let mut current = text.lock().unwrap_or_else(|e| e.into_inner());
+            if current.0 == self.seq {
+                return;
+            }
+            self.seq = current.0;
+            self.text.clone_from(&current.1);
+            std::mem::take(&mut current.2)
+        };
+        let next = Record::parse(&self.text);
+        // The readouts update on their own slower clock (`osd_rate`), but a changed status,
+        // game, window or display repaints at once: the waiting panel and the monitor the
+        // overlay sits on must not lag behind.
+        let changed = frames.reset
+            || ["status", "pid", "name", "gwin", "mon", "mode", "mode_ok", "api"].into_iter().any(|key| self.rec.s(key) != next.s(key));
+        self.rec = next;
+        self.hist.ingest(&self.rec, frames);
+        self.follow_game();
+        let now = Instant::now();
+        if self.live_at.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(1)) {
+            self.live_at = Some(now);
+            note_live(&self.rec, self.game_win, &mut self.live, &mut self.exe_cache);
+        }
+        // The readouts update at most once per `osd_rate` period; the graphs keep moving every
+        // pass and `hist` took the record above either way.
+        let due = self.osd_at.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(self.cfg_file.osd_rate.ms()));
+        if due {
+            self.osd_at = Some(now);
+        }
+        if due || changed {
+            self.redraw_all();
+        }
+    }
+
+    /// Reads the game's window, its monitor and whether it is in front from the record.
+    fn follow_game(&mut self) {
+        let rec = &self.rec;
+        let was_in_front = std::mem::replace(&mut self.game_in_front, rec.s("fg") == Some("1"));
+        self.game_win = rec.s("gwin").and_then(|v| v.parse::<isize>().ok()).map(|h| HWND(h as *mut core::ffi::c_void));
+        if self.game_in_front || self.game_win.is_none() || rec.s("status").is_some() {
+            // In front, or gone (closed or minimised): nothing to hold the overlay up for.
+            self.lost_front = None;
+        } else if was_in_front {
+            self.lost_front = Some(Instant::now());
+        }
+        self.game_mon = rec.s("mon").and_then(|v| {
+            let p: Vec<i32> = v.split(',').filter_map(|n| n.parse().ok()).collect();
+            (p.len() == 4).then(|| (p[0], p[1], p[2], p[3]))
+        });
+    }
+
+    fn work_area(&self) -> (i32, i32, i32, i32) {
+        self.game_mon.unwrap_or_else(primary_work_area)
+    }
+
+    /// The main panel: the Card or the Bar.
+    unsafe fn draw_panel(&mut self, visible: bool) -> Result<()> {
+        let (work, scale, cfg) = (self.work_area(), self.scale, &self.cfg);
+        let panel = &mut self.panel;
+        panel.set_shown(visible && cfg.show_panel);
+        if !panel.shown {
+            return Ok(());
+        }
+        let (mut pw, ph) = cfg.panel_size();
+        if cfg.style == PanelStyle::Bar {
+            // The surface is placed as for the widest Bar; the Bar itself is drawn where its spot
+            // puts it inside (see `draw_bar`), so it can change width without moving the window.
+            // On a screen narrower than that (a high scale on a small display) only what fits shows.
+            pw = bar_view_width(work, scale);
+        }
+        // The window is just the panel plus a margin for the text shadows at its edges.
+        panel.resize(((pw + 8.0) * scale).round() as u32, ((ph + 8.0) * scale).round() as u32, scale)?;
+        let pos = cfg.panel_position(work, (pw * scale).round() as i32, (ph * scale).round() as i32, scale);
+        panel.place(pos, self.game_win);
+        if panel.dirty {
+            panel.dirty = match cfg.style {
+                PanelStyle::Card => draw(&panel.gfx, &self.rec, &mut self.hist, pw, cfg)?,
+                PanelStyle::Bar => {
+                    let anchor = if cfg.bar_notch { 0.5 } else { cfg.bar_x };
+                    draw_bar(&panel.gfx, &self.rec, &mut self.hist, cfg, anchor, pw)?
+                }
+            };
+        }
+        let graph = cfg.style == PanelStyle::Card && cfg.show_graph && self.rec.s("status").is_none();
+        if graph && let Some(layer) = &panel.graph {
+            let (gw, gh) = layer.size(scale);
+            draw_card_graph(&layer.gfx, &mut self.hist, gw, gh, cfg)?;
+        }
+        // Both layers hold this pass's frame now: attach the graph, then show the window.
+        panel.set_graph_shown(graph);
+        panel.reveal();
+        Ok(())
+    }
+
+    /// A widget: frame pacing or latency.
+    unsafe fn draw_widget(&mut self, kind: WidgetKind, visible: bool) -> Result<()> {
+        let (work, scale, cfg) = (self.work_area(), self.scale, &self.cfg);
+        let (surface, widget) = match kind {
+            WidgetKind::Pacing => (&mut self.pacing, cfg.pacing),
+            WidgetKind::Latency => (&mut self.latency, cfg.latency),
+        };
+        surface.set_shown(visible && widget.shown);
+        if !surface.shown {
+            return Ok(());
+        }
+        let pos = kasumi::config::place(widget.pos_x, widget.pos_y, work, surface.w as i32, surface.h as i32, scale);
+        surface.place(pos, self.game_win);
+        if surface.dirty {
+            let (w, h) = (surface.w as f32 / scale, surface.h as f32 / scale);
+            surface.dirty = match kind {
+                WidgetKind::Pacing => draw_pacing(&surface.gfx, &self.rec, &mut self.hist, w, h, cfg, self.game_mon)?,
+                WidgetKind::Latency => draw_latency(&surface.gfx, &self.rec, w, h, cfg)?,
+            };
+        }
+        let graph = self.rec.s("status").is_none();
+        if graph && let Some(layer) = &surface.graph {
+            let (gw, gh) = layer.size(scale);
+            match kind {
+                WidgetKind::Pacing => draw_pacing_graph(&layer.gfx, &self.rec, &mut self.hist, gw, gh, cfg, self.game_mon)?,
+                WidgetKind::Latency => draw_latency_graph(&layer.gfx, &mut self.hist, gw, gh, cfg)?,
+            }
+        }
+        surface.set_graph_shown(graph);
+        surface.reveal();
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum WidgetKind {
+    Pacing,
+    Latency,
+}
+
+/// How long the overlay stays up after the game stops being the window in front, so opening the Start
+/// menu, switching focus or a window over part of the game does not blink the widgets.
+pub const FRONT_HOLD: Duration = Duration::from_millis(600);
+
+/// Whether the overlay shows: switched on and the game is in front, or was until less than `FRONT_HOLD`
+/// ago (`lost_front`); or forced by the hotkey when no game is in front.
+pub fn overlay_visible(enabled: bool, forced: bool, in_front: bool, lost_front: Option<Instant>, now: Instant) -> bool {
+    forced || (enabled && (in_front || lost_front.is_some_and(|since| now.duration_since(since) < FRONT_HOLD)))
+}
+
+pub const NO_MONITOR: (i32, i32, i32, i32) = (0, 0, 0, 0);
+
+pub fn primary_work_area() -> (i32, i32, i32, i32) {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
+    };
+    unsafe {
+        let m = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if GetMonitorInfoW(m, &mut info).as_bool() {
+            (info.rcWork.left, info.rcWork.top, info.rcWork.right, info.rcWork.bottom)
+        } else {
+            NO_MONITOR
+        }
+    }
+}
+
+/// The fastest the graph layers redraw, in Hz: slower displays draw them every refresh, faster
+/// ones every second or third refresh, keeping the cadence even.
+pub const GRAPH_MAX_HZ: f32 = 120.0;
+
+/// How many display refreshes one graph redraw covers.
+pub fn draw_stride(hz: f32) -> u32 {
+    (hz / GRAPH_MAX_HZ).ceil().max(1.0) as u32
+}
+
+/// Writes what the overlay follows for the settings window's preview (see `kasumi::status`), when it
+/// changed. `exe_cache` keeps the last game's pid and executable path.
+pub unsafe fn note_live(rec: &Record, game_win: Option<HWND>, live: &mut kasumi::status::Live, exe_cache: &mut (u32, String)) {
+    use kasumi::status::{LiveGame, RecentGame};
+    let game = match (rec.s("status"), rec.s("pid").and_then(|p| p.parse::<u32>().ok())) {
+        (None, Some(pid)) => {
+            if exe_cache.0 != pid {
+                *exe_cache = (pid, kasumi::process::process_path(pid).unwrap_or_default());
+            }
+            let process = rec.s("name").unwrap_or("").to_string();
+            let path = exe_cache.1.clone();
+            let exe = match path.rsplit('\\').next().filter(|e| !e.is_empty()) {
+                Some(e) => e.to_string(),
+                None => format!("{process}.exe"),
+            };
+            // The window's title reads better than the product name or process ("Wuthering Waves", not
+            // "Client-Win64-Shipping"); the process name when the window has none.
+            let title = game_win.map(|w| {
+                let mut buf = [0u16; 256];
+                let n = windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(w, &mut buf);
+                String::from_utf16_lossy(&buf[..n.max(0) as usize]).trim().to_string()
+            });
+            let name = match title.filter(|t| !t.is_empty()) {
+                Some(t) => t,
+                None => kasumi::status::display_name(&path, &process),
+            };
+            let size = game_win.and_then(|w| {
+                let mut r = windows::Win32::Foundation::RECT::default();
+                windows::Win32::UI::WindowsAndMessaging::GetClientRect(w, &mut r).ok()?;
+                Some(((r.right - r.left) as u32, (r.bottom - r.top) as u32))
+            });
+            Some(LiveGame {
+                name,
+                exe,
+                path,
+                api: rec.s("api").unwrap_or("").into(),
+                mode: rec.s("mode").unwrap_or("").into(),
+                mode_ok: rec.s("mode_ok") == Some("1"),
+                size: size.filter(|s| s.0 > 0 && s.1 > 0),
+                frame_gen: frame_gen_label(rec),
+                reflex: rec.s("t_sim").is_some(),
+            })
+        }
+        _ => None,
+    };
+    let mut next = live.clone();
+    if let Some(g) = &game {
+        next.note(RecentGame { name: g.name.clone(), exe: g.exe.clone(), path: g.path.clone() });
+    }
+    next.game = game;
+    if next != *live {
+        next.save();
+        *live = next;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_brief_loss_of_front_keeps_the_overlay_up() {
+        let now = std::time::Instant::now();
+        assert!(overlay_visible(true, false, true, None, now));
+        // No game seen in front yet (starting up, or the game closed): down.
+        assert!(!overlay_visible(true, false, false, None, now));
+        // Just lost it: still up for the hold, then down.
+        let just_lost = Some(now);
+        assert!(overlay_visible(true, false, false, just_lost, now + FRONT_HOLD / 2));
+        assert!(!overlay_visible(true, false, false, just_lost, now + FRONT_HOLD));
+        // Switched off by the hotkey or tray: the hold does not keep it up.
+        assert!(!overlay_visible(false, false, false, just_lost, now));
+        // Forced (no game in front yet): up regardless.
+        assert!(overlay_visible(false, true, false, just_lost, now));
+    }
+
+    #[test]
+    fn graphs_draw_at_the_refresh_rate_up_to_120_hz() {
+        // Slower displays draw every refresh, faster ones every second or third, never under 60 Hz.
+        assert_eq!(draw_stride(59.94), 1);
+        assert_eq!(draw_stride(60.0), 1);
+        assert_eq!(draw_stride(90.0), 1);
+        assert_eq!(draw_stride(120.0), 1);
+        assert_eq!(draw_stride(144.0), 2);
+        assert_eq!(draw_stride(165.0), 2);
+        assert_eq!(draw_stride(240.0), 2);
+        assert_eq!(draw_stride(360.0), 3);
+    }
+}

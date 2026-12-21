@@ -4,28 +4,29 @@
 //! with U+001F; the overlay draws the fields.
 //!
 //! Fields: name, pid, status (only when there is nothing to show), mode, mode_ok (1 if the game is not
-//! composed by DWM), fps, real, ratio, shown, p99, gpu_pct, gpu_ms, cpu_ms, limiter, verdict, lat,
-//! fg (1 while the game is in focus or still showing: at least 1/16
-//! of its window not covered by other windows), mon (where the overlay goes on the game window's
+//! composed by DWM), fps, real, ratio, fg_kind (whose frame generation), gpu_ms, cpu_ms, verdict,
+//! bound, lat, fg (1 while the game is in focus or still showing: at least 1/16 of its window not
+//! covered by other windows), gwin (its window handle), mon (where the overlay goes on the game window's
 //! monitor, l,t,r,b: the whole monitor for a fullscreen or borderless game, else its work area),
-//! api, ms (average displayed frame time), low1 / low01 (1% / 0.1% low fps), ft_sd (standard
-//! deviation of the displayed frame times, ms: frame pacing), t_sim / t_submit / t_present (CPU
-//! simulation, render submit and present spans of a frame, ms; Reflex games only), to_screen (present
-//! start to on screen, ms), cap (the fps a limiter holds the game to, when known), and hardware fields
+//! api, ms (average displayed frame time), pms (average time between presents), anim (animation
+//! error, ms), dropped (frames a second), input_age, t_sim / t_submit / t_present (CPU
+//! simulation, render submit and present spans of a frame, ms; Reflex games only), gpu_lat (Present()
+//! call to GPU work complete, ms; not for kernel-only presents), to_screen (present start to on
+//! screen, ms), cap (the fps a limiter holds the game to, when known), and hardware fields
 //! gpu_util, gpu_temp, gpu_power, vram_used, vram_total, vram_game, cpu_pct, cpu_game, ram_used,
 //! ram_total, ram_game (GB, %, degrees C, W; sent even while waiting for a game). The frame times,
 //! present gaps and latency series travel beside the line as typed [`Frames`] samples.
 //!
 //! Tracing runs in the overlay process on a background thread; it runs as administrator.
 
-use crate::collector::{foreground_pid, process_name, Collector, Stats};
+use crate::collector::{Collector, Stats};
+use crate::process::{foreground_pid, process_name};
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const SEP: char = '\u{1f}';
-const TICKS_PER_MS: f64 = 10_000.0;
 
 /// Frame samples for the overlay's graphs, sent beside each record: absolute timestamps (100 ns
 /// system-clock units) and the value at that time.
@@ -76,15 +77,6 @@ impl FrameCursors {
     }
 }
 
-/// Where frame statistics come from: event tracing in this process.
-struct Source(Collector);
-
-impl Source {
-    fn stats(&mut self, pid: u32, detail: bool) -> Result<Option<Stats>, String> {
-        Ok(self.0.stats(pid, detail))
-    }
-}
-
 /// The hardware readers, moved to their own thread: they hold raw handles that are only ever used from
 /// that one thread after the move.
 struct HwWorker {
@@ -106,13 +98,10 @@ impl Drop for HwStop {
 /// returns false. Returns an error when tracing cannot start.
 pub fn run(stop: &AtomicBool, on_line: &mut dyn FnMut(&str, Frames) -> bool) -> Result<(), String> {
     crate::collector::startup_log("collector", "process started");
-    let mut source = {
-        let (c, warning) = Collector::start("Kasumi")?;
-        if let Some(w) = warning {
-            eprintln!("[collector] {w}");
-        }
-        Source(c)
-    };
+    let (collector, warning) = Collector::start("Kasumi")?;
+    if let Some(w) = warning {
+        eprintln!("[collector] {w}");
+    }
     // The game being shown and when it last made frames. The overlay sticks to it while other windows
     // (Snipping Tool, a browser, the terminal) are in front, and only switches to another game.
     let mut game: Option<(u32, Instant)> = None;
@@ -190,7 +179,7 @@ pub fn run(stop: &AtomicBool, on_line: &mut dyn FnMut(&str, Frames) -> bool) -> 
         let fg_is_game = if fg != game.map_or(0, |(pid, _)| pid) && allowed(fg) {
             let stale = probed.as_ref().is_none_or(|(p, t, _)| *p != fg || t.elapsed() >= SCAN_INTERVAL);
             if stale {
-                let result = is_game(fg, source.stats(fg, false)?.as_ref());
+                let result = is_game(fg, collector.stats(fg, false).as_ref());
                 probed = Some((fg, Instant::now(), result));
                 result
             } else {
@@ -207,8 +196,8 @@ pub fn run(stop: &AtomicBool, on_line: &mut dyn FnMut(&str, Frames) -> bool) -> 
         // running when the overlay started), once a second.
         if game.is_none() && scanned_at.is_none_or(|t| t.elapsed() >= SCAN_INTERVAL) {
             scanned_at = Some(Instant::now());
-            for pid in crate::collector::visible_window_pids() {
-                if pid != fg && allowed(pid) && crate::collector::window_in_front(pid) && is_unfocused_game(pid, source.stats(pid, false)?.as_ref()) {
+            for pid in crate::process::visible_window_pids() {
+                if pid != fg && allowed(pid) && crate::process::window_in_front(pid) && is_unfocused_game(pid, collector.stats(pid, false).as_ref()) {
                     game = Some((pid, Instant::now()));
                     detail_at = None;
                     break;
@@ -219,7 +208,7 @@ pub fn run(stop: &AtomicBool, on_line: &mut dyn FnMut(&str, Frames) -> bool) -> 
         let mut line = match game {
             Some((pid, last_frames)) => {
                 let detail = detail_at.is_none_or(|(p, t)| p != pid || t.elapsed() >= SCAN_INTERVAL);
-                let stats = source.stats(pid, detail)?;
+                let stats = collector.stats(pid, detail);
                 if detail && stats.as_ref().is_some_and(|s| s.presented_fps > 0) {
                     detail_at = Some((pid, Instant::now()));
                 }
@@ -251,7 +240,7 @@ pub fn run(stop: &AtomicBool, on_line: &mut dyn FnMut(&str, Frames) -> bool) -> 
                     }
                     _ => (None, true),
                 };
-                let (handle, area, in_front) = crate::collector::game_window_info_for(pid, hint);
+                let (handle, area, in_front) = crate::process::game_window_info(pid, hint);
                 if walk || hint.is_none() || win_hint.is_none_or(|(p, h, _)| p != pid || h != handle) {
                     win_hint = Some((pid, handle, now));
                 }
@@ -337,7 +326,7 @@ fn is_unfocused_game(pid: u32, stats: Option<&Stats>) -> bool {
     }
     let name = process_name(pid).unwrap_or_default().to_lowercase();
     let name = strip_exe(&name);
-    !NOT_GAMES.contains(&name) && crate::collector::covers_monitor(pid)
+    !NOT_GAMES.contains(&name) && crate::process::covers_monitor(pid)
 }
 
 fn waiting() -> String {
@@ -434,30 +423,16 @@ fn record(pid: u32, focused: bool, stats: Option<Stats>, apis: &mut crate::hw::A
     // Frames on screen are tracked for direct flips only. A game that DWM composes (windowed, or
     // fullscreen without focus) shows none; its presented frames stand in.
     if st.displayed_fps > 0 {
-        field("shown", st.displayed_fps.to_string());
         field("ms", format!("{:.3}", st.display_avg_ms));
-        field("p99", format!("{:.1}", st.display_p99_ms));
     } else {
         field("ms", format!("{:.3}", st.present_avg_ms));
-        field("p99", format!("{:.1}", st.present_p99_ms));
     }
-    if let (Some(l1), Some(l01)) = (st.low1_fps, st.low01_fps) {
-        field("low1", format!("{l1:.2}"));
-        field("low01", format!("{l01:.2}"));
-    }
-    field("gpu_pct", format!("{:.0}", st.gpu_busy_pct));
     field("gpu_ms", format!("{:.2}", st.gpu_ms));
     if let Some(c) = &st.cpu {
         field("cpu_ms", format!("{:.2}", c.ms));
-        field("limiter", c.limiter.clone());
     }
     if let Some(v) = st.verdict() {
         field("verdict", v.into());
-    }
-    for (k, v) in [("fs_sim", st.fast.sim), ("fs_submit", st.fast.submit), ("fs_cpu", st.fast.cpu), ("fs_gpu", st.fast.gpu), ("fs_total", st.fast.total)] {
-        if let Some(v) = v {
-            field(k, format!("{v:.3}"));
-        }
     }
     if let Some(b) = st.bound() {
         field("bound", b.into());
@@ -466,9 +441,6 @@ fn record(pid: u32, focused: bool, stats: Option<Stats>, apis: &mut crate::hw::A
         field("cap", format!("{cap:.0}"));
     }
     field("pms", format!("{:.3}", st.present_avg_ms));
-    if st.displayed_fps > 0 {
-        field("dms", format!("{:.3}", st.display_avg_ms));
-    }
     // Figures built on when frames reach the screen (animation error, dropped frames, scanout) only
     // while the game has focus: without it Windows handles its frames differently and screen times go
     // missing, so shown frames read as dropped and the other figures are off.
@@ -478,17 +450,18 @@ fn record(pid: u32, focused: bool, stats: Option<Stats>, apis: &mut crate::hw::A
     if focused {
         field("dropped", st.dropped.to_string());
     }
-    if let Some(i) = st.idle_ms {
-        field("idle", format!("{i:.3}"));
-    }
     if let Some(l) = st.latency_ms {
         field("lat", format!("{l:.2}"));
     }
-    // Latency breakdown: the CPU spans of a frame (Reflex games only), then present -> on screen.
+    // Latency breakdown: the CPU spans of a frame (Reflex games only), GPU completion, then present ->
+    // on screen.
     if let Some(c) = st.cpu.as_ref().filter(|_| st.real_fps.is_some()) {
         field("t_sim", format!("{:.2}", c.sim));
         field("t_submit", format!("{:.2}", c.submit));
         field("t_present", format!("{:.2}", c.present));
+    }
+    if let Some(g) = st.render_present_ms {
+        field("gpu_lat", format!("{g:.2}"));
     }
     if let Some(t) = st.to_screen_ms.filter(|_| focused) {
         field("to_screen", format!("{t:.2}"));
@@ -496,58 +469,33 @@ fn record(pid: u32, focused: bool, stats: Option<Stats>, apis: &mut crate::hw::A
     if let Some(a) = st.input_age_ms {
         field("input_age", format!("{a:.2}"));
     }
-    field("ft_sd", format!("{:.3}", st.display_stddev_ms));
-    // The frame graph plots present-to-present times when there are any, else displayed frame times;
-    // send the chosen series with the same rounded arithmetic the old text record went through.
-    if st.present_gaps_ms.is_empty() {
-        let mut t = st.frame_times_t0 as f64;
-        for &raw in &st.frame_times_ms {
-            let ms = round3(raw);
-            t += ms as f64 * TICKS_PER_MS;
-            let end = t as i64;
-            if end > cursors.ft {
-                cursors.ft = end;
-                frames.ft.push((end, ms));
-            }
-        }
+    // The frame graph plots present-to-present times when there are any, else displayed frame times.
+    if st.present_gaps.is_empty() {
+        send_new(&st.frame_times, &mut cursors.ft, &mut frames.ft);
     } else {
-        let mut t = st.present_t0 as f64;
-        for &raw in &st.present_gaps_ms {
-            let ms = round3(raw);
-            t += ms as f64 * TICKS_PER_MS;
-            let end = t as i64;
-            if end > cursors.fp {
-                cursors.fp = end;
-                frames.fp.push((end, ms));
-            }
-        }
+        send_new(&st.present_gaps, &mut cursors.fp, &mut frames.fp);
     }
-    // Per-frame stage times for the latency graph: absolute timestamps and the value.
-    let t0 = st.frame_pts.sim.iter().chain(&st.frame_pts.submit).chain(&st.frame_pts.scanout).chain(&st.frame_pts.cpu).chain(&st.frame_pts.gpu).map(|p| p.0).min().unwrap_or(0);
-    for (i, pts) in [&st.frame_pts.sim, &st.frame_pts.submit, &st.frame_pts.scanout, &st.frame_pts.cpu, &st.frame_pts.gpu].into_iter().enumerate() {
+    // Per-frame stage times for the latency graph.
+    let pts = &st.frame_pts;
+    for (i, series) in [&pts.sim, &pts.submit, &pts.scanout, &pts.cpu, &pts.gpu].into_iter().enumerate() {
+        // Without focus screen times go missing (see above).
         if i == 2 && !focused {
             continue;
         }
-        for &(t, ms) in pts {
-            let dt = round1((t - t0) as f64 / TICKS_PER_MS);
-            let abs = t0 + (dt * TICKS_PER_MS) as i64;
-            let ms = round3(ms);
-            if abs > cursors.fl[i] {
-                cursors.fl[i] = abs;
-                frames.fl[i].push((abs, ms));
-            }
-        }
+        send_new(series, &mut cursors.fl[i], &mut frames.fl[i]);
     }
     r
 }
 
-/// Rounds like the old text record's `{:.3}` / `{:.1}` formatting, so timestamps stay the same.
-fn round3(v: f64) -> f32 {
-    ((v * 1000.0).round() / 1000.0) as f32
-}
-
-fn round1(v: f64) -> f64 {
-    (v * 10.0).round() / 10.0
+/// Adds the samples newer than `cursor` to `out` and moves the cursor to the last one. The collector
+/// reports a sliding window every tick, so most of `series` went out before.
+fn send_new(series: &[(i64, f64)], cursor: &mut i64, out: &mut Vec<(i64, f32)>) {
+    for &(t, ms) in series {
+        if t > *cursor {
+            *cursor = t;
+            out.push((t, ms as f32));
+        }
+    }
 }
 
 const HW_INTERVAL: Duration = Duration::from_millis(500);
@@ -597,5 +545,29 @@ fn strip_exe(name: &str) -> &str {
     match name.len().checked_sub(4).and_then(|at| name.get(at..)) {
         Some(tail) if tail.eq_ignore_ascii_case(".exe") => &name[..name.len() - 4],
         _ => name,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_frame_in_overlapping_windows_is_sent_once() {
+        // Uneven frame times, seen through a window that slides on every tick.
+        let mut t = 0;
+        let all: Vec<(i64, f64)> = (0..600i64)
+            .map(|i| {
+                let gap = 166_667 + (i * 7919) % 3001;
+                t += gap;
+                (t, gap as f64 / 10_000.0)
+            })
+            .collect();
+        let (mut cursor, mut sent) = (i64::MIN, Vec::new());
+        for end in (60..=all.len()).step_by(2) {
+            send_new(&all[end - 60..end], &mut cursor, &mut sent);
+        }
+        let times: Vec<i64> = sent.iter().map(|s| s.0).collect();
+        assert_eq!(times, all.iter().map(|a| a.0).collect::<Vec<_>>());
     }
 }

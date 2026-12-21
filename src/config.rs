@@ -83,6 +83,53 @@ impl PanelStyle {
     }
 }
 
+/// How often the numbers on the overlay update, picked in the settings window. The scrolling graphs
+/// keep their own, faster clock; this only paces the readouts. Rates this build does not know load
+/// as the default.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OsdRate {
+    /// Ten times a second (100 ms), like PresentMon's overlay: the figures still average the last
+    /// second, so they move in small steps instead of flickering.
+    #[serde(rename = "100ms")]
+    #[default]
+    Fast,
+    /// Twice a second (500 ms), RivaTuner's own refresh period.
+    #[serde(rename = "500ms")]
+    Half,
+    /// Once a second.
+    #[serde(rename = "1s")]
+    One,
+    /// Every two seconds.
+    #[serde(rename = "2s")]
+    Two,
+    /// A rate this build does not know: `Config::sanitize` turns it into the default.
+    #[serde(other)]
+    Unknown,
+}
+
+impl OsdRate {
+    pub const ALL: [OsdRate; 4] = [OsdRate::Fast, OsdRate::Half, OsdRate::One, OsdRate::Two];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            OsdRate::Fast | OsdRate::Unknown => "0.1 s",
+            OsdRate::Half => "0.5 s",
+            OsdRate::One => "1 s",
+            OsdRate::Two => "2 s",
+        }
+    }
+
+    /// The time between two readout updates.
+    pub fn ms(self) -> u64 {
+        match self {
+            OsdRate::Fast | OsdRate::Unknown => 100,
+            OsdRate::Half => 500,
+            OsdRate::One => 1000,
+            OsdRate::Two => 2000,
+        }
+    }
+}
+
 /// Width of the overlay's panel window: the widest style, a bar with every section.
 pub const PANEL_WINDOW_WIDTH: f32 = 1200.0;
 /// Height of the Bar strip and its padding at each end (96-dpi units).
@@ -93,9 +140,8 @@ pub const BAR_PAD: f32 = 9.0;
 pub const BAR_RADIUS: f32 = 13.0;
 /// Space between two Bar groups; spacing alone sets them apart.
 pub const BAR_SEP: f32 = 6.0;
-/// Advance of one character of the Bar's monospace fonts (Maple Mono, 0.6 em): the big fps
-/// number (20 px) and everything else (14 px). Used to size the Bar before it is drawn.
-pub const BAR_CH_BIG: f32 = 12.0;
+/// Advance of one character of the Bar's monospace font (Maple Mono 14 px, 0.6 em). Used to size the
+/// Bar before it is drawn.
 pub const BAR_CH: f32 = 8.4;
 
 /// The Bar's groups, in order. Each takes the room of its widest usual text (`template`), so the
@@ -124,10 +170,8 @@ pub enum BarGroup {
     Api,
 }
 
-/// One piece of a Bar group's template: its text, whether it uses the big font, and the space
-/// before it.
-pub type BarToken = (&'static str, bool, f32);
-
+/// One piece of a Bar group's template: its text and the space before it.
+pub type BarToken = (&'static str, f32);
 
 impl BarGroup {
     /// Every group, in the default order.
@@ -181,29 +225,25 @@ impl BarGroup {
     }
 
     /// The group's widest usual text, piece by piece.
-    /// The frame group depends on the graph.
-    pub fn template(self, _cfg: &Config) -> &'static [BarToken] {
+    pub fn template(self) -> &'static [BarToken] {
         // Each chip half takes 12 px of padding, counted as the space before it.
         match self {
-            BarGroup::FrameGen => &[("DLSS", false, 12.0), ("000", false, 12.0)],
-            BarGroup::Fps => &[("FPS", false, 12.0), ("000", true, 12.0)],
-            BarGroup::Api => &[("DX12", false, 12.0)],
-            BarGroup::Frame => &[("FT", false, 12.0), ("00.0 ms", false, 12.0)],
-            BarGroup::Lows => &[("LOW", false, 12.0), ("000 / 000", false, 12.0)],
-            BarGroup::Gpu => &[("GPU", false, 12.0), ("00%", false, 12.0)],
-            BarGroup::Cpu => &[("CPU", false, 12.0), ("00%", false, 12.0)],
-            BarGroup::Vram => &[("VRAM", false, 12.0), ("00.0 GB", false, 12.0)],
-            BarGroup::Ram => &[("RAM", false, 12.0), ("00.0 GB", false, 12.0)],
-            BarGroup::Latency => &[("LAT", false, 12.0), ("00 ms", false, 12.0)],
+            BarGroup::FrameGen => &[("DLSS", 12.0), ("000", 12.0)],
+            BarGroup::Fps => &[("FPS", 12.0), ("000", 12.0)],
+            BarGroup::Api => &[("DX12", 12.0)],
+            BarGroup::Frame => &[("FT", 12.0), ("00.0 ms", 12.0)],
+            BarGroup::Lows => &[("LOW", 12.0), ("000 / 000", 12.0)],
+            BarGroup::Gpu => &[("GPU", 12.0), ("00%", 12.0)],
+            BarGroup::Cpu => &[("CPU", 12.0), ("00%", 12.0)],
+            BarGroup::Vram => &[("VRAM", 12.0), ("00.0 GB", 12.0)],
+            BarGroup::Ram => &[("RAM", 12.0), ("00.0 GB", 12.0)],
+            BarGroup::Latency => &[("LAT", 12.0), ("00 ms", 12.0)],
         }
     }
 
     /// Estimated width of the template, from the font advances.
-    pub fn estimate(self, cfg: &Config) -> f32 {
-        self.template(cfg)
-            .iter()
-            .map(|(t, big, gap)| gap + t.chars().count() as f32 * if *big { BAR_CH_BIG } else { BAR_CH })
-            .sum()
+    pub fn estimate(self) -> f32 {
+        self.template().iter().map(|(t, gap)| gap + t.chars().count() as f32 * BAR_CH).sum()
     }
 }
 
@@ -382,6 +422,8 @@ pub struct Config {
     pub enabled: bool,
     /// Panel background opacity, `TRANSPARENT` .. 1.0.
     pub opacity: f32,
+    /// How often the numbers on screen update. The graphs keep their own, faster clock.
+    pub osd_rate: OsdRate,
     /// Panel position on the game's monitor: 0 = left/top edge, 0.5 = center, 1 = right/bottom edge.
     pub pos_x: f32,
     pub pos_y: f32,
@@ -398,14 +440,14 @@ pub struct Config {
     pub bar_shown: Vec<String>,
     /// The groups the Notch shows: its own set, leaner by default.
     pub notch_shown: Vec<String>,
-    /// The Bar's groups in the order the user arranged them (keys, see `BarGroup::key`). Groups missing
-    /// from the list go at the end in their default order.
     /// VRAM in the Bar and Notch: what the whole system uses instead of the game alone.
     pub bar_vram_system: bool,
     /// RAM in the Bar and Notch, the same way.
     pub bar_ram_system: bool,
     /// Frame time in the Bar and Notch: a recent hitch shows in red (true), or only the current frame time (the default).
     pub bar_frame_hitch: bool,
+    /// The Bar's groups in the order the user arranged them (keys, see `BarGroup::key`). Groups missing
+    /// from the list go at the end in their default order.
     pub bar_order: Vec<String>,
     /// The Notch's own order, the same way.
     pub notch_order: Vec<String>,
@@ -422,9 +464,9 @@ pub struct Config {
     pub show_panel: bool,
     /// Frame pacing: session average, lows against the average, steadiness, CPU and GPU load.
     pub pacing: Widget,
-    /// Latency: a graph of where each frame's time goes, and input-to-screen latency.
     /// How the stats panel looks (the presets).
     pub style: PanelStyle,
+    /// Latency: a graph of where each frame's time goes, and input-to-screen latency.
     pub latency: Widget,
     /// Global hotkeys.
     pub hotkeys: Hotkeys,
@@ -450,6 +492,7 @@ impl Default for Config {
         Config {
             enabled: t(),
             opacity: default_opacity(),
+            osd_rate: OsdRate::Fast,
             pos_x: 0.0,
             pos_y: 0.0,
             bar_x: 0.5,
@@ -526,6 +569,9 @@ impl Config {
     pub fn sanitize(&mut self) {
         self.hotkeys.migrate();
         self.opacity = finite(self.opacity, TRANSPARENT).clamp(TRANSPARENT, 1.0);
+        if self.osd_rate == OsdRate::Unknown {
+            self.osd_rate = OsdRate::default();
+        }
         self.pos_x = finite(self.pos_x, 0.0).clamp(0.0, 1.0);
         self.pos_y = finite(self.pos_y, 0.0).clamp(0.0, 1.0);
         self.bar_x = finite(self.bar_x, 0.5).clamp(0.0, 1.0);
@@ -620,7 +666,7 @@ impl Config {
     /// Estimated Bar width for the shown sections (the overlay measures the real one).
     pub fn bar_width(&self) -> f32 {
         let groups = self.bar_groups();
-        let text: f32 = groups.iter().map(|g| g.estimate(self)).sum();
+        let text: f32 = groups.iter().map(|g| g.estimate()).sum();
         text + (groups.len() as f32 - 1.0) * BAR_SEP + 2.0 * BAR_PAD
     }
 
@@ -838,6 +884,25 @@ mod tests {
     }
 
     #[test]
+    fn readout_rate_loads_and_unknown_values_keep_the_default() {
+        assert_eq!(Config::default().osd_rate, OsdRate::Fast);
+        assert_eq!(OsdRate::Fast.ms(), 100);
+        let old: Config = serde_json::from_str(r#"{}"#).unwrap();
+        assert_eq!(old.osd_rate, OsdRate::Fast, "files from before the option update ten times a second");
+        let mut unknown: Config = serde_json::from_str(r#"{"osd_rate": "fast"}"#).unwrap();
+        unknown.sanitize();
+        assert_eq!(unknown.osd_rate, OsdRate::Fast, "a rate this build does not know loads as the default");
+        let mut half: Config = serde_json::from_str(r#"{"osd_rate": "500ms"}"#).unwrap();
+        half.sanitize();
+        assert_eq!(half.osd_rate, OsdRate::Half, "a saved rate keeps its pace");
+        let mut slow: Config = serde_json::from_str(r#"{"osd_rate": "2s"}"#).unwrap();
+        slow.sanitize();
+        assert_eq!(slow.osd_rate, OsdRate::Two);
+        assert_eq!(slow.osd_rate.ms(), 2000);
+        assert!(serde_json::to_string(&slow).unwrap().contains(r#""osd_rate":"2s""#));
+    }
+
+    #[test]
     fn old_fields_are_ignored_and_values_clamped() {
         let path = std::env::temp_dir().join(format!("kasumi-config-clamp-{}.json", std::process::id()));
         let old = r#"{"opacity": 9.0, "offset_x": 140.0, "monitor": "primary", "frosted_glass": true, "show_ram": false}"#;
@@ -878,7 +943,7 @@ mod tests {
         c.style = PanelStyle::Bar;
         let all = c.panel_size().0;
         assert!(all > 500.0 && all < PANEL_WINDOW_WIDTH, "every section fits the window: {all}");
-        let gpu = BarGroup::Gpu.estimate(&c) + BAR_SEP;
+        let gpu = BarGroup::Gpu.estimate() + BAR_SEP;
         c.toggle_bar_group(BarGroup::Gpu);
         assert!((c.panel_size().0 - (all - gpu)).abs() < 0.01, "a switched-off section leaves the bar");
         c.bar_shown = keys(&BarGroup::ALL);
@@ -887,7 +952,6 @@ mod tests {
         assert_eq!(c.panel_size().1, BAR_HEIGHT);
         c.show_graph = false;
         assert!(c.bar_groups().contains(&BarGroup::Fps), "fps always shows");
-        assert_eq!(BarGroup::Frame.template(&c).len(), 2, "no trace without the graph");
 
         // The style is saved by name.
         let text = serde_json::to_string(&c).unwrap();

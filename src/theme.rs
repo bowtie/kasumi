@@ -326,6 +326,18 @@ pub fn exists(id: &str) -> bool {
     all().iter().any(|t| t.0 == id)
 }
 
+/// The theme's own scale for loads and spreads, from good to bad: its green, yellow, orange and red,
+/// in steps, so every widget stays in the theme's palette. The widgets use it for the frame-time line,
+/// the load gauges, the lows bars and the variation.
+pub fn heat(colors: &Colors, t: f32) -> u32 {
+    match t {
+        t if t < 0.3 => colors.green,
+        t if t < 0.55 => colors.yellow,
+        t if t < 0.8 => colors.orange,
+        _ => colors.red,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -372,17 +384,5 @@ mod tests {
     fn mix_ends_are_the_inputs() {
         assert_eq!(mix(0x102030, 0xf0e0d0, 0.0), 0x102030);
         assert_eq!(mix(0x102030, 0xf0e0d0, 1.0), 0xf0e0d0);
-    }
-}
-
-/// The theme's own scale for loads and spreads, from good to bad: its green, yellow, orange and red,
-/// in steps, so every widget stays in the theme's palette. The widgets use it for the frame-time line,
-/// the load gauges, the lows bars and the variation.
-pub fn heat(colors: &Colors, t: f32) -> u32 {
-    match t {
-        t if t < 0.3 => colors.green,
-        t if t < 0.55 => colors.yellow,
-        t if t < 0.8 => colors.orange,
-        _ => colors.red,
     }
 }

@@ -72,16 +72,16 @@ fn parse_release(body: &str) -> Option<Release> {
 pub fn check() -> Result<Option<Release>, String> {
     // Development builds: a `fake-update.txt` beside the program (the version, then the path of a program to
     // install) stands in for the environment variables below, which do not survive the administrator prompt.
-    if cfg!(debug_assertions) {
-        if let Some(text) = std::env::current_exe().ok().and_then(|p| std::fs::read_to_string(p.with_file_name("fake-update.txt")).ok()) {
-            let mut lines = text.lines().map(str::trim);
-            if let Some(version) = lines.next().filter(|v| !v.is_empty()) {
-                let (exe_url, sha_url) = match lines.next().filter(|f| !f.is_empty()) {
-                    Some(f) => (Some(format!("file:{f}")), Some(format!("file:{f}.sha256"))),
-                    None => (None, None),
-                };
-                return Ok(Some(Release { version: version.to_string(), url: "https://github.com/".into(), exe_url, sha_url }));
-            }
+    if cfg!(debug_assertions)
+        && let Some(text) = std::env::current_exe().ok().and_then(|p| std::fs::read_to_string(p.with_file_name("fake-update.txt")).ok())
+    {
+        let mut lines = text.lines().map(str::trim);
+        if let Some(version) = lines.next().filter(|v| !v.is_empty()) {
+            let (exe_url, sha_url) = match lines.next().filter(|f| !f.is_empty()) {
+                Some(f) => (Some(format!("file:{f}")), Some(format!("file:{f}.sha256"))),
+                None => (None, None),
+            };
+            return Ok(Some(Release { version: version.to_string(), url: "https://github.com/".into(), exe_url, sha_url }));
         }
     }
     if let Ok(v) = std::env::var("KASUMI_FAKE_UPDATE") {
@@ -206,19 +206,17 @@ fn set_stage(s: Option<Stage>) {
 /// most `limit` of them.
 fn download(url: &str, limit: usize) -> Result<Vec<u8>, String> {
     // Development builds: a `file:` address reads a local file, for trying the update without a release.
-    if cfg!(debug_assertions) {
-        if let Some(path) = url.strip_prefix("file:") {
-            let bytes = std::fs::read(path).map_err(|e| format!("Couldn't read {path}: {e}"))?;
-            if limit > 4096 {
-                TOTAL.store(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
-                // Slowed down on purpose, so the card's bar can be watched.
-                for step in 1..=10u64 {
-                    DONE.store(bytes.len() as u64 * step / 10, std::sync::atomic::Ordering::Relaxed);
-                    std::thread::sleep(std::time::Duration::from_millis(250));
-                }
+    if cfg!(debug_assertions) && let Some(path) = url.strip_prefix("file:") {
+        let bytes = std::fs::read(path).map_err(|e| format!("Couldn't read {path}: {e}"))?;
+        if limit > 4096 {
+            TOTAL.store(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            // Slowed down on purpose, so the card's bar can be watched.
+            for step in 1..=10u64 {
+                DONE.store(bytes.len() as u64 * step / 10, std::sync::atomic::Ordering::Relaxed);
+                std::thread::sleep(std::time::Duration::from_millis(250));
             }
-            return Ok(bytes);
         }
+        return Ok(bytes);
     }
     let rest = url.strip_prefix("https://github.com/").ok_or_else(|| String::from("Not a GitHub address."))?;
     let path = format!("/{rest}");

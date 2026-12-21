@@ -227,10 +227,8 @@ impl System {
             let (mut idle, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default());
             if GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)).is_ok() {
                 let (idle, total) = (ft(idle), ft(kernel) + ft(user)); // kernel time includes idle time
-                if let Some((pi, pt)) = self.last_sys {
-                    if total > pt {
-                        r.cpu_pct = Some(100.0 * (1.0 - idle.saturating_sub(pi) as f64 / (total - pt) as f64));
-                    }
+                if let Some((pi, pt)) = self.last_sys && total > pt {
+                    r.cpu_pct = Some(100.0 * (1.0 - idle.saturating_sub(pi) as f64 / (total - pt) as f64));
                 }
                 self.last_sys = Some((idle, total));
             }
@@ -349,10 +347,8 @@ impl ApiDetector {
                     range_at(ranges, start).map(|i| names[i].clone())
                 })
                 .clone();
-            if let Some(m) = &module {
-                if let Some(kind) = frame_gen_of(m) {
-                    return (Some(kind), format!("presenting thread {tid} in {m}"));
-                }
+            if let Some(m) = &module && let Some(kind) = frame_gen_of(m) {
+                return (Some(kind), format!("presenting thread {tid} in {m}"));
             }
             seen.push(format!("{tid} in {}", module.as_deref().unwrap_or("?")));
         }
@@ -485,65 +481,6 @@ fn api_from_stacks(in_stacks: &[&str], mods: &[String]) -> &'static str {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{api_from_modules, api_from_stacks, frame_gen_from_modules};
-
-    #[test]
-    fn the_present_path_beats_loaded_drivers() {
-        let loaded = mods(&["dxgi.dll", "d3d12.dll", "opengl32.dll", "vulkan-1.dll", "nvoglv64.dll"]);
-        assert_eq!(api_from_stacks(&["game.exe", "dxgi.dll"], &loaded), "Direct3D 12");
-        assert_eq!(api_from_stacks(&["game.exe", "opengl32.dll", "nvoglv64.dll", "dxgi.dll"], &loaded), "OpenGL");
-        assert_eq!(api_from_stacks(&["game.exe", "vulkan-1.dll", "nvoglv64.dll", "dxgi.dll"], &loaded), "Vulkan");
-        // NVIDIA's Vulkan driver presents from its own thread: no vulkan-1.dll in the stack.
-        let endfield = mods(&["dxgi.dll", "d3d12.dll", "d3d11.dll", "vulkan-1.dll", "nvoglv64.dll", "sl.interposer.dll"]);
-        assert_eq!(api_from_stacks(&["ntdll.dll", "dxgi.dll", "gameoverlayrenderer64.dll", "nvoglv64.dll", "kernel32.dll"], &endfield), "Vulkan");
-        let gl = mods(&["dxgi.dll", "opengl32.dll", "nvoglv64.dll"]);
-        assert_eq!(api_from_stacks(&["dxgi.dll", "nvoglv64.dll"], &gl), "OpenGL");
-    }
-
-    #[test]
-    fn frame_gen_is_named_by_its_library() {
-        let m = |names: &[&str]| names.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert_eq!(frame_gen_from_modules(&m(&["d3d12.dll", "nvngx_dlssg.dll", "amd_fidelityfx_dx12.dll"])), None, "two kinds loaded");
-        assert_eq!(frame_gen_from_modules(&m(&["nvngx_dlssg.dll", "sl.dlss_g.dll"])), Some("DLSS"));
-        assert_eq!(frame_gen_from_modules(&m(&["ffx_fsr3_x64.dll", "ffx_backend_dx12_x64.dll"])), Some("FSR"));
-        assert_eq!(frame_gen_from_modules(&m(&["amd_fidelityfx_vk.dll"])), Some("FSR"));
-        assert_eq!(frame_gen_from_modules(&m(&["ffx_frameinterpolation_x64.dll"])), Some("FSR"));
-        assert_eq!(frame_gen_from_modules(&m(&["libxess_fg.dll", "libxess.dll"])), Some("XeSS"));
-        assert_eq!(frame_gen_from_modules(&m(&["libxess.dll", "nvngx_dlss.dll"])), None, "upscalers alone are not frame generation");
-    }
-
-    fn mods(names: &[&str]) -> Vec<String> {
-        names.iter().map(|s| s.to_string()).collect()
-    }
-
-    #[test]
-    fn vulkan_presented_through_dxgi_is_vulkan() {
-        // NVIDIA layered present: the game uses Vulkan, frames go out through a DXGI swap chain.
-        let m = mods(&["dxgi.dll", "d3d11.dll", "d3d12.dll", "vulkan-1.dll", "nvoglv64.dll"]);
-        assert_eq!(api_from_modules(&m, "DXGI"), "Vulkan");
-        let amd = mods(&["dxgi.dll", "d3d12.dll", "vulkan-1.dll", "amdvlk64.dll"]);
-        assert_eq!(api_from_modules(&amd, "DXGI"), "Vulkan");
-    }
-
-    #[test]
-    fn direct3d_game_that_only_has_the_vulkan_loader_stays_direct3d() {
-        let m = mods(&["dxgi.dll", "d3d11.dll", "vulkan-1.dll", "nvwgf2umx.dll"]);
-        assert_eq!(api_from_modules(&m, "DXGI"), "Direct3D 11");
-        let m = mods(&["dxgi.dll", "d3d12.dll", "opengl32.dll"]);
-        assert_eq!(api_from_modules(&m, "DXGI"), "Direct3D 12");
-    }
-
-    #[test]
-    fn opengl_and_kernel_paths() {
-        let gl = mods(&["dxgi.dll", "d3d11.dll", "opengl32.dll", "nvoglv64.dll"]);
-        assert_eq!(api_from_modules(&gl, "DXGI"), "OpenGL");
-        assert_eq!(api_from_modules(&mods(&["vulkan-1.dll"]), "kernel"), "Vulkan");
-        assert_eq!(api_from_modules(&mods(&["d3d9.dll"]), "D3D9"), "Direct3D 9");
-    }
-}
-
 /// Lower-case names of a process's loaded modules (reads only the module list).
 fn loaded_modules(pid: u32) -> Option<(Vec<String>, Vec<(usize, usize)>)> {
     unsafe {
@@ -662,4 +599,63 @@ fn range_at(ranges: &[(usize, usize)], addr: usize) -> Option<usize> {
     let after = ranges.partition_point(|&(base, _)| base <= addr);
     let i = after.checked_sub(1)?;
     (addr < ranges[i].0 + ranges[i].1).then_some(i)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{api_from_modules, api_from_stacks, frame_gen_from_modules};
+
+    #[test]
+    fn the_present_path_beats_loaded_drivers() {
+        let loaded = mods(&["dxgi.dll", "d3d12.dll", "opengl32.dll", "vulkan-1.dll", "nvoglv64.dll"]);
+        assert_eq!(api_from_stacks(&["game.exe", "dxgi.dll"], &loaded), "Direct3D 12");
+        assert_eq!(api_from_stacks(&["game.exe", "opengl32.dll", "nvoglv64.dll", "dxgi.dll"], &loaded), "OpenGL");
+        assert_eq!(api_from_stacks(&["game.exe", "vulkan-1.dll", "nvoglv64.dll", "dxgi.dll"], &loaded), "Vulkan");
+        // NVIDIA's Vulkan driver presents from its own thread: no vulkan-1.dll in the stack.
+        let endfield = mods(&["dxgi.dll", "d3d12.dll", "d3d11.dll", "vulkan-1.dll", "nvoglv64.dll", "sl.interposer.dll"]);
+        assert_eq!(api_from_stacks(&["ntdll.dll", "dxgi.dll", "gameoverlayrenderer64.dll", "nvoglv64.dll", "kernel32.dll"], &endfield), "Vulkan");
+        let gl = mods(&["dxgi.dll", "opengl32.dll", "nvoglv64.dll"]);
+        assert_eq!(api_from_stacks(&["dxgi.dll", "nvoglv64.dll"], &gl), "OpenGL");
+    }
+
+    #[test]
+    fn frame_gen_is_named_by_its_library() {
+        let m = |names: &[&str]| names.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(frame_gen_from_modules(&m(&["d3d12.dll", "nvngx_dlssg.dll", "amd_fidelityfx_dx12.dll"])), None, "two kinds loaded");
+        assert_eq!(frame_gen_from_modules(&m(&["nvngx_dlssg.dll", "sl.dlss_g.dll"])), Some("DLSS"));
+        assert_eq!(frame_gen_from_modules(&m(&["ffx_fsr3_x64.dll", "ffx_backend_dx12_x64.dll"])), Some("FSR"));
+        assert_eq!(frame_gen_from_modules(&m(&["amd_fidelityfx_vk.dll"])), Some("FSR"));
+        assert_eq!(frame_gen_from_modules(&m(&["ffx_frameinterpolation_x64.dll"])), Some("FSR"));
+        assert_eq!(frame_gen_from_modules(&m(&["libxess_fg.dll", "libxess.dll"])), Some("XeSS"));
+        assert_eq!(frame_gen_from_modules(&m(&["libxess.dll", "nvngx_dlss.dll"])), None, "upscalers alone are not frame generation");
+    }
+
+    fn mods(names: &[&str]) -> Vec<String> {
+        names.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn vulkan_presented_through_dxgi_is_vulkan() {
+        // NVIDIA layered present: the game uses Vulkan, frames go out through a DXGI swap chain.
+        let m = mods(&["dxgi.dll", "d3d11.dll", "d3d12.dll", "vulkan-1.dll", "nvoglv64.dll"]);
+        assert_eq!(api_from_modules(&m, "DXGI"), "Vulkan");
+        let amd = mods(&["dxgi.dll", "d3d12.dll", "vulkan-1.dll", "amdvlk64.dll"]);
+        assert_eq!(api_from_modules(&amd, "DXGI"), "Vulkan");
+    }
+
+    #[test]
+    fn direct3d_game_that_only_has_the_vulkan_loader_stays_direct3d() {
+        let m = mods(&["dxgi.dll", "d3d11.dll", "vulkan-1.dll", "nvwgf2umx.dll"]);
+        assert_eq!(api_from_modules(&m, "DXGI"), "Direct3D 11");
+        let m = mods(&["dxgi.dll", "d3d12.dll", "opengl32.dll"]);
+        assert_eq!(api_from_modules(&m, "DXGI"), "Direct3D 12");
+    }
+
+    #[test]
+    fn opengl_and_kernel_paths() {
+        let gl = mods(&["dxgi.dll", "d3d11.dll", "opengl32.dll", "nvoglv64.dll"]);
+        assert_eq!(api_from_modules(&gl, "DXGI"), "OpenGL");
+        assert_eq!(api_from_modules(&mods(&["vulkan-1.dll"]), "kernel"), "Vulkan");
+        assert_eq!(api_from_modules(&mods(&["d3d9.dll"]), "D3D9"), "Direct3D 9");
+    }
 }

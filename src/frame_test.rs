@@ -2,7 +2,8 @@
 //! window in front. See `crate::collector` for what is measured and how. Needs administrator rights.
 //! Stop with Ctrl+C.
 
-use crate::collector::{foreground_pid, process_name, Collector};
+use crate::collector::Collector;
+use crate::process::{foreground_pid, process_name};
 use std::time::Duration;
 
 pub fn run(load_gfx_first: bool) {
@@ -33,7 +34,7 @@ pub fn run(load_gfx_first: bool) {
         tick += 1;
         let pid = foreground_pid();
         let name = process_name(pid).unwrap_or_else(|| format!("pid {pid}"));
-        let debug = if tick % 10 == 0 {
+        let debug = if tick.is_multiple_of(10) {
             format!("{}  [debug] {}\n", collector.debug_text(pid), collector.session_report())
         } else {
             String::new()
@@ -92,6 +93,9 @@ pub fn run(load_gfx_first: bool) {
         }
         if let Some(l) = st.latency_ms {
             out += &format!(" | sim->present latency {l:5.2} ms");
+        }
+        if let Some(g) = st.render_present_ms {
+            out += &format!(" | Present()->GPU done {g:5.2} ms");
         }
         println!("{debug}{out}");
     }

@@ -63,12 +63,12 @@ impl Live {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        if let Ok(text) = serde_json::to_string(self) {
-            if std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, &path).is_err() {
-                // Windows can refuse to replace a file a reader holds open: try once more without it.
-                let _ = std::fs::remove_file(&path);
-                let _ = std::fs::rename(&tmp, &path);
-            }
+        if let Ok(text) = serde_json::to_string(self)
+            && std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, &path).is_err()
+        {
+            // Windows can refuse to replace a file a reader holds open: try once more without it.
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::rename(&tmp, &path);
         }
     }
 
@@ -81,31 +81,6 @@ impl Live {
         self.recent.retain(|g| !g.exe.eq_ignore_ascii_case(&game.exe));
         self.recent.insert(0, game);
         self.recent.truncate(RECENT_MAX);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn recent_games_are_listed_once_latest_first() {
-        let mut live = Live::default();
-        let g = |exe: &str| RecentGame { name: exe.into(), exe: exe.into(), path: format!("C:\\games\\{exe}") };
-        for i in 0..10 {
-            live.note(g(&format!("game{i}.exe")));
-        }
-        live.note(g("GAME5.exe"));
-        assert_eq!(live.recent.len(), RECENT_MAX);
-        assert_eq!(live.recent[0].exe, "GAME5.exe");
-        assert_eq!(live.recent.iter().filter(|r| r.exe.eq_ignore_ascii_case("game5.exe")).count(), 1);
-    }
-
-    #[test]
-    fn games_without_a_path_are_not_listed() {
-        let mut live = Live::default();
-        live.note(RecentGame { name: "pid 1772".into(), exe: "pid 1772.exe".into(), path: String::new() });
-        assert!(live.recent.is_empty());
     }
 }
 
@@ -169,5 +144,30 @@ fn version_string(path: &str, key: &str) -> Option<String> {
         let s = String::from_utf16_lossy(s);
         let s = s.trim_end_matches('\0').trim().to_string();
         (!s.is_empty()).then_some(s)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recent_games_are_listed_once_latest_first() {
+        let mut live = Live::default();
+        let g = |exe: &str| RecentGame { name: exe.into(), exe: exe.into(), path: format!("C:\\games\\{exe}") };
+        for i in 0..10 {
+            live.note(g(&format!("game{i}.exe")));
+        }
+        live.note(g("GAME5.exe"));
+        assert_eq!(live.recent.len(), RECENT_MAX);
+        assert_eq!(live.recent[0].exe, "GAME5.exe");
+        assert_eq!(live.recent.iter().filter(|r| r.exe.eq_ignore_ascii_case("game5.exe")).count(), 1);
+    }
+
+    #[test]
+    fn games_without_a_path_are_not_listed() {
+        let mut live = Live::default();
+        live.note(RecentGame { name: "pid 1772".into(), exe: "pid 1772.exe".into(), path: String::new() });
+        assert!(live.recent.is_empty());
     }
 }
