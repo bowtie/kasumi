@@ -26,7 +26,44 @@ use ferrisetw::schema_locator::SchemaLocator;
 use ferrisetw::trace::{stop_trace_by_name, KernelTrace, TraceTrait, UserTrace};
 use ferrisetw::EventRecord;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::{Arc, Mutex};
+
+/// A small multiplicative hasher for the hot maps' integer keys (kernel handles, pids, present ids).
+/// The keys come from the OS, not from untrusted input, so HashDoS is not a concern.
+#[derive(Default)]
+struct FastHasher(u64);
+
+const FAST_MUL: u64 = 0x51_7c_c1_b7_27_22_0a_95;
+
+impl Hasher for FastHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            self.write_u64(u64::from_ne_bytes(chunk.try_into().unwrap()));
+        }
+        let rest = chunks.remainder();
+        if !rest.is_empty() {
+            let mut buf = [0u8; 8];
+            buf[..rest.len()].copy_from_slice(rest);
+            self.write_u64(u64::from_ne_bytes(buf));
+        }
+    }
+
+    fn write_u32(&mut self, v: u32) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(v)).wrapping_mul(FAST_MUL);
+    }
+
+    fn write_u64(&mut self, v: u64) {
+        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(FAST_MUL);
+    }
+}
+
+type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
 
 
 const DXGI: &str = "ca11c036-0102-4a2d-a6ad-f03cfed5d3c9"; // Microsoft-Windows-DXGI
@@ -228,22 +265,24 @@ struct Pkt {
 #[derive(Default)]
 struct State {
     now: i64,
-    procs: HashMap<u32, Proc>,
+    procs: FastMap<u32, Proc>,
     pcl_events: u64,
     events: u64, // all events received (diagnostics)
     /// The images (exe and DLLs) each process has loaded, as (lower-case file name, base, size), from
     /// the kernel's image load events: a game whose anti-cheat stops Kasumi from listing its modules
     /// still shows them here.
-    images: HashMap<u32, Vec<(String, u64, u64)>>,
+    images: HashMap<u32, Arc<Vec<(String, u64, u64)>>>,
     // display path
     next_id: u64,
-    presents: HashMap<u64, Present>,
-    by_thread: HashMap<u32, u64>,
-    by_seq: HashMap<u32, Vec<u64>>,
+    presents: FastMap<u64, Present>,
+    /// Per process, the presents without a submit sequence yet, oldest first.
+    unsequenced: FastMap<u32, VecDeque<u64>>,
+    by_thread: FastMap<u32, u64>,
+    by_seq: FastMap<u32, Vec<u64>>,
     // GPU path
-    devices: HashMap<u64, u64>, // hDevice -> adapter
-    contexts: HashMap<u64, Ctx>,
-    nodes: HashMap<(u64, u32), VecDeque<Pkt>>,
+    devices: FastMap<u64, u64>, // hDevice -> adapter
+    contexts: FastMap<u64, Ctx>,
+    nodes: FastMap<(u64, u32), VecDeque<Pkt>>,
     // diagnostics
     dxgk_counts: BTreeMap<u16, u64>,
     dxgk_parse_errors: BTreeMap<u16, u64>,
@@ -307,6 +346,323 @@ fn usable_pid(pid: u32) -> Option<u32> {
     (pid != 0 && pid != 4).then_some(pid)
 }
 
+/// The fields a DxgKrnl event carries, read before taking the state lock.
+#[derive(Debug, PartialEq)]
+enum DxgkEvent {
+    Flip { mmio: Option<u32> },
+    Blit { redirected: bool, hwnd: Option<u64> },
+    PresentHistoryStart { model: u32, token: Option<u64>, token_data: u64 },
+    PresentHistoryInfo { token: u64 },
+    BlitCancel,
+    QueuePacketStart { packet: u32, seq: u32, ctx: u64, present: bool },
+    QueuePacketStartWait { ctx: u64, seq: u32 },
+    QueuePacketStop { ctx: u64, seq: u32 },
+    MmioFlip { seq: u32, flags: u32 },
+    IndependentFlip { seq: u32 },
+    MmioFlipMpo { seq: u32, status: Option<u32> },
+    VsyncDpc { seq: u32 },
+    VsyncDpcMpo { raw: Vec<u8>, count: usize, multi: bool, hsync: bool },
+    DeviceStart { adapter: u64, dev: u64 },
+    DeviceStop { dev: u64 },
+    ContextStart { ctx: u64, dev: u64, ordinal: u32, rundown: bool },
+    ContextStop { ctx: u64 },
+    HwQueueStart { parent: u64, queue: u64 },
+    HwQueueStop { queue: u64 },
+    DmaPacketStart { ctx: u64, seq: u32 },
+    DmaPacketInfo { ctx: u64, seq: u32, interrupt: Option<u32> },
+}
+
+fn read_dxgk(id: u16, parser: &Parser) -> Option<DxgkEvent> {
+    let ev = match id {
+        FLIP => DxgkEvent::Flip { mmio: Some(get!(parser, u32, "MMIOFlip").unwrap_or(1)) },
+        BLIT => {
+            let redirected = get!(parser, u32, "bRedirectedPresent").unwrap_or(1) != 0;
+            let hwnd = if redirected { get!(parser, u64, "hwnd").filter(|&h| h != 0) } else { None };
+            DxgkEvent::Blit { redirected, hwnd }
+        }
+        PRESENT_HISTORY_START | PRESENT_HISTORY_DETAILED_START => {
+            let model = get!(parser, u32, "Model")?;
+            let (token, token_data) = if model == MODEL_REDIRECTED_GDI {
+                (None, 0)
+            } else {
+                (get!(parser, u64, "Token"), get!(parser, u64, "TokenData").unwrap_or(0))
+            };
+            DxgkEvent::PresentHistoryStart { model, token, token_data }
+        }
+        PRESENT_HISTORY_INFO => DxgkEvent::PresentHistoryInfo { token: get!(parser, u64, "Token")? },
+        QUEUE_PACKET_START => {
+            let packet = get!(parser, u32, "PacketType")?;
+            let seq = get!(parser, u32, "SubmitSequence")?;
+            let ctx = get!(parser, u64, "hContext")?;
+            let present = get!(parser, u32, "bPresent").unwrap_or(0) != 0;
+            DxgkEvent::QueuePacketStart { packet, seq, ctx, present }
+        }
+        QUEUE_PACKET_START_WAIT => {
+            DxgkEvent::QueuePacketStartWait { ctx: get!(parser, u64, "hContext")?, seq: get!(parser, u32, "SubmitSequence")? }
+        }
+        QUEUE_PACKET_STOP => DxgkEvent::QueuePacketStop { ctx: get!(parser, u64, "hContext")?, seq: get!(parser, u32, "SubmitSequence")? },
+        MMIO_FLIP => {
+            let seq = get!(parser, u32, "FlipSubmitSequence")?;
+            let flags = get!(parser, u32, "Flags").unwrap_or(0);
+            DxgkEvent::MmioFlip { seq, flags }
+        }
+        INDEPENDENT_FLIP => DxgkEvent::IndependentFlip { seq: get!(parser, u32, "SubmitSequence")? },
+        MMIO_FLIP_MPO => {
+            let seq = (get!(parser, u64, "FlipSubmitSequence")? >> 32) as u32;
+            let status = get!(parser, u32, "FlipEntryStatusAfterFlip");
+            DxgkEvent::MmioFlipMpo { seq, status }
+        }
+        VSYNC_DPC => DxgkEvent::VsyncDpc { seq: (get!(parser, u64, "FlipFenceId")? >> 32) as u32 },
+        VSYNC_DPC_MPO | HSYNC_DPC_MPO => {
+            let raw: Vec<u8> = get!(parser, Vec<u8>, "FlipSubmitSequence")?;
+            let count = get!(parser, u32, "FlipEntryCount").map_or(usize::MAX, |c| c as usize);
+            let planes = get!(parser, u32, "PlaneCount").map_or(0, |c| c as usize);
+            let multi = get!(parser, Vec<u8>, "PlaneAddress").is_some_and(|a| {
+                a.chunks_exact(8).take(planes).skip(1).any(|c| u64::from_ne_bytes(c.try_into().unwrap()) != 0)
+            });
+            DxgkEvent::VsyncDpcMpo { raw, count, multi, hsync: id == HSYNC_DPC_MPO }
+        }
+        DEVICE_START | DEVICE_DCSTART => {
+            let adapter = get!(parser, u64, "pDxgAdapter")?;
+            let dev = get!(parser, u64, "hDevice")?;
+            DxgkEvent::DeviceStart { adapter, dev }
+        }
+        DEVICE_STOP => DxgkEvent::DeviceStop { dev: get!(parser, u64, "hDevice")? },
+        CONTEXT_START | CONTEXT_DCSTART => {
+            let ctx = get!(parser, u64, "hContext")?;
+            let dev = get!(parser, u64, "hDevice")?;
+            let ordinal = get!(parser, u32, "NodeOrdinal")?;
+            DxgkEvent::ContextStart { ctx, dev, ordinal, rundown: id == CONTEXT_DCSTART }
+        }
+        CONTEXT_STOP => DxgkEvent::ContextStop { ctx: get!(parser, u64, "hContext")? },
+        HWQUEUE_START | HWQUEUE_DCSTART => {
+            let parent = get!(parser, u64, "hContext")?;
+            let queue = get!(parser, u64, "ParentDxgHwQueue")?;
+            DxgkEvent::HwQueueStart { parent, queue }
+        }
+        HWQUEUE_STOP => DxgkEvent::HwQueueStop { queue: get!(parser, u64, "ParentDxgHwQueue")? },
+        DMA_PACKET_START => {
+            let ctx = get!(parser, u64, "hContext")?;
+            let seq = get!(parser, u32, "ulQueueSubmitSequence")?;
+            DxgkEvent::DmaPacketStart { ctx, seq }
+        }
+        DMA_PACKET_INFO => {
+            let ctx = get!(parser, u64, "hContext")?;
+            let seq = get!(parser, u32, "ulQueueSubmitSequence")?;
+            let interrupt = get!(parser, u32, "InterruptType");
+            DxgkEvent::DmaPacketInfo { ctx, seq, interrupt }
+        }
+        _ => return None,
+    };
+    Some(ev)
+}
+
+/// The payload offsets of the DxgKrnl queue events read without TDH after the first event.
+#[derive(Clone, Copy)]
+struct HotOffsets {
+    ctx: usize,
+    seq: usize,
+    packet: Option<usize>,
+    present: Option<usize>,
+}
+
+type HotKey = (u16, u8, bool);
+
+struct HotCache {
+    layouts: FastMap<HotKey, Option<HotOffsets>>,
+    verify: HashMap<HotKey, u32>,
+    #[cfg(debug_assertions)]
+    checked: HashMap<HotKey, u32>,
+}
+
+impl HotCache {
+    fn new() -> Self {
+        Self {
+            layouts: FastMap::default(),
+            verify: HashMap::new(),
+            #[cfg(debug_assertions)]
+            checked: HashMap::new(),
+        }
+    }
+
+    fn key(rec: &EventRecord, id: u16) -> HotKey {
+        (id, rec.version(), rec.event_flags() & 0x20 != 0)
+    }
+
+    fn layout(&mut self, rec: &EventRecord, id: u16) -> Option<HotOffsets> {
+        let key = Self::key(rec, id);
+        if let Some(&layout) = self.layouts.get(&key) {
+            return layout;
+        }
+        let layout = unsafe { schema_hot_offsets(rec, id) };
+        self.layouts.insert(key, layout);
+        layout
+    }
+}
+
+const HOT_DXGK: &[u16] = &[QUEUE_PACKET_START, QUEUE_PACKET_STOP, QUEUE_PACKET_START_WAIT];
+
+/// `EventRecord` is `#[repr(transparent)]` over Windows' `EVENT_RECORD`, so the raw pointer exposes
+/// the payload without going through a schema.
+fn event_record_raw(rec: &EventRecord) -> *const windows::Win32::System::Diagnostics::Etw::EVENT_RECORD {
+    rec as *const EventRecord as *const _
+}
+
+unsafe fn event_user_data<'a>(rec: &'a EventRecord) -> &'a [u8] {
+    let raw = event_record_raw(rec);
+    unsafe {
+        let len = (*raw).UserDataLength as usize;
+        if len == 0 || (*raw).UserData.is_null() {
+            return &[];
+        }
+        std::slice::from_raw_parts((*raw).UserData as *const u8, len)
+    }
+}
+
+/// Reads the wanted fields of a hot DxgKrnl event at cached offsets; None falls back to `Parser`.
+fn read_hot(rec: &EventRecord, id: u16, o: HotOffsets) -> Option<DxgkEvent> {
+    let data = unsafe { event_user_data(rec) };
+    let u32_at = |off: usize| data.get(off..off + 4).map(|b| u32::from_ne_bytes(b.try_into().unwrap()));
+    let u64_at = |off: usize| data.get(off..off + 8).map(|b| u64::from_ne_bytes(b.try_into().unwrap()));
+    match id {
+        QUEUE_PACKET_START => {
+            let packet = u32_at(o.packet?)?;
+            let seq = u32_at(o.seq)?;
+            let ctx = u64_at(o.ctx)?;
+            let present = match o.present {
+                Some(off) => u32_at(off)? != 0,
+                None => false,
+            };
+            Some(DxgkEvent::QueuePacketStart { packet, seq, ctx, present })
+        }
+        QUEUE_PACKET_STOP => Some(DxgkEvent::QueuePacketStop { ctx: u64_at(o.ctx)?, seq: u32_at(o.seq)? }),
+        QUEUE_PACKET_START_WAIT => Some(DxgkEvent::QueuePacketStartWait { ctx: u64_at(o.ctx)?, seq: u32_at(o.seq)? }),
+        _ => None,
+    }
+}
+
+/// Reads a schema's property layout once and computes the payload offsets of the wanted fields.
+/// Returns None for variable-length or structured layouts, which stay on the TDH parser path.
+unsafe fn schema_hot_offsets(rec: &EventRecord, id: u16) -> Option<HotOffsets> {
+    use windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
+    use windows::Win32::System::Diagnostics::Etw::{
+        EVENT_PROPERTY_INFO, TRACE_EVENT_INFO, TdhGetEventInformation,
+    };
+    let raw = event_record_raw(rec);
+    let mut size = 0u32;
+    if unsafe { TdhGetEventInformation(raw, None, None, &mut size) } != ERROR_INSUFFICIENT_BUFFER.0 || size == 0 {
+        return None;
+    }
+    let mut buf = vec![0u64; (size as usize + 7) / 8];
+    if unsafe { TdhGetEventInformation(raw, None, Some(buf.as_mut_ptr() as *mut TRACE_EVENT_INFO), &mut size) } != 0 {
+        return None;
+    }
+    let bytes = (size as usize).min(buf.len() * 8);
+    let base = buf.as_ptr() as usize;
+    let info = unsafe { &*(buf.as_ptr() as *const TRACE_EVENT_INFO) };
+    let count = info.TopLevelPropertyCount as usize;
+    let array = std::ptr::addr_of!(info.EventPropertyInfoArray) as *const EVENT_PROPERTY_INFO;
+    let array_off = array as usize - base;
+    if array_off + count * std::mem::size_of::<EVENT_PROPERTY_INFO>() > bytes {
+        return None;
+    }
+    let name_at = |off: u32| -> Option<String> {
+        if off == 0 || base + off as usize >= base + bytes {
+            return None;
+        }
+        let start = base + off as usize;
+        let limit = (base + bytes - start) / 2;
+        let units = unsafe { std::slice::from_raw_parts(start as *const u16, limit) };
+        let len = units.iter().position(|&c| c == 0)?;
+        Some(String::from_utf16_lossy(&units[..len]))
+    };
+    // PROPERTY_STRUCT, PARAM_LENGTH, PARAM_COUNT, HAS_CUSTOM_SCHEMA: layout not fixed without TDH.
+    const VARIABLE_FLAGS: u32 = 0x1 | 0x2 | 0x4 | 0x80;
+    let pointer = if rec.event_flags() & 0x20 != 0 { 4 } else { 8 };
+    let mut off = 0usize;
+    let (mut ctx, mut seq, mut packet, mut present) = (None, None, None, None);
+    for i in 0..count {
+        let p = unsafe { &*array.add(i) };
+        if (p.Flags.0 as u32) & VARIABLE_FLAGS != 0 {
+            return None;
+        }
+        let name = name_at(p.NameOffset)?;
+        let in_type = unsafe { p.Anonymous1.nonStructType.InType } as u16;
+        let length = unsafe { p.Anonymous3.length } as usize;
+        let count = unsafe { p.Anonymous2.count } as usize;
+        let elem = if in_type == 16 {
+            pointer
+        } else if length > 0 {
+            length
+        } else {
+            match in_type {
+                3 | 4 => 1,
+                5 | 6 => 2,
+                7 | 8 | 11 | 13 => 4,
+                9 | 10 | 12 | 16 | 17 => 8,
+                15 | 18 => 16,
+                _ => return None,
+            }
+        };
+        let size = elem.checked_mul(count.max(1))?;
+        match name.as_str() {
+            "hContext" if size == 8 => ctx = Some(off),
+            "SubmitSequence" if size == 4 => seq = Some(off),
+            "PacketType" if size == 4 => packet = Some(off),
+            "bPresent" if size == 4 => present = Some(off),
+            _ => {}
+        }
+        off = off.checked_add(size)?;
+    }
+    match id {
+        QUEUE_PACKET_START if ctx.is_some() && seq.is_some() && packet.is_some() => {
+            Some(HotOffsets { ctx: ctx?, seq: seq?, packet, present })
+        }
+        QUEUE_PACKET_STOP | QUEUE_PACKET_START_WAIT if ctx.is_some() && seq.is_some() => {
+            Some(HotOffsets { ctx: ctx?, seq: seq?, packet: None, present: None })
+        }
+        _ => None,
+    }
+}
+
+enum Win32kEvent {
+    TokenSurface { tid: u32, key: (u64, u64, u64) },
+    TokenStateChanged { key: (u64, u64, u64), state: u32, indep: bool, ts: i64 },
+}
+
+fn read_win32k(rec: &EventRecord, parser: &Parser) -> Option<Win32kEvent> {
+    let key = (num(parser, "CompositionSurfaceLuid")?, num(parser, "PresentCount")?, num(parser, "BindId")?);
+    match rec.event_id() {
+        TOKEN_COMPOSITION_SURFACE => Some(Win32kEvent::TokenSurface { tid: rec.thread_id(), key }),
+        TOKEN_STATE_CHANGED => {
+            let state = get!(parser, u32, "NewState")?;
+            let indep = get!(parser, u32, "IndependentFlip").is_some_and(|v| v != 0)
+                || get!(parser, bool, "IndependentFlip").unwrap_or(false);
+            Some(Win32kEvent::TokenStateChanged { key, state, indep, ts: rec.raw_timestamp() })
+        }
+        _ => None,
+    }
+}
+
+enum DwmEvent {
+    GetPresentHistory,
+    SchedulePresentStart { tid: u32 },
+    FlipChain { token: u64, hwnd: u64 },
+}
+
+fn read_dwm(rec: &EventRecord, parser: &Parser) -> Option<DwmEvent> {
+    match rec.event_id() {
+        DWM_GET_PRESENT_HISTORY => Some(DwmEvent::GetPresentHistory),
+        DWM_SCHEDULE_PRESENT_START => Some(DwmEvent::SchedulePresentStart { tid: rec.thread_id() }),
+        DWM_FLIP_CHAIN_PENDING | DWM_FLIP_CHAIN_COMPLETE | DWM_FLIP_CHAIN_DIRTY => {
+            let chain = get!(parser, u32, "ulFlipChain")? as u64;
+            let serial = get!(parser, u32, "ulSerialNumber")? as u64;
+            Some(DwmEvent::FlipChain { token: chain << 32 | serial, hwnd: get!(parser, u64, "hwnd")? })
+        }
+        _ => None,
+    }
+}
+
 impl State {
     /// A present call seen by the DXGI or D3D9 runtime (after `new_present`). Measures the CPU busy
     /// time since the previous present call returned.
@@ -328,6 +684,7 @@ impl State {
             id,
             Present { pid, start: ts, seq: None, mode: Mode::Unknown, screen: None, ready: None, screen_on_queue_done: false },
         );
+        self.unsequenced.entry(pid).or_default().push_back(id);
         self.by_thread.insert(tid, id);
         let p = self.procs.entry(pid).or_default();
         p.presents.push_back(ts);
@@ -342,7 +699,42 @@ impl State {
 
     /// Present waiting for a flip event: the thread's present, else the process's oldest recent one
     /// without a submit sequence (for runtimes that submit flips from another thread).
-    fn present_for_flip(&self, pid: u32, tid: u32, ts: i64) -> Option<u64> {
+    fn present_for_flip(&mut self, pid: u32, tid: u32, ts: i64) -> Option<u64> {
+        if let Some(id) = self.thread_present(tid).filter(|id| self.presents[id].seq.is_none()) {
+            return Some(id);
+        }
+        let cutoff = ts - TICKS_PER_SEC / 5;
+        let presents = &self.presents;
+        let Some(q) = self.unsequenced.get_mut(&pid) else { return None };
+        q.retain(|id| presents.get(id).is_some_and(|p| p.seq.is_none() && p.start > cutoff));
+        let oldest = q.iter().copied().min_by_key(|id| presents[id].start);
+        if q.is_empty() {
+            self.unsequenced.remove(&pid);
+        }
+        oldest
+    }
+
+    /// Gives a present its submit sequence and takes it out of the per-process index.
+    fn assign_seq(&mut self, id: u64, seq: u32) {
+        let Some(pid) = self.presents.get_mut(&id).map(|p| {
+            p.seq = Some(seq);
+            p.pid
+        }) else { return };
+        self.by_seq.entry(seq).or_default().push(id);
+        let Some(q) = self.unsequenced.get_mut(&pid) else { return };
+        if q.front() == Some(&id) {
+            q.pop_front();
+        } else {
+            q.retain(|&x| x != id);
+        }
+        if q.is_empty() {
+            self.unsequenced.remove(&pid);
+        }
+    }
+
+    /// The old full scan, kept for the test that compares the index with it.
+    #[cfg(test)]
+    fn present_for_flip_scan(&self, pid: u32, tid: u32, ts: i64) -> Option<u64> {
         if let Some(id) = self.thread_present(tid).filter(|id| self.presents[id].seq.is_none()) {
             return Some(id);
         }
@@ -533,33 +925,19 @@ impl State {
         }
     }
 
-    fn win32k(&mut self, rec: &EventRecord, parser: &Parser) -> Option<()> {
-        let key = (num(parser, "CompositionSurfaceLuid")?, num(parser, "PresentCount")?, num(parser, "BindId")?);
-        match rec.event_id() {
-            TOKEN_COMPOSITION_SURFACE => self.token_surface(rec.thread_id(), key),
-            TOKEN_STATE_CHANGED => {
-                let state = get!(parser, u32, "NewState")?;
-                let indep = get!(parser, u32, "IndependentFlip").is_some_and(|v| v != 0)
-                    || get!(parser, bool, "IndependentFlip").unwrap_or(false);
-                self.token_state(key, state, indep, rec.raw_timestamp());
-            }
-            _ => {}
+    fn apply_win32k(&mut self, ev: Win32kEvent) {
+        match ev {
+            Win32kEvent::TokenSurface { tid, key } => self.token_surface(tid, key),
+            Win32kEvent::TokenStateChanged { key, state, indep, ts } => self.token_state(key, state, indep, ts),
         }
-        Some(())
     }
 
-    fn dwm(&mut self, rec: &EventRecord, parser: &Parser) -> Option<()> {
-        match rec.event_id() {
-            DWM_GET_PRESENT_HISTORY => self.dwm_get_present_history(),
-            DWM_SCHEDULE_PRESENT_START => self.dwm_thread = Some(rec.thread_id()),
-            DWM_FLIP_CHAIN_PENDING | DWM_FLIP_CHAIN_COMPLETE | DWM_FLIP_CHAIN_DIRTY => {
-                let chain = get!(parser, u32, "ulFlipChain")? as u64;
-                let serial = get!(parser, u32, "ulSerialNumber")? as u64;
-                self.dwm_flip_chain(chain << 32 | serial, get!(parser, u64, "hwnd")?);
-            }
-            _ => {}
+    fn apply_dwm(&mut self, ev: DwmEvent) {
+        match ev {
+            DwmEvent::GetPresentHistory => self.dwm_get_present_history(),
+            DwmEvent::SchedulePresentStart { tid } => self.dwm_thread = Some(tid),
+            DwmEvent::FlipChain { token, hwnd } => self.dwm_flip_chain(token, hwnd),
         }
-        Some(())
     }
 
     /// The GPU finished the packet of the present with this submit sequence.
@@ -602,6 +980,10 @@ impl State {
         }
         self.by_seq.retain(|_, ids| {
             ids.retain(|id| presents.contains_key(id));
+            !ids.is_empty()
+        });
+        self.unsequenced.retain(|_, ids| {
+            ids.retain(|id| presents.get(id).is_some_and(|p| p.seq.is_none()));
             !ids.is_empty()
         });
         // A GPU packet whose stop event was lost would count as busy forever. Packets that are
@@ -696,14 +1078,10 @@ impl State {
 
     // ---- DxgKrnl ----
 
-    fn dxgk(&mut self, rec: &EventRecord, parser: &Parser) -> Option<()> {
-        let id = rec.event_id();
-        let ts = rec.raw_timestamp();
-        let pid = rec.process_id();
-        let tid = rec.thread_id();
-        match id {
+    fn apply_dxgk(&mut self, ev: DxgkEvent, pid: u32, tid: u32, ts: i64) -> Option<()> {
+        match ev {
             // display path
-            FLIP | FLIP_MPO => {
+            DxgkEvent::Flip { mmio } => {
                 let pres = match self.present_for_flip(pid, tid, ts) {
                     Some(p) => p,
                     // No runtime present (Vulkan, OpenGL): the flip itself is the present.
@@ -721,19 +1099,16 @@ impl State {
                 // Both are a hardware flip until something says more, as PresentMon has it: an
                 // independent flip event, or a vsync on several planes (MPO).
                 p.mode = Mode::LegacyFlip;
-                if id == FLIP {
-                    let mmio = get!(parser, u32, "MMIOFlip").unwrap_or(1);
+                if let Some(mmio) = mmio {
                     p.screen_on_queue_done = mmio == 0;
                 }
-
             }
-            BLIT => {
+            DxgkEvent::Blit { redirected, hwnd } => {
                 if let Some(pres) = self.thread_present(tid) {
-                    let redirected = get!(parser, u32, "bRedirectedPresent").unwrap_or(1) != 0;
                     let p = self.presents.get_mut(&pres)?;
                     if redirected {
                         p.mode = Mode::ComposedCopy;
-                        if let Some(hwnd) = get!(parser, u64, "hwnd").filter(|&h| h != 0) {
+                        if let Some(hwnd) = hwnd {
                             self.present_hwnd.insert(pres, hwnd);
                         }
                     } else {
@@ -743,34 +1118,24 @@ impl State {
                     }
                 }
             }
-            PRESENT_HISTORY_START | PRESENT_HISTORY_DETAILED_START => {
-                let model = get!(parser, u32, "Model")?;
+            DxgkEvent::PresentHistoryStart { model, token, token_data } => {
                 if model != MODEL_REDIRECTED_GDI {
                     if let Some(pres) = self.thread_present(tid) {
-                        let token_data = get!(parser, u64, "TokenData").unwrap_or(0);
-                        self.present_history(pres, get!(parser, u64, "Token"), model, token_data);
+                        self.present_history(pres, token, model, token_data);
                     }
                 }
             }
-            PRESENT_HISTORY_INFO => {
-                let token = get!(parser, u64, "Token")?;
-                self.present_history_info(token);
-            }
-            BLIT_CANCEL => {
+            DxgkEvent::PresentHistoryInfo { token } => self.present_history_info(token),
+            DxgkEvent::BlitCancel => {
                 if let Some(pres) = self.thread_present(tid) {
                     self.last_window.retain(|_, &mut id| id != pres);
                     self.waiting_for_dwm.retain(|&id| id != pres);
                 }
             }
-            QUEUE_PACKET_START => {
-                let packet = get!(parser, u32, "PacketType")?;
-                let seq = get!(parser, u32, "SubmitSequence")?;
-                let ctx = get!(parser, u64, "hContext")?;
-                let present = get!(parser, u32, "bPresent").unwrap_or(0) != 0;
+            DxgkEvent::QueuePacketStart { packet, seq, ctx, present } => {
                 if packet == PACKET_MMIOFLIP || packet == PACKET_SOFTWARE || present {
                     if let Some(pres) = self.present_for_flip(pid, tid, ts) {
-                        self.presents.get_mut(&pres)?.seq = Some(seq);
-                        self.by_seq.entry(seq).or_default().push(pres);
+                        self.assign_seq(pres, seq);
                     }
                 }
                 self.claim_context(ctx, pid);
@@ -778,17 +1143,13 @@ impl State {
                     self.enqueue(ctx, seq, false, ts);
                 }
             }
-            QUEUE_PACKET_START_WAIT => {
-                let ctx = get!(parser, u64, "hContext")?;
-                let seq = get!(parser, u32, "SubmitSequence")?;
+            DxgkEvent::QueuePacketStartWait { ctx, seq } => {
                 self.claim_context(ctx, pid);
                 if self.contexts.get(&ctx).is_some_and(|c| c.hwqueue) {
                     self.enqueue(ctx, seq, true, ts);
                 }
             }
-            QUEUE_PACKET_STOP => {
-                let ctx = get!(parser, u64, "hContext")?;
-                let seq = get!(parser, u32, "SubmitSequence")?;
+            DxgkEvent::QueuePacketStop { ctx, seq } => {
                 if self.contexts.get(&ctx).is_some_and(|c| c.hwqueue) {
                     self.complete(ctx, seq, ts);
                 }
@@ -798,10 +1159,10 @@ impl State {
                     }
                 }
             }
-            MMIO_FLIP => {
-                let seq = get!(parser, u32, "FlipSubmitSequence")?;
-                let flags = get!(parser, u32, "Flags").unwrap_or(0);
-                *self.mmio_flags.entry((flags, self.present_by_seq(seq).is_some())).or_default() += 1;
+            DxgkEvent::MmioFlip { seq, flags } => {
+                if cfg!(debug_assertions) {
+                    *self.mmio_flags.entry((flags, self.present_by_seq(seq).is_some())).or_default() += 1;
+                }
                 if let Some(pres) = self.present_by_seq(seq) {
                     let p = self.presents.get_mut(&pres)?;
                     if p.mode == Mode::Composed || p.mode == Mode::Unknown {
@@ -812,8 +1173,7 @@ impl State {
                     }
                 }
             }
-            INDEPENDENT_FLIP => {
-                let seq = get!(parser, u32, "SubmitSequence")?;
+            DxgkEvent::IndependentFlip { seq } => {
                 // MPO is only known later, at the vsync (see VSYNC_DPC_MPO), so this comes first.
                 if let Some(pres) = self.present_by_seq(seq) {
                     let p = self.presents.get_mut(&pres)?;
@@ -821,16 +1181,15 @@ impl State {
                         p.mode = Mode::IndependentFlip;
                     }
                 }
-
             }
-            MMIO_FLIP_MPO => {
-                let seq = (get!(parser, u64, "FlipSubmitSequence")? >> 32) as u32;
-                let status = get!(parser, u32, "FlipEntryStatusAfterFlip");
-                let matched = self.present_by_seq(seq).is_some();
-                *self.mpo_status.entry((status.unwrap_or(u32::MAX), matched)).or_default() += 1;
+            DxgkEvent::MmioFlipMpo { seq, status } => {
+                if cfg!(debug_assertions) {
+                    let matched = self.present_by_seq(seq).is_some();
+                    *self.mpo_status.entry((status.unwrap_or(u32::MAX), matched)).or_default() += 1;
+                }
                 // Every flip goes out through this path on current Windows, overlay plane or not, so it
                 // says nothing about MPO: that is decided at the vsync, as PresentMon does.
-                if self.last_mpo_seqs.len() < 256 {
+                if cfg!(debug_assertions) && self.last_mpo_seqs.len() < 256 {
                     self.last_mpo_seqs.push(seq);
                 }
                 // Waiting statuses get their screen time from the vsync DPC. Anything else is on screen
@@ -840,20 +1199,9 @@ impl State {
                     self.screen_by_seq(seq, ts);
                 }
             }
-            VSYNC_DPC => {
-                let seq = (get!(parser, u64, "FlipFenceId")? >> 32) as u32;
-                self.screen_by_seq(seq, ts);
-            }
-            VSYNC_DPC_MPO | HSYNC_DPC_MPO => {
-                let raw: Vec<u8> = get!(parser, Vec<u8>, "FlipSubmitSequence")?;
-                let count = get!(parser, u32, "FlipEntryCount").map_or(usize::MAX, |c| c as usize);
-                // Several planes in use: the flips in this vsync are composed by the display hardware
-                // (MPO), PresentMon's "Hardware Composed: Independent Flip". Plane 0 is always set.
-                let planes = get!(parser, u32, "PlaneCount").map_or(0, |c| c as usize);
-                let multi = get!(parser, Vec<u8>, "PlaneAddress").is_some_and(|a| {
-                    a.chunks_exact(8).take(planes).skip(1).any(|c| u64::from_ne_bytes(c.try_into().unwrap()) != 0)
-                });
-                if cfg!(debug_assertions) && id == HSYNC_DPC_MPO {
+            DxgkEvent::VsyncDpc { seq } => self.screen_by_seq(seq, ts),
+            DxgkEvent::VsyncDpcMpo { raw, count, multi, hsync } => {
+                if cfg!(debug_assertions) && hsync {
                     self.last_hsync = format!("count {count}, raw {:02x?}", &raw[..raw.len().min(32)]);
                 }
                 for chunk in raw.chunks_exact(8).take(count) {
@@ -873,26 +1221,19 @@ impl State {
             }
 
             // GPU path
-            DEVICE_START | DEVICE_DCSTART => {
-                let adapter = get!(parser, u64, "pDxgAdapter")?;
-                let dev = get!(parser, u64, "hDevice")?;
+            DxgkEvent::DeviceStart { adapter, dev } => {
                 self.devices.insert(dev, adapter);
             }
-            DEVICE_STOP => {
-                let dev = get!(parser, u64, "hDevice")?;
+            DxgkEvent::DeviceStop { dev } => {
                 self.devices.remove(&dev);
             }
-            CONTEXT_START | CONTEXT_DCSTART => {
-                let ctx = get!(parser, u64, "hContext")?;
-                let dev = get!(parser, u64, "hDevice")?;
-                let ordinal = get!(parser, u32, "NodeOrdinal")?;
+            DxgkEvent::ContextStart { ctx, dev, ordinal, rundown } => {
                 let adapter = *self.devices.get(&dev)?;
                 // Rundown (DCStart) events come from the tracing process, not the context's owner.
-                let owner = if id == CONTEXT_DCSTART { None } else { usable_pid(pid) };
+                let owner = if rundown { None } else { usable_pid(pid) };
                 self.contexts.insert(ctx, Ctx { node: (adapter, ordinal), pid: owner, hwqueue: false });
             }
-            CONTEXT_STOP => {
-                let ctx = get!(parser, u64, "hContext")?;
+            DxgkEvent::ContextStop { ctx } => {
                 self.contexts.remove(&ctx);
                 let children: Vec<u64> = self
                     .contexts
@@ -905,36 +1246,28 @@ impl State {
                     self.drop_node(c.node, ts);
                 }
             }
-            HWQUEUE_START | HWQUEUE_DCSTART => {
-                let parent = get!(parser, u64, "hContext")?;
-                let queue = get!(parser, u64, "ParentDxgHwQueue")?;
+            DxgkEvent::HwQueueStart { parent, queue } => {
                 let owner = self.contexts.get(&parent).and_then(|c| c.pid);
                 // Each hardware queue gets its own node so its sequence ids stay in order.
                 // The node key's first half is the parent context, so stopping the parent can find it.
                 self.contexts.insert(queue, Ctx { node: (parent, queue as u32 ^ (queue >> 32) as u32), pid: owner, hwqueue: true });
             }
-            HWQUEUE_STOP => {
-                let queue = get!(parser, u64, "ParentDxgHwQueue")?;
+            DxgkEvent::HwQueueStop { queue } => {
                 if let Some(c) = self.contexts.remove(&queue) {
                     self.drop_node(c.node, ts);
                 }
             }
-            DMA_PACKET_START => {
-                let ctx = get!(parser, u64, "hContext")?;
-                let seq = get!(parser, u32, "ulQueueSubmitSequence")?;
+            DxgkEvent::DmaPacketStart { ctx, seq } => {
                 if seq != 0 && self.contexts.get(&ctx).is_some_and(|c| !c.hwqueue) {
                     self.enqueue(ctx, seq, false, ts);
                 }
             }
-            DMA_PACKET_INFO => {
-                let ctx = get!(parser, u64, "hContext")?;
-                let seq = get!(parser, u32, "ulQueueSubmitSequence")?;
-                if get!(parser, u32, "InterruptType").is_some_and(|t| t != DMA_COMPLETED) {
+            DxgkEvent::DmaPacketInfo { ctx, seq, interrupt } => {
+                if interrupt.is_some_and(|t| t != DMA_COMPLETED) {
                     return Some(());
                 }
                 self.complete(ctx, seq, ts);
             }
-            _ => {}
         }
         Some(())
     }
@@ -953,7 +1286,9 @@ impl State {
     fn pcl(&mut self, pid: u32, marker: u32, frame: u64, ts: i64) {
         self.pcl_events += 1;
         let p = self.procs.entry(pid).or_default();
-        *p.markers.entry(marker).or_default() += 1;
+        if cfg!(debug_assertions) {
+            *p.markers.entry(marker).or_default() += 1;
+        }
         if marker > INPUT_SAMPLE {
             return;
         }
@@ -965,7 +1300,9 @@ impl State {
             p.sim_starts.push_back(ts);
             trim(&mut p.sim_starts, ts);
         }
-        p.last_frame[marker as usize] = frame;
+        if cfg!(debug_assertions) {
+            p.last_frame[marker as usize] = frame;
+        }
         let f = p.frames.entry(frame).or_default();
         f.t[marker as usize] = Some(ts);
         let sim_start = f.t[SIMULATION_START as usize];
@@ -1164,6 +1501,28 @@ fn main_window(pid: u32) -> Option<(windows::Win32::Foundation::HWND, windows::W
     ctx.best.map(|(h, r, _)| (h, r))
 }
 
+/// The cached main window handle, if it is still a visible, non-minimized top-level window of `pid`.
+fn valid_main_window(pid: u32, hwnd: windows::Win32::Foundation::HWND) -> Option<(windows::Win32::Foundation::HWND, windows::Win32::Foundation::RECT)> {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible};
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() || !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return None;
+        }
+        let mut wpid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut wpid));
+        if wpid != pid {
+            return None;
+        }
+        let mut r = RECT::default();
+        if GetWindowRect(hwnd, &mut r).is_err() {
+            return None;
+        }
+        let area = (r.right - r.left).max(0) as i64 * (r.bottom - r.top).max(0) as i64;
+        (area > 0).then_some((hwnd, r))
+    }
+}
+
 /// The processes that have a visible, non-minimized top-level window, each once.
 pub fn visible_window_pids() -> Vec<u32> {
     use windows::core::BOOL;
@@ -1268,7 +1627,13 @@ pub fn overlay_area(pid: u32) -> Option<(i32, i32, i32, i32)> {
 /// The game window's handle, the overlay area and whether the game is in front, from one walk over
 /// the desktop's windows (three separate lookups walked it three times).
 pub fn game_window_info(pid: u32) -> (Option<isize>, Option<(i32, i32, i32, i32)>, bool) {
-    let main = main_window(pid);
+    game_window_info_for(pid, None)
+}
+
+/// Like `game_window_info`, using `hint` as the process's main window when it is still valid; only
+/// falls back to walking every window when that check fails.
+pub fn game_window_info_for(pid: u32, hint: Option<windows::Win32::Foundation::HWND>) -> (Option<isize>, Option<(i32, i32, i32, i32)>, bool) {
+    let main = hint.and_then(|h| valid_main_window(pid, h)).or_else(|| main_window(pid));
     (main.map(|(h, _)| h.0 as isize), main.and_then(|(h, _)| area_of(h)), window_in_front_of(pid, main))
 }
 
@@ -1491,7 +1856,7 @@ pub struct Stats {
     /// The images the process has loaded, as (lower-case file name, base, size), from the kernel's
     /// image load events; empty when that trace isn't running.
     #[serde(default)]
-    pub images: Vec<(String, u64, u64)>,
+    pub images: Arc<Vec<(String, u64, u64)>>,
 }
 
 impl Stats {
@@ -1672,36 +2037,101 @@ impl Collector {
         };
 
         let dxgk_state = state.clone();
+        let mut hot = HotCache::new();
         let dxgk = move |rec: &EventRecord, schemas: &SchemaLocator| {
-            let mut s = dxgk_state.lock().unwrap_or_else(|e| e.into_inner());
-            s.now = s.now.max(rec.raw_timestamp());
-            s.events += 1;
-            *s.dxgk_counts.entry(rec.event_id()).or_default() += 1;
-            let ok = match schemas.event_schema(rec) {
-                Ok(schema) => s.dxgk(rec, &Parser::create(rec, &schema)).is_some(),
-                Err(_) => false,
+            let id = rec.event_id();
+            let slow = || match schemas.event_schema(rec) {
+                Ok(schema) => read_dxgk(id, &Parser::create(rec, &schema)),
+                Err(_) => None,
             };
-            if !ok {
-                *s.dxgk_parse_errors.entry(rec.event_id()).or_default() += 1;
+            let ev = if id == FLIP_MPO {
+                Some(DxgkEvent::Flip { mmio: None })
+            } else if id == BLIT_CANCEL {
+                Some(DxgkEvent::BlitCancel)
+            } else if HOT_DXGK.contains(&id) {
+                let key = HotCache::key(rec, id);
+                if let Some(o) = hot.layout(rec, id) {
+                    if let Some(ev) = read_hot(rec, id, o) {
+                        let verify = hot.verify.get(&key).copied().unwrap_or(0) < 16;
+                        #[cfg(debug_assertions)]
+                        let debug_check = hot.checked.get(&key).copied().unwrap_or(0) < 1_000;
+                        #[cfg(not(debug_assertions))]
+                        let debug_check = false;
+                        if verify || debug_check {
+                            let parsed = slow();
+                            if verify {
+                                *hot.verify.entry(key).or_default() += 1;
+                                if Some(&ev) != parsed.as_ref() {
+                                    hot.layouts.insert(key, None);
+                                    log_hot_mismatch(id, rec.version());
+                                }
+                            }
+                            #[cfg(debug_assertions)]
+                            if debug_check {
+                                *hot.checked.entry(key).or_default() += 1;
+                                debug_assert_eq!(
+                                    Some(&ev),
+                                    parsed.as_ref(),
+                                    "fixed-offset DxgKrnl reader differs from Parser for id {id} v{}",
+                                    rec.version()
+                                );
+                            }
+                            if verify && Some(&ev) != parsed.as_ref() { parsed } else { Some(ev) }
+                        } else {
+                            Some(ev)
+                        }
+                    } else {
+                        slow()
+                    }
+                } else {
+                    slow()
+                }
+            } else {
+                slow()
+            };
+            let (ts, pid, tid) = (rec.raw_timestamp(), rec.process_id(), rec.thread_id());
+            let mut s = dxgk_state.lock().unwrap_or_else(|e| e.into_inner());
+            s.now = s.now.max(ts);
+            s.events += 1;
+            if cfg!(debug_assertions) {
+                *s.dxgk_counts.entry(id).or_default() += 1;
+            }
+            let ok = ev.is_some_and(|ev| s.apply_dxgk(ev, pid, tid, ts).is_some());
+            if cfg!(debug_assertions) && !ok {
+                *s.dxgk_parse_errors.entry(id).or_default() += 1;
             }
         };
 
         let win32k_state = state.clone();
         let win32k = move |rec: &EventRecord, schemas: &SchemaLocator| {
+            let ev = schemas.event_schema(rec).ok().and_then(|schema| read_win32k(rec, &Parser::create(rec, &schema)));
             let mut s = win32k_state.lock().unwrap_or_else(|e| e.into_inner());
             s.now = s.now.max(rec.raw_timestamp());
             s.events += 1;
-            if let Ok(schema) = schemas.event_schema(rec) {
-                s.win32k(rec, &Parser::create(rec, &schema));
+            if let Some(ev) = ev {
+                s.apply_win32k(ev);
             }
         };
         let dwm_state = state.clone();
         let dwm = move |rec: &EventRecord, schemas: &SchemaLocator| {
+            let id = rec.event_id();
+            let ev = if id == DWM_GET_PRESENT_HISTORY || id == DWM_SCHEDULE_PRESENT_START {
+                Some(if id == DWM_GET_PRESENT_HISTORY {
+                    DwmEvent::GetPresentHistory
+                } else {
+                    DwmEvent::SchedulePresentStart { tid: rec.thread_id() }
+                })
+            } else {
+                match schemas.event_schema(rec) {
+                    Ok(schema) => read_dwm(rec, &Parser::create(rec, &schema)),
+                    Err(_) => None,
+                }
+            };
             let mut s = dwm_state.lock().unwrap_or_else(|e| e.into_inner());
             s.now = s.now.max(rec.raw_timestamp());
             s.events += 1;
-            if let Ok(schema) = schemas.event_schema(rec) {
-                s.dwm(rec, &Parser::create(rec, &schema));
+            if let Some(ev) = ev {
+                s.apply_dwm(ev);
             }
         };
 
@@ -1777,7 +2207,9 @@ impl Collector {
     }
 
     /// Statistics for one process over the last second, or None if it has sent no frame events.
-    pub fn stats(&self, pid: u32) -> Option<Stats> {
+    /// `detail` adds the present threads and stacks, which are only needed for API and frame
+    /// generation detection (about once a second, not every tick).
+    pub fn stats(&self, pid: u32, detail: bool) -> Option<Stats> {
         let (ask_lost, clean) = {
             let mut c = self.checked.lock().unwrap_or_else(|e| e.into_inner());
             let due = |t: &mut Option<std::time::Instant>| {
@@ -1794,7 +2226,7 @@ impl Collector {
         if clean {
             s.cleanup();
         }
-        let mut st = s.stats(pid)?;
+        let mut st = s.stats(pid, detail)?;
         // While Windows is throwing events away, flip events go missing and frames look undisplayed:
         // no dropped-frame count then, rather than a wrong one.
         if lost_recently {
@@ -1822,7 +2254,7 @@ impl Collector {
 }
 
 impl State {
-    fn stats(&self, pid: u32) -> Option<Stats> {
+    fn stats(&self, pid: u32, detail: bool) -> Option<Stats> {
         let p = self.procs.get(&pid)?;
         let now = self.now;
         let from = now - WINDOW;
@@ -1865,8 +2297,17 @@ impl State {
         };
 
         let mut modes: BTreeMap<Mode, usize> = BTreeMap::new();
-        for pr in self.presents.values().filter(|pr| pr.pid == pid && pr.start >= from) {
-            *modes.entry(pr.mode).or_default() += 1;
+        let mut newest_shown: Option<i64> = None;
+        let mut undisplayed: Vec<i64> = Vec::new();
+        for pr in self.presents.values().filter(|pr| pr.pid == pid) {
+            if pr.start >= from {
+                *modes.entry(pr.mode).or_default() += 1;
+            }
+            if pr.screen.is_some() {
+                newest_shown = newest_shown.max(Some(pr.start));
+            } else if pr.start >= from {
+                undisplayed.push(pr.start);
+            }
         }
         let mut modes: Vec<(String, usize)> = modes.into_iter().map(|(m, n)| (m.name().to_string(), n)).collect();
         modes.sort_by(|a, b| b.1.cmp(&a.1));
@@ -2046,14 +2487,9 @@ impl State {
             // Frames of the last second the screen skipped, as PresentMon counts them: never displayed,
             // although a later frame of the game already was. A frame still on its way, or one whose
             // screen time is simply not known yet, is not counted. Only while frames are displayed.
-            dropped: {
-                let newest_shown = self.presents.values().filter(|x| x.pid == pid && x.screen.is_some()).map(|x| x.start).max();
-                match newest_shown {
-                    Some(newest) if !shown.is_empty() => {
-                        self.presents.values().filter(|x| x.pid == pid && x.screen.is_none() && x.start >= from && x.start < newest).count()
-                    }
-                    _ => 0,
-                }
+            dropped: match newest_shown {
+                Some(newest) if !shown.is_empty() => undisplayed.iter().filter(|&&s| s < newest).count(),
+                _ => 0,
             },
             sync_interval: p.sync.map(|s| s.0),
             allow_tearing: p.sync.is_some_and(|s| s.1),
@@ -2074,9 +2510,13 @@ impl State {
             fast,
             frame_pts,
             runtime: p.runtime.to_string(),
-            present_threads: present_threads(&p.present_tids, now),
-            present_stacks: p.present_stacks.iter().rev().filter(|(t, _)| *t > now - TICKS_PER_SEC).take(16).map(|(_, s)| s.clone()).collect(),
-            images: self.images.get(&pid).cloned().unwrap_or_default(),
+            present_threads: if detail { present_threads(&p.present_tids, now) } else { Vec::new() },
+            present_stacks: if detail {
+                p.present_stacks.iter().rev().filter(|(t, _)| *t > now - TICKS_PER_SEC).take(16).map(|(_, s)| s.clone()).collect()
+            } else {
+                Vec::new()
+            },
+            images: self.images.get(&pid).map(Arc::clone).unwrap_or_default(),
             low1_fps,
             low01_fps,
         })
@@ -2218,7 +2658,7 @@ fn start_image_trace(session: &str, state: Arc<Mutex<State>>) -> Option<KernelTr
         let file = file.rsplit(['\\', '/']).next().unwrap_or(&file).to_lowercase();
         let (base, size) = (*base as u64, *size as u64);
         let mut s = image_state.lock().unwrap_or_else(|e| e.into_inner());
-        let list = s.images.entry(pid).or_default();
+        let list = Arc::make_mut(s.images.entry(pid).or_default());
         list.retain(|&(_, b, _)| b != base);
         if op != 2 {
             list.push((file, base, size));
@@ -2286,6 +2726,10 @@ pub fn startup_log(tag: &str, step: &str) {
     if !cfg!(debug_assertions) {
         return;
     }
+    write_startup_log(tag, step);
+}
+
+fn write_startup_log(tag: &str, step: &str) {
     let t0 = *STARTED.get_or_init(std::time::Instant::now);
     let line = format!("[{tag} +{:.2} s] {step}", t0.elapsed().as_secs_f64());
     eprintln!("{line}");
@@ -2295,6 +2739,10 @@ pub fn startup_log(tag: &str, step: &str) {
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(std::env::temp_dir().join("kasumi-startup.log")) {
         let _ = writeln!(f, "{} pid {} {line}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() % 100_000), std::process::id());
     }
+}
+
+fn log_hot_mismatch(id: u16, version: u8) {
+    write_startup_log("collector", &format!("DxgKrnl fixed-offset reader disabled for id {id} v{version}: Parser mismatch"));
 }
 
 #[cfg(test)]
@@ -2336,6 +2784,56 @@ mod tests {
             Present { pid, start, seq: None, mode: Mode::Unknown, screen: None, ready: None, screen_on_queue_done: false },
         );
         s.by_thread.insert(tid, id);
+    }
+    #[test]
+    fn modes_and_dropped_come_from_one_pass_over_presents() {
+        let mut s = State::default();
+        s.now = 100 * TICKS_PER_SEC;
+        let from = s.now - WINDOW;
+        s.procs.entry(42).or_default();
+        s.procs.entry(7).or_default();
+        present(&mut s, 1, 42, 1, from - 1000);
+        s.presents.get_mut(&1).unwrap().mode = Mode::IndependentFlip;
+        present(&mut s, 2, 42, 1, from + 1000);
+        s.presents.get_mut(&2).unwrap().mode = Mode::IndependentFlip;
+        s.set_screen(2, from + 5000);
+        present(&mut s, 3, 42, 1, from + 2000);
+        s.presents.get_mut(&3).unwrap().mode = Mode::Composed;
+        present(&mut s, 5, 42, 1, from + 2500);
+        s.presents.get_mut(&5).unwrap().mode = Mode::Composed;
+        present(&mut s, 4, 42, 1, from + 3000);
+        s.presents.get_mut(&4).unwrap().mode = Mode::IndependentFlip;
+        s.set_screen(4, from + 4000);
+        present(&mut s, 6, 42, 1, from + 3500);
+        s.presents.get_mut(&6).unwrap().mode = Mode::Composed;
+        present(&mut s, 7, 7, 2, from + 1500);
+        s.presents.get_mut(&7).unwrap().mode = Mode::MpoFlip;
+        s.set_screen(7, from + 4500);
+        present(&mut s, 8, 7, 2, from + 1600);
+
+        let st = s.stats(42, false).unwrap();
+        assert_eq!(st.modes, vec![("composed by DWM".to_string(), 3), ("independent flip".to_string(), 2)]);
+        // 5 and 3 were never shown although present 4 (start 3000) already was; 6 is still in flight.
+        assert_eq!(st.dropped, 2);
+    }
+
+    #[test]
+    fn present_for_flip_index_matches_the_full_scan() {
+        let mut s = State::default();
+        s.now = 10 * TICKS_PER_SEC;
+        let old = s.new_present(42, 1, s.now - TICKS_PER_SEC / 5 - 1);
+        let recent = s.new_present(42, 2, s.now - 1000);
+        let sequenced = s.new_present(42, 3, s.now - 500);
+        s.assign_seq(sequenced, 77);
+        s.new_present(7, 4, s.now - TICKS_PER_SEC / 5 - 1);
+        s.new_present(7, 5, s.now - 100);
+        s.new_present(99, 6, s.now - 100);
+        assert_eq!(s.present_for_flip(42, 999, s.now), Some(recent), "thread miss takes the oldest recent unsequenced");
+        assert_eq!(s.present_for_flip(7, 999, s.now), Some(5));
+        assert_eq!(s.present_for_flip(42, 3, s.now), Some(recent), "a sequenced thread present falls to the index");
+        assert_eq!(s.present_for_flip(99, 999, s.now), Some(6));
+        assert_eq!(s.present_for_flip(42, 999, s.now), s.present_for_flip_scan(42, 999, s.now));
+        assert!(s.presents.contains_key(&old), "the index only filters old presents; cleanup drops them later");
     }
 
     #[test]
@@ -2421,7 +2919,7 @@ mod tests {
             runtime: String::from("DXGI"),
             present_threads: Vec::new(),
             present_stacks: Vec::new(),
-            images: Vec::new(),
+            images: Default::default(),
             low1_fps: None,
             low01_fps: None,
         }

@@ -269,9 +269,9 @@ struct Settings {
     body_h: [std::rc::Rc<std::cell::Cell<f32>>; 3],
     /// The style option the Card/Bar/Notch indicator slides from when the style changes.
     style_slide_from: usize,
-    /// Which two-way switches have been flipped since the window opened (the look, VRAM, RAM, close): only
-    /// those slide, so none plays its slide on opening.
-    switch_moved: [bool; 6],
+    /// Which two-way switches have been flipped since the window opened (the look, VRAM, RAM, close,
+    /// launch): only those slide, so none plays its slide on opening.
+    switch_moved: [bool; 7],
     /// The settings page shown beside the sidebar.
     page: Page,
     drag: Option<Drag>,
@@ -509,7 +509,7 @@ impl Settings {
             card_anim: [0; 3],
             body_h: Default::default(),
             style_slide_from,
-            switch_moved: [false; 6],
+            switch_moved: [false; 7],
             page: Page::Widgets,
             drag: None,
             screen: ScreenRect::default(),
@@ -3222,6 +3222,24 @@ impl Render for Settings {
                             None,
                             forced.then_some(1),
                         )),
+                    ))
+                    .child(setting_row(
+                        "power",
+                        th().teal,
+                        "On launch",
+                        seg(slide_switch(
+                            6,
+                            ["Window", "Tray"],
+                            self.cfg.start_in_tray as usize,
+                            self.switch_moved[6],
+                            26.0,
+                            rgb(th().line),
+                            th().text,
+                            |this, i| this.cfg.start_in_tray = i == 1,
+                            cx,
+                            None,
+                            None,
+                        )),
                     )),
             );
         let general = settings_card;
@@ -3600,7 +3618,7 @@ fn bar_group_color(g: BarGroup) -> u32 {
 
 /// The panel's sections as one list of tick rows: the Card's in its fixed order, the Bar's in the
 /// order they show, reordered by dragging.
-fn section_toggles(cfg: &Config, switch_moved: [bool; 6], cx: &mut Context<Settings>) -> Div {
+fn section_toggles(cfg: &Config, switch_moved: [bool; 7], cx: &mut Context<Settings>) -> Div {
     type Toggle = fn(&mut Config);
     if cfg.style != PanelStyle::Bar {
         // The Card's sections, in the order the panel shows them.

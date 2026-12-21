@@ -5,8 +5,7 @@
 //!
 //! Fields: name, pid, status (only when there is nothing to show), mode, mode_ok (1 if the game is not
 //! composed by DWM), fps, real, ratio, shown, p99, gpu_pct, gpu_ms, cpu_ms, limiter, verdict, lat,
-//! ft (comma-separated frame times in ms, oldest first), ft_t0 (system time in 100 ns units where the
-//! first of them starts), fg (1 while the game is in focus or still showing: at least 1/16
+//! fg (1 while the game is in focus or still showing: at least 1/16
 //! of its window not covered by other windows), mon (where the overlay goes on the game window's
 //! monitor, l,t,r,b: the whole monitor for a fullscreen or borderless game, else its work area),
 //! api, ms (average displayed frame time), low1 / low01 (1% / 0.1% low fps), ft_sd (standard
@@ -14,7 +13,8 @@
 //! simulation, render submit and present spans of a frame, ms; Reflex games only), to_screen (present
 //! start to on screen, ms), cap (the fps a limiter holds the game to, when known), and hardware fields
 //! gpu_util, gpu_temp, gpu_power, vram_used, vram_total, vram_game, cpu_pct, cpu_game, ram_used,
-//! ram_total, ram_game (GB, %, degrees C, W; sent even while waiting for a game).
+//! ram_total, ram_game (GB, %, degrees C, W; sent even while waiting for a game). The frame times,
+//! present gaps and latency series travel beside the line as typed [`Frames`] samples.
 //!
 //! Tracing runs in the overlay process on a background thread; it runs as administrator.
 
@@ -25,13 +25,63 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const SEP: char = '\u{1f}';
+const TICKS_PER_MS: f64 = 10_000.0;
+
+/// Frame samples for the overlay's graphs, sent beside each record: absolute timestamps (100 ns
+/// system-clock units) and the value at that time.
+#[derive(Default, Clone)]
+pub struct Frames {
+    pub ft: Vec<(i64, f32)>,        // displayed (or present) frame end time, frame time ms
+    pub fp: Vec<(i64, f32)>,        // present end time, present-to-present ms
+    pub fl: [Vec<(i64, f32)>; 5],   // latency series: sim, submit, scan, cpu, gpu (absolute time, ms)
+    pub reset: bool,                // game changed or status line: drop history
+}
+
+impl Frames {
+    /// Adds another tick's samples; a reset drops samples accumulated before it.
+    pub fn extend(&mut self, other: Frames) {
+        if other.reset {
+            self.ft.clear();
+            self.fp.clear();
+            self.fl.iter_mut().for_each(Vec::clear);
+            self.reset = true;
+        }
+        self.ft.extend(other.ft);
+        self.fp.extend(other.fp);
+        for (a, b) in self.fl.iter_mut().zip(other.fl) {
+            a.extend(b);
+        }
+    }
+}
+
+/// The newest timestamp sent of each frame series; only samples newer than these go out.
+struct FrameCursors {
+    game: String,
+    ft: i64,
+    fp: i64,
+    fl: [i64; 5],
+}
+
+impl Default for FrameCursors {
+    fn default() -> Self {
+        FrameCursors { game: String::new(), ft: i64::MIN, fp: i64::MIN, fl: [i64::MIN; 5] }
+    }
+}
+
+impl FrameCursors {
+    fn reset(&mut self) {
+        self.ft = i64::MIN;
+        self.fp = i64::MIN;
+        self.fl = [i64::MIN; 5];
+    }
+}
 
 /// Where frame statistics come from: event tracing in this process.
 struct Source(Collector);
 
 impl Source {
-    fn stats(&mut self, pid: u32) -> Result<Option<Stats>, String> {
-        Ok(self.0.stats(pid))
+    fn stats(&mut self, pid: u32, detail: bool) -> Result<Option<Stats>, String> {
+        Ok(self.0.stats(pid, detail))
     }
 }
 
@@ -54,7 +104,7 @@ impl Drop for HwStop {
 
 /// Starts event tracing and calls `on_line` with one record per tick until `stop` is set or `on_line`
 /// returns false. Returns an error when tracing cannot start.
-pub fn run(stop: &AtomicBool, on_line: &mut dyn FnMut(&str) -> bool) -> Result<(), String> {
+pub fn run(stop: &AtomicBool, on_line: &mut dyn FnMut(&str, Frames) -> bool) -> Result<(), String> {
     crate::collector::startup_log("collector", "process started");
     let mut source = {
         let (c, warning) = Collector::start("Kasumi")?;
@@ -106,10 +156,20 @@ pub fn run(stop: &AtomicBool, on_line: &mut dyn FnMut(&str) -> bool) -> Result<(
     // The game picked in the settings window, if any: then only it is followed. Read once a second.
     let mut pinned = String::new();
     let mut pinned_at: Option<Instant> = None;
+    let mut pinned_stamp: Option<(std::time::SystemTime, u64)> = None;
     let mut scanned_at: Option<Instant> = None;
+    // The foreground process last probed for being a game: its pid, when, and the result.
+    let mut probed: Option<(u32, Instant, bool)> = None;
+    // When detailed stats (stacks, threads, API detection) were last asked for and for which pid.
+    let mut detail_at: Option<(u32, Instant)> = None;
+    // API and frame generation as last detected for a pid.
+    let mut detected: Option<Detected> = None;
+    let mut cursors = FrameCursors::default();
     // The game's window (handle, area, whether it is in front), looked up a few times a second: each
     // lookup walks every window on the desktop.
     let mut win_info: Option<(Instant, u32, WindowInfo)> = None;
+    // The last game window handle and the last time we walked every window for it.
+    let mut win_hint: Option<(u32, Option<isize>, Instant)> = None;
     loop {
         std::thread::sleep(Duration::from_millis(33));
         if stop.load(Ordering::Relaxed) {
@@ -117,47 +177,86 @@ pub fn run(stop: &AtomicBool, on_line: &mut dyn FnMut(&str) -> bool) -> Result<(
         }
         if pinned_at.is_none_or(|t| t.elapsed() >= SCAN_INTERVAL) {
             pinned_at = Some(Instant::now());
-            pinned = crate::config::Config::load().pinned_game;
+            if let Some(cfg) = crate::config::Config::load_if_changed(&mut pinned_stamp) {
+                pinned = cfg.pinned_game;
+            }
         }
         let allowed = |pid: u32| pinned.is_empty() || process_name(pid).is_some_and(|n| n.eq_ignore_ascii_case(&pinned));
         if game.is_some_and(|(pid, _)| !allowed(pid)) {
             game = None;
+            detail_at = None;
         }
         let fg = foreground_pid();
-        if fg != game.map_or(0, |(pid, _)| pid) && allowed(fg) && is_game(fg, source.stats(fg)?.as_ref()) {
+        let fg_is_game = if fg != game.map_or(0, |(pid, _)| pid) && allowed(fg) {
+            let stale = probed.as_ref().is_none_or(|(p, t, _)| *p != fg || t.elapsed() >= SCAN_INTERVAL);
+            if stale {
+                let result = is_game(fg, source.stats(fg, false)?.as_ref());
+                probed = Some((fg, Instant::now(), result));
+                result
+            } else {
+                probed.as_ref().is_some_and(|(_, _, result)| *result)
+            }
+        } else {
+            false
+        };
+        if fg_is_game {
             game = Some((fg, Instant::now()));
+            detail_at = None;
         }
         // No game yet: also look for one that is on screen without focus (on another monitor, or
         // running when the overlay started), once a second.
         if game.is_none() && scanned_at.is_none_or(|t| t.elapsed() >= SCAN_INTERVAL) {
             scanned_at = Some(Instant::now());
             for pid in crate::collector::visible_window_pids() {
-                if pid != fg && allowed(pid) && crate::collector::window_in_front(pid) && is_unfocused_game(pid, source.stats(pid)?.as_ref()) {
+                if pid != fg && allowed(pid) && crate::collector::window_in_front(pid) && is_unfocused_game(pid, source.stats(pid, false)?.as_ref()) {
                     game = Some((pid, Instant::now()));
+                    detail_at = None;
                     break;
                 }
             }
         }
+        let mut frames = Frames::default();
         let mut line = match game {
             Some((pid, last_frames)) => {
-                let stats = source.stats(pid)?;
+                let detail = detail_at.is_none_or(|(p, t)| p != pid || t.elapsed() >= SCAN_INTERVAL);
+                let stats = source.stats(pid, detail)?;
+                if detail && stats.as_ref().is_some_and(|s| s.presented_fps > 0) {
+                    detail_at = Some((pid, Instant::now()));
+                }
                 if stats.as_ref().is_some_and(|s| s.presented_fps > 0) {
                     game = Some((pid, Instant::now()));
-                    record(pid, pid == fg, stats, &mut apis)
+                    record(pid, pid == fg, stats, &mut apis, &mut detected, detail, &mut cursors, &mut frames)
                 } else if last_frames.elapsed() > GAME_TIMEOUT {
                     game = None;
+                    detail_at = None;
+                    cursors.reset();
+                    frames.reset = true;
                     waiting()
                 } else {
-                    record(pid, pid == fg, stats, &mut apis)
+                    record(pid, pid == fg, stats, &mut apis, &mut detected, detail, &mut cursors, &mut frames)
                 }
             }
-            None => waiting(),
+            None => {
+                cursors.reset();
+                frames.reset = true;
+                waiting()
+            }
         };
         let window = game.map(|(pid, _)| {
             if win_info.as_ref().is_none_or(|(at, p, _)| *p != pid || at.elapsed() >= WINDOW_INTERVAL) {
-                let (handle, area, in_front) = crate::collector::game_window_info(pid);
+                let now = Instant::now();
+                let (hint, walk) = match win_hint {
+                    Some((p, handle, at)) if p == pid && now.duration_since(at) < Duration::from_secs(2) => {
+                        (handle.map(|h| windows::Win32::Foundation::HWND(h as *mut core::ffi::c_void)), false)
+                    }
+                    _ => (None, true),
+                };
+                let (handle, area, in_front) = crate::collector::game_window_info_for(pid, hint);
+                if walk || hint.is_none() || win_hint.is_none_or(|(p, h, _)| p != pid || h != handle) {
+                    win_hint = Some((pid, handle, now));
+                }
                 let info = WindowInfo { handle, area, in_front };
-                win_info = Some((Instant::now(), pid, info));
+                win_info = Some((now, pid, info));
             }
             win_info.as_ref().map(|w| w.2).unwrap_or_default()
         });
@@ -179,7 +278,7 @@ pub fn run(stop: &AtomicBool, on_line: &mut dyn FnMut(&str) -> bool) -> Result<(
             first_record = false;
             crate::collector::startup_log("collector", "first record sent");
         }
-        if !on_line(&line) {
+        if !on_line(&line, frames) {
             return Ok(());
         }
     }
@@ -269,16 +368,31 @@ fn fg_log(game: &str, pid: u32, kind: Option<&str>, how: &str) {
     }
 }
 
+/// API and frame generation as last detected for a game process.
+struct Detected {
+    pid: u32,
+    api: String,
+    fg_kind: Option<&'static str>,
+    how: String,
+}
+
 /// One record for the overlay (frame data of the game).
 /// `focused`: the game is the foreground window.
-fn record(pid: u32, focused: bool, stats: Option<Stats>, apis: &mut crate::hw::ApiDetector) -> String {
+fn record(pid: u32, focused: bool, stats: Option<Stats>, apis: &mut crate::hw::ApiDetector, detected: &mut Option<Detected>, detail: bool, cursors: &mut FrameCursors, frames: &mut Frames) -> String {
     let name = process_name(pid).unwrap_or_else(|| format!("pid {pid}"));
     let name = strip_exe(&name).replace(SEP, " ");
+    if cursors.game != name {
+        cursors.reset();
+        cursors.game = name.clone();
+        frames.reset = true;
+    }
     let mut r = format!("name={name}{SEP}pid={pid}");
     let mut field = |k: &str, v: String| {
         let _ = write!(r, "{SEP}{k}={v}");
     };
     let Some(st) = stats.filter(|s| s.presented_fps > 0) else {
+        cursors.reset();
+        frames.reset = true;
         field("status", "no frames yet".into());
         return r;
     };
@@ -290,20 +404,31 @@ fn record(pid: u32, focused: bool, stats: Option<Stats>, apis: &mut crate::hw::A
         m if m.starts_with("composed") => ("Composed (DWM)", false),
         _ => ("Unknown", true),
     };
-    let api = apis.api(pid, &st.runtime, &st.present_stacks, &st.images);
-    field("api", api.clone());
+    if detail {
+        let api = apis.api(pid, &st.runtime, &st.present_stacks, &st.images);
+        let (kind, how) = if st.frame_gen_ratio().is_some() {
+            let (kind, how) = apis.frame_gen(pid, &st.present_threads, &st.present_stacks);
+            (kind, how)
+        } else {
+            (None, String::new())
+        };
+        *detected = Some(Detected { pid, api, fg_kind: kind, how });
+    }
+    let cached = detected.as_ref().filter(|d| d.pid == pid);
+    let api = cached.map(|d| d.api.as_str()).unwrap_or("");
+    field("api", api.to_string());
     field("mode", mode.into());
     field("mode_ok", (ok as u8).to_string());
     field("fps", st.presented_fps.to_string());
     if let (Some(real), Some(ratio)) = (st.real_fps, st.frame_gen_ratio()) {
         field("real", real.to_string());
         field("ratio", format!("{ratio:.2}"));
-        let (kind, how) = apis.frame_gen(pid, &st.present_threads, &st.present_stacks);
+        let kind = cached.and_then(|d| d.fg_kind);
         if let Some(kind) = kind {
             field("fg_kind", kind.into());
         }
-        if ratio > 1.05 {
-            fg_log(&name, pid, kind, &format!("{how}; render API {api}"));
+        if detail && ratio > 1.05 {
+            fg_log(&name, pid, kind, &format!("{}; render API {api}", cached.map(|d| d.how.as_str()).unwrap_or("")));
         }
     }
     // Frames on screen are tracked for direct flips only. A game that DWM composes (windowed, or
@@ -372,23 +497,57 @@ fn record(pid: u32, focused: bool, stats: Option<Stats>, apis: &mut crate::hw::A
         field("input_age", format!("{a:.2}"));
     }
     field("ft_sd", format!("{:.3}", st.display_stddev_ms));
-    let ft: Vec<String> = st.frame_times_ms.iter().map(|t| format!("{t:.3}")).collect();
-    field("ft", ft.join(","));
-    field("ft_t0", st.frame_times_t0.to_string());
-    let fp: Vec<String> = st.present_gaps_ms.iter().map(|t| format!("{t:.3}")).collect();
-    field("fp", fp.join(","));
-    field("fp_t0", st.present_t0.to_string());
-    // Per-frame stage times for the latency graph: offsets from `fl_t0` in ms, then the value.
+    // The frame graph plots present-to-present times when there are any, else displayed frame times;
+    // send the chosen series with the same rounded arithmetic the old text record went through.
+    if st.present_gaps_ms.is_empty() {
+        let mut t = st.frame_times_t0 as f64;
+        for &raw in &st.frame_times_ms {
+            let ms = round3(raw);
+            t += ms as f64 * TICKS_PER_MS;
+            let end = t as i64;
+            if end > cursors.ft {
+                cursors.ft = end;
+                frames.ft.push((end, ms));
+            }
+        }
+    } else {
+        let mut t = st.present_t0 as f64;
+        for &raw in &st.present_gaps_ms {
+            let ms = round3(raw);
+            t += ms as f64 * TICKS_PER_MS;
+            let end = t as i64;
+            if end > cursors.fp {
+                cursors.fp = end;
+                frames.fp.push((end, ms));
+            }
+        }
+    }
+    // Per-frame stage times for the latency graph: absolute timestamps and the value.
     let t0 = st.frame_pts.sim.iter().chain(&st.frame_pts.submit).chain(&st.frame_pts.scanout).chain(&st.frame_pts.cpu).chain(&st.frame_pts.gpu).map(|p| p.0).min().unwrap_or(0);
-    field("fl_t0", t0.to_string());
-    for (key, pts) in [("fl_sim", &st.frame_pts.sim), ("fl_submit", &st.frame_pts.submit), ("fl_scan", &st.frame_pts.scanout), ("fl_cpu", &st.frame_pts.cpu), ("fl_gpu", &st.frame_pts.gpu)] {
-        if key == "fl_scan" && !focused {
+    for (i, pts) in [&st.frame_pts.sim, &st.frame_pts.submit, &st.frame_pts.scanout, &st.frame_pts.cpu, &st.frame_pts.gpu].into_iter().enumerate() {
+        if i == 2 && !focused {
             continue;
         }
-        let v: Vec<String> = pts.iter().map(|&(t, ms)| format!("{:.1}:{ms:.3}", (t - t0) as f64 / 10_000.0)).collect();
-        field(key, v.join(","));
+        for &(t, ms) in pts {
+            let dt = round1((t - t0) as f64 / TICKS_PER_MS);
+            let abs = t0 + (dt * TICKS_PER_MS) as i64;
+            let ms = round3(ms);
+            if abs > cursors.fl[i] {
+                cursors.fl[i] = abs;
+                frames.fl[i].push((abs, ms));
+            }
+        }
     }
     r
+}
+
+/// Rounds like the old text record's `{:.3}` / `{:.1}` formatting, so timestamps stay the same.
+fn round3(v: f64) -> f32 {
+    ((v * 1000.0).round() / 1000.0) as f32
+}
+
+fn round1(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
 }
 
 const HW_INTERVAL: Duration = Duration::from_millis(500);

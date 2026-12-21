@@ -39,7 +39,7 @@ pub fn run(load_gfx_first: bool) {
             String::new()
         };
 
-        let Some(st) = collector.stats(pid) else {
+        let Some(st) = collector.stats(pid, true) else {
             println!("{debug}{name}: no frame events (not presenting)");
             continue;
         };

@@ -435,6 +435,9 @@ pub struct Config {
     pub close_quits: bool,
     /// Whether Kasumi asks GitHub once a day if a newer release exists. It only shows a notice.
     pub check_updates: bool,
+    /// Whether Kasumi starts in the tray without opening the settings window.
+    #[serde(default = "t")]
+    pub start_in_tray: bool,
     /// The game the overlay follows, by file name ("Client-Win64-Shipping.exe"), or "" to follow
     /// whichever game is in front.
     pub pinned_game: String,
@@ -477,6 +480,7 @@ impl Default for Config {
             compact: false,
             close_quits: false,
             check_updates: false,
+            start_in_tray: true,
             theme: String::new(),
             pinned_game: String::new(),
         }
@@ -686,6 +690,29 @@ impl Config {
         Self::load_from(&Self::path())
     }
 
+    /// Loads the config only when the file's modification time or size changed since `stamp`.
+    /// A missing file reads as the defaults once, then waits until the file appears.
+    pub fn load_if_changed(stamp: &mut Option<(std::time::SystemTime, u64)>) -> Option<Config> {
+        const MISSING: Option<(std::time::SystemTime, u64)> = Some((std::time::SystemTime::UNIX_EPOCH, u64::MAX));
+        match std::fs::metadata(Self::path()) {
+            Ok(m) => {
+                let sig = (m.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH), m.len());
+                if *stamp == Some(sig) {
+                    return None;
+                }
+                *stamp = Some(sig);
+                Some(Self::load())
+            }
+            Err(_) => {
+                if *stamp == MISSING {
+                    return None;
+                }
+                *stamp = MISSING;
+                Some(Config::default())
+            }
+        }
+    }
+
     pub fn load_from(path: &Path) -> Self {
         let mut c: Config = std::fs::read_to_string(path)
             .ok()
@@ -885,6 +912,7 @@ mod tests {
         assert!(c.pacing.shown);
         assert_eq!(c.pacing.pos_x, 1.0, "clamped");
         assert!(!c.latency.shown);
+        assert!(c.start_in_tray, "files from before the tray option start in the tray");
         c.save_to(&path).unwrap();
         assert_eq!(Config::load_from(&path), c);
         let _ = std::fs::remove_file(&path);
