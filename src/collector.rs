@@ -70,6 +70,7 @@ type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
 
 const DXGI: &str = "ca11c036-0102-4a2d-a6ad-f03cfed5d3c9"; // Microsoft-Windows-DXGI
 const D3D9: &str = "783aca0a-790e-4d7f-8451-aa850511c6b9"; // Microsoft-Windows-D3D9
+const NVDD: &str = "ae4f8626-8265-40d1-a70b-11b64240e8e9"; // NVIDIA display driver
 const PCL: &str = "0d216f06-82a6-4d49-bc4f-8f38ae56efab"; // PCLStatsTraceLoggingProvider (NVIDIA Reflex)
 const DXGK: &str = "802ec45a-1e99-4b83-9920-87c98277ba9d"; // Microsoft-Windows-DxgKrnl
 const WIN32K: &str = "8c416c79-d49b-4f01-a467-e56d3aa8234c"; // Microsoft-Windows-Win32k
@@ -98,7 +99,13 @@ const DWM_KEYWORDS: u64 = 0x8000_0000_0000_0081;
 
 const DXGI_PRESENT_START: u16 = 42;
 const DXGI_PRESENT_STOP: u16 = 43;
+const DXGI_PRESENT_TEST: u32 = 0x1;
 const DXGI_PRESENT_ALLOW_TEARING: u32 = 0x200;
+/// What Present returns when nobody can see the frame: the window is covered or minimised, the desktop
+/// is locked, or the display mode is changing (DXGI_STATUS_*, and Direct3D 9's S_PRESENT_OCCLUDED).
+const PRESENT_UNSEEN: &[u32] = &[0x087A_0001, 0x087A_0005, 0x087A_0008, 0x0876_0878];
+/// NVIDIA display driver: a flip was handed over, with the time the driver means to show it.
+const NV_FLIP_REQUEST: u16 = 1;
 const DXGI_PRESENT_MPO_START: u16 = 55;
 const DXGI_PRESENT_MPO_STOP: u16 = 56;
 const D3D9_PRESENT_START: u16 = 1;
@@ -147,6 +154,7 @@ const PACKET_SOFTWARE: u32 = 7;
 const FLIP_IMMEDIATE: u32 = 2;
 // FlipEntryStatus values that mean "not on screen yet"
 const FLIP_WAIT_VSYNC: u32 = 5;
+const FLIP_WAIT_HSYNC: u32 = 15; // a tearing flip: on screen from the next scanline
 const FLIP_WAIT_PASSIVE: u32 = 13;
 const FLIP_WAIT_POST: u32 = 14;
 const MODEL_REDIRECTED_GDI: u32 = 1;
@@ -163,7 +171,8 @@ const RENDERSUBMIT_START: u32 = 2;
 const RENDERSUBMIT_END: u32 = 3;
 const PRESENT_START: u32 = 4;
 const PRESENT_END: u32 = 5;
-const INPUT_SAMPLE: u32 = 6;
+const PC_LATENCY_PING: u32 = 8;
+const OUT_OF_BAND_PRESENT_START: u32 = 11;
 
 const TICKS_PER_SEC: i64 = 10_000_000; // event timestamps are in 100 ns units
 const TICKS_PER_MS: f64 = 10_000.0;
@@ -210,24 +219,101 @@ struct Present {
     ready: Option<i64>, // when the GPU finished the present's packet
     screen_on_queue_done: bool, // legacy flip without a separate flip event: displayed when the packet completes
     runtime_present: bool, // started by a DXGI/D3D9 Present call, not synthesized from a kernel flip
+    chain: u64, // the swap chain presented (0: a kernel flip)
+    unseen: bool, // Present said nobody can see the frame, so never reaching the screen is no drop
+    pcl_frame: Option<u64>, // the Reflex frame shown by this present; none for generated frames
+    gpu_done: bool, // the frame's GPU work has been added up (see `finish_gpu_frame`)
+    // For the frame log:
+    stop: Option<i64>, // when the Present call returned
+    cpu_busy: Option<f64>,
+    gpu_busy: Option<f64>,
+    flip_delay: i64, // how long the NVIDIA driver holds the flip back
+    pc_latency: Option<f64>,
+    anim: Option<f64>,
+}
+
+impl Present {
+    fn new(pid: u32, chain: u64, start: i64, runtime_present: bool) -> Present {
+        Present {
+            pid,
+            start,
+            seq: None,
+            mode: Mode::Unknown,
+            screen: None,
+            ready: None,
+            screen_on_queue_done: false,
+            runtime_present,
+            chain,
+            unseen: false,
+            pcl_frame: None,
+            gpu_done: false,
+            stop: None,
+            cpu_busy: None,
+            gpu_busy: None,
+            flip_delay: 0,
+            pc_latency: None,
+            anim: None,
+        }
+    }
+}
+
+/// The frames of one swap chain. A process can have several (a launcher or a video in its own window);
+/// mixing them would count their frames together and measure from one's present to the other's.
+#[derive(Default)]
+struct Chain {
+    presents: VecDeque<i64>,         // present timestamps
+    displayed: VecDeque<i64>,        // screen times
+    to_screen: VecDeque<(i64, f64)>, // (screen time, present start -> screen ms)
+    present_to_gpu: VecDeque<(i64, f64)>, // (GPU ready time, present start -> GPU work complete ms)
+    gpu_frames: VecDeque<(i64, f64)>, // (time the frame's GPU work was done, its GPU busy ms)
+    // CPU busy without Reflex, as PresentMon measures it: the time from one present call returning
+    // to the next present call starting.
+    cpu_busy: VecDeque<(i64, f64)>, // (present start, ms)
+    last_present_stop: Option<i64>,
+    stops: VecDeque<i64>,            // present-call return timestamps (the CPU start of the next frame)
+    anim: VecDeque<(i64, f64)>,      // (screen time, animation error ms) between displayed real frames
+    last_anim: Option<(i64, i64)>,   // (screen time, simulation time) of the last displayed real frame
+    sync: Option<(u32, bool)>,       // SyncInterval and allow-tearing flag of the latest DXGI present
+}
+
+impl Chain {
+    /// Presents in the second before `now`.
+    fn recent(&self, now: i64) -> usize {
+        self.presents.iter().rev().take_while(|&&t| t > now - TICKS_PER_SEC).count()
+    }
+}
+
+/// A Present call that has not returned yet.
+struct OpenCall {
+    id: u64,
+    /// When the swap chain's previous call returned, put back if this one fails.
+    prev_stop: Option<i64>,
 }
 
 /// One Reflex frame's markers.
 #[derive(Default)]
 struct PclFrame {
-    t: [Option<i64>; 7],
+    t: [Option<i64>; 6],
 }
 
 #[derive(Default)]
 struct Proc {
-    presents: VecDeque<i64>,         // present timestamps
+    chains: FastMap<u64, Chain>,
+    main: u64, // the swap chain that presents most: the one the figures are about
     sim_starts: VecDeque<i64>,       // Reflex simulation-start timestamps (one per real frame)
     frames: BTreeMap<u64, PclFrame>, // open Reflex frames by frame id
     latency: VecDeque<(i64, f64)>,   // (timestamp, simulation start -> present start ms): pipeline depth
-    displayed: VecDeque<i64>,        // screen times
-    to_screen: VecDeque<(i64, f64)>, // (screen time, present start -> screen ms)
-    present_to_gpu: VecDeque<(i64, f64)>, // (GPU ready time, present start -> GPU work complete ms)
+    // PC latency as NVIDIA and PresentMon define it: input -> simulation start -> on screen.
+    last_input: Option<i64>,         // the latest input the Reflex SDK reported, not yet taken by a frame
+    pings: VecDeque<(u64, i64)>,     // (Reflex frame that took an input, the input's time), not yet on screen
+    input_to_sim: Option<f64>,       // input -> simulation start ms, averaged (inputs come a few a second)
+    pc_latency: VecDeque<(i64, f64)>, // (screen time, ms)
+    pcl_pending: Option<u64>,        // Reflex frame whose present marker came, for the next present
+    pcl_out_of_band: bool,           // the game marks the presents of frame generation's own thread
+    pcl_linked: bool,                // presents of this game can be told from their Reflex frame
     gpu_busy: VecDeque<(i64, i64)>,  // (end, duration) of busy intervals
+    gpu_frame: i64,                  // GPU busy time since the last frame's GPU work was done
+    gpu_frame_from: i64,             // where the running work starts counting for this frame
     gpu_running: u32,
     gpu_run_start: i64,
     gpu_last_event: i64, // when a GPU packet last started or stopped, to spot a lost stop event
@@ -236,17 +322,15 @@ struct Proc {
     markers: BTreeMap<u32, u64>, // Reflex marker counts by type (diagnostics)
     last_frame: [u64; 6],        // latest FrameID seen per marker 0-5 (diagnostics)
     spans: [VecDeque<(i64, f64)>; 3], // (end timestamp, ms) of simulation, render submit and present spans
-    input_age: VecDeque<(i64, f64)>, // (present start, input sample -> present start ms)
-    // CPU busy without Reflex, as PresentMon measures it: the time from one present call returning
-    // to the next present call starting.
-    cpu_busy: VecDeque<(i64, f64)>, // (present start, ms)
     present_tids: VecDeque<(i64, u32)>, // (present start, thread) of runtime presents
     present_stacks: VecDeque<(i64, Vec<u64>)>, // (present start, user-mode return addresses), newest last
-    last_present_stop: Option<i64>,
-    stops: VecDeque<i64>,            // present-call return timestamps (the CPU start of the next frame)
-    anim: VecDeque<(i64, f64)>,      // (screen time, animation error ms) between displayed real frames
-    last_anim: Option<(i64, i64)>,   // (screen time, simulation time) of the last displayed real frame
-    sync: Option<(u32, bool)>,       // SyncInterval and allow-tearing flag of the latest DXGI present
+}
+
+/// Flips the NVIDIA display driver announced (see `State::nv_flip_request`).
+#[derive(Default)]
+struct NvFlips {
+    last_flip: FastMap<u32, (u64, i64)>, // display head -> its last flip's number and time on screen
+    pending: FastMap<u32, i64>,   // thread -> delay of the flip it is about to make
 }
 
 struct Ctx {
@@ -278,6 +362,8 @@ struct State {
     /// Per process, the presents without a submit sequence yet, oldest first.
     unsequenced: FastMap<u32, VecDeque<u64>>,
     by_thread: FastMap<u32, u64>,
+    open_calls: FastMap<u32, OpenCall>, // by thread
+    nv: NvFlips,
     by_seq: FastMap<u32, Vec<u64>>,
     // GPU path
     devices: FastMap<u64, u64>, // hDevice -> adapter
@@ -289,7 +375,6 @@ struct State {
     mpo_status: BTreeMap<(u32, bool), u64>, // (FlipEntryStatusAfterFlip, matched a present) -> count
     mmio_flags: BTreeMap<(u32, bool), u64>, // (MMIOFlip Flags, matched a present) -> count
     last_mpo_seqs: Vec<u32>,                // recent MPO flip submit sequences (diagnostics)
-    last_hsync: String,                     // last HSync DPC FlipSubmitSequence bytes (diagnostics)
     // DWM composition path (see `Mode::Composed`), following PresentMon. All keyed by present id.
     win32k_tokens: HashMap<(u64, u64, u64), u64>, // (surface luid, present count, bind id) -> present
     pending_states: HashMap<(u64, u64, u64), Vec<(u32, i64, bool)>>, // token states that came before their surface event
@@ -361,7 +446,7 @@ enum DxgkEvent {
     IndependentFlip { seq: u32 },
     MmioFlipMpo { seq: u32, status: Option<u32> },
     VsyncDpc { seq: u32 },
-    VsyncDpcMpo { raw: Vec<u8>, count: usize, multi: bool, hsync: bool },
+    SyncDpcMpo { seqs: Vec<u32>, multi: bool },
     DeviceStart { adapter: u64, dev: u64 },
     DeviceStop { dev: u64 },
     ContextStart { ctx: u64, dev: u64, ordinal: u32, rundown: bool },
@@ -370,6 +455,25 @@ enum DxgkEvent {
     HwQueueStop { queue: u64 },
     DmaPacketStart { ctx: u64, seq: u32 },
     DmaPacketInfo { ctx: u64, seq: u32, interrupt: Option<u32> },
+}
+
+/// The vsync (or hsync) of a display with several planes: the submit sequences of the flips now on
+/// screen, and whether more than one plane is in use. Read from the bytes, as every version starts the
+/// same: adapter, plane count, an address per plane, source, frame number, flip count, the flips.
+fn read_sync_dpc(data: &[u8], pointer: usize) -> Option<DxgkEvent> {
+    let u32_at = |o: usize| Some(u32::from_ne_bytes(data.get(o..o + 4)?.try_into().ok()?));
+    let u64s_at = |o: usize, n: usize| -> Option<Vec<u64>> {
+        let bytes = data.get(o..o.checked_add(n.checked_mul(8)?)?)?;
+        Some(bytes.as_chunks::<8>().0.iter().map(|c| u64::from_ne_bytes(*c)).collect())
+    };
+    let planes = u32_at(pointer)? as usize;
+    let addresses = u64s_at(pointer + 4, planes)?;
+    let count_at = pointer + 4 + planes * 8 + 8;
+    let flips = u64s_at(count_at + 4, u32_at(count_at)? as usize)?;
+    Some(DxgkEvent::SyncDpcMpo {
+        seqs: flips.into_iter().map(|v| (v >> 32) as u32).filter(|&seq| seq != 0).collect(),
+        multi: addresses.iter().filter(|&&a| a != 0).count() > 1,
+    })
 }
 
 fn read_dxgk(id: u16, parser: &Parser) -> Option<DxgkEvent> {
@@ -413,15 +517,6 @@ fn read_dxgk(id: u16, parser: &Parser) -> Option<DxgkEvent> {
             DxgkEvent::MmioFlipMpo { seq, status }
         }
         VSYNC_DPC => DxgkEvent::VsyncDpc { seq: (get!(parser, u64, "FlipFenceId")? >> 32) as u32 },
-        VSYNC_DPC_MPO | HSYNC_DPC_MPO => {
-            let raw: Vec<u8> = get!(parser, Vec<u8>, "FlipSubmitSequence")?;
-            let count = get!(parser, u32, "FlipEntryCount").map_or(usize::MAX, |c| c as usize);
-            let planes = get!(parser, u32, "PlaneCount").map_or(0, |c| c as usize);
-            let multi = get!(parser, Vec<u8>, "PlaneAddress").is_some_and(|a| {
-                a.as_chunks::<8>().0.iter().take(planes).skip(1).any(|c| u64::from_ne_bytes(*c) != 0)
-            });
-            DxgkEvent::VsyncDpcMpo { raw, count, multi, hsync: id == HSYNC_DPC_MPO }
-        }
         DEVICE_START | DEVICE_DCSTART => {
             let adapter = get!(parser, u64, "pDxgAdapter")?;
             let dev = get!(parser, u64, "hDevice")?;
@@ -534,6 +629,11 @@ fn event_record_raw(rec: &EventRecord) -> *const windows::Win32::System::Diagnos
     rec as *const EventRecord as *const _
 }
 
+/// The size of a pointer in the event: a 32-bit game's events have short ones.
+fn pointer_size(rec: &EventRecord) -> usize {
+    if rec.event_flags() & 0x20 != 0 { 4 } else { 8 }
+}
+
 unsafe fn event_user_data(rec: &EventRecord) -> &[u8] {
     let raw = event_record_raw(rec);
     unsafe {
@@ -604,7 +704,7 @@ unsafe fn schema_hot_offsets(rec: &EventRecord, id: u16) -> Option<HotOffsets> {
     };
     // PROPERTY_STRUCT, PARAM_LENGTH, PARAM_COUNT, HAS_CUSTOM_SCHEMA: layout not fixed without TDH.
     const VARIABLE_FLAGS: u32 = 0x1 | 0x2 | 0x4 | 0x80;
-    let pointer = if rec.event_flags() & 0x20 != 0 { 4 } else { 8 };
+    let pointer = pointer_size(rec);
     let mut off = 0usize;
     let (mut ctx, mut seq, mut packet, mut present) = (None, None, None, None);
     for i in 0..count {
@@ -690,46 +790,79 @@ fn read_dwm(rec: &EventRecord, parser: &Parser) -> Option<DwmEvent> {
 }
 
 impl State {
-    /// A present call seen by the DXGI or D3D9 runtime (after `new_present`). Measures the CPU busy
-    /// time since the previous present call returned.
     /// Notes an event's arrival.
     fn arrived(&mut self, ts: i64) {
         self.now = self.now.max(ts);
         self.events += 1;
     }
 
-    fn runtime_present(&mut self, pid: u32, ts: i64, runtime: &'static str) {
+    /// A Present call of the DXGI or D3D9 runtime started. Measures the CPU busy time since the swap
+    /// chain's previous call returned.
+    fn runtime_present(&mut self, pid: u32, tid: u32, chain: u64, ts: i64, runtime: &'static str) -> u64 {
+        let id = self.new_present(pid, tid, chain, ts, true);
         let p = self.procs.entry(pid).or_default();
         p.last_runtime_present = ts;
         p.runtime = runtime;
+        let c = p.chains.entry(chain).or_default();
+        let prev_stop = c.last_present_stop.take();
         // A stop more than a second ago is from before a pause (loading, alt-tab): no frame in between.
-        if let Some(stop) = p.last_present_stop.take().filter(|&s| ts >= s && ts - s < TICKS_PER_SEC) {
-            p.cpu_busy.push_back((ts, (ts - stop) as f64 / TICKS_PER_MS));
-            trim_pairs(&mut p.cpu_busy, ts);
+        if let Some(stop) = prev_stop.filter(|&s| ts >= s && ts - s < TICKS_PER_SEC) {
+            let ms = (ts - stop) as f64 / TICKS_PER_MS;
+            c.cpu_busy.push_back((ts, ms));
+            trim_pairs(&mut c.cpu_busy, ts);
+            self.presents.get_mut(&id).unwrap().cpu_busy = Some(ms);
+        }
+        self.open_calls.insert(tid, OpenCall { id, prev_stop });
+        id
+    }
+
+    /// The Present call open on this thread returned `result`.
+    fn present_returned(&mut self, tid: u32, ts: i64, result: u32) {
+        let Some(call) = self.open_calls.remove(&tid) else { return };
+        let Some(pres) = self.presents.get_mut(&call.id) else { return };
+        let (pid, chain, start) = (pres.pid, pres.chain, pres.start);
+        pres.stop = Some(ts);
+        pres.unseen = PRESENT_UNSEEN.contains(&result);
+        let p = self.procs.entry(pid).or_default();
+        let c = p.chains.entry(chain).or_default();
+        if result & 0x8000_0000 == 0 {
+            c.last_present_stop = Some(ts);
+            c.stops.push_back(ts);
+            trim(&mut c.stops, ts);
+            return;
+        }
+        // The call failed: there was no frame, and the CPU is still on the one before.
+        c.last_present_stop = call.prev_stop;
+        c.presents.retain(|&t| t != start);
+        c.cpu_busy.retain(|&(t, _)| t != start);
+        let frame = pres.pcl_frame;
+        p.pcl_pending = p.pcl_pending.or(frame);
+        self.presents.remove(&call.id);
+        if self.by_thread.get(&tid) == Some(&call.id) {
+            self.by_thread.remove(&tid);
         }
     }
 
-    fn new_present(&mut self, pid: u32, tid: u32, ts: i64, runtime_present: bool) -> u64 {
+    fn new_present(&mut self, pid: u32, tid: u32, chain: u64, ts: i64, runtime_present: bool) -> u64 {
         self.next_id += 1;
         let id = self.next_id;
-        self.presents.insert(
-            id,
-            Present {
-                pid,
-                start: ts,
-                seq: None,
-                mode: Mode::Unknown,
-                screen: None,
-                ready: None,
-                screen_on_queue_done: false,
-                runtime_present,
-            },
-        );
+        let mut present = Present::new(pid, chain, ts, runtime_present);
         self.unsequenced.entry(pid).or_default().push_back(id);
         self.by_thread.insert(tid, id);
         let p = self.procs.entry(pid).or_default();
-        p.presents.push_back(ts);
-        trim(&mut p.presents, ts);
+        present.pcl_frame = p.pcl_pending.take();
+        p.pcl_linked |= present.pcl_frame.is_some();
+        self.presents.insert(id, present);
+        let c = p.chains.entry(chain).or_default();
+        c.presents.push_back(ts);
+        trim(&mut c.presents, ts);
+        // Another swap chain takes over only when it clearly presents more, so two alike don't alternate.
+        if chain != p.main {
+            let count = c.recent(ts);
+            if count * 4 > p.chains.get(&p.main).map_or(0, |m| m.recent(ts)) * 5 {
+                p.main = chain;
+            }
+        }
         id
     }
 
@@ -795,42 +928,87 @@ impl State {
             .copied()
     }
 
+    /// The latest present with this submit sequence, on screen already or not.
+    fn shown_by_seq(&self, seq: u32) -> Option<u64> {
+        self.by_seq.get(&seq)?.iter().copied().filter(|id| self.presents.contains_key(id)).max_by_key(|id| self.presents[id].start)
+    }
+
+    /// The NVIDIA driver announced its flip number `flip` on a display, to show at `at`. Follows PresentMon:
+    /// the delay goes to the next flip of the same thread that does not wait for vsync. With frame
+    /// generation the driver is handed several flips at once and spaces them out this way.
+    fn nv_flip_request(&mut self, tid: u32, head: u32, flip: u64, at: i64, ts: i64) {
+        let (last, shown) = self.nv.last_flip.get(&head).copied().unwrap_or((u64::MAX, 0));
+        if flip == last {
+            return;
+        }
+        // Flips of one display can't overtake each other. A flip long due is not what this one waits for.
+        let at = at.max(if shown - ts < TICKS_PER_SEC { shown } else { 0 }).max(ts);
+        self.nv.last_flip.insert(head, (flip, at));
+        self.nv.pending.insert(tid, at - ts);
+    }
+
+    /// The delay the NVIDIA driver announced for the flip this thread is making.
+    fn take_flip_delay(&mut self, tid: u32) -> i64 {
+        let Some(delay) = self.nv.pending.get(&tid).copied() else { return 0 };
+        self.nv.pending.clear();
+        delay
+    }
+
     fn set_screen(&mut self, id: u64, ts: i64) {
         let Some(p) = self.presents.get_mut(&id) else { return };
         if p.screen.is_some() {
             return;
         }
         p.screen = Some(ts);
-        let (pid, start) = (p.pid, p.start);
+        let (pid, start, chain, frame) = (p.pid, p.start, p.chain, p.pcl_frame);
         let proc_ = self.procs.entry(pid).or_default();
+        let c = proc_.chains.entry(chain).or_default();
+        // The simulation start of the frame on screen: the Reflex frame its present was marked with (a
+        // generated frame has none). Games whose presents can't be told apart that way: the latest one.
+        let sim_of = |f: u64| proc_.frames.get(&f).and_then(|f| f.t[SIMULATION_START as usize]);
+        let sim = if proc_.pcl_linked {
+            frame.and_then(sim_of)
+        } else {
+            let before = |q: &VecDeque<i64>| q.iter().copied().filter(|&t| t <= start).max();
+            before(&proc_.sim_starts).or_else(|| before(&c.stops))
+        };
+        // PC latency. An input whose frame was never shown waits for the next frame that is.
+        if let (Some(frame), Some(sim)) = (frame, sim) {
+            let mut input = None;
+            while proc_.pings.front().is_some_and(|&(f, _)| f <= frame) {
+                input = proc_.pings.pop_front().map(|(_, t)| t);
+            }
+            if let Some(ms) = input.filter(|&t| t <= sim).map(|t| (sim - t) as f64 / TICKS_PER_MS) {
+                proc_.input_to_sim = Some(proc_.input_to_sim.map_or(ms, |avg| avg + (ms - avg) * 0.1));
+            }
+            if let Some(wait) = proc_.input_to_sim {
+                let ms = wait + (ts - sim) as f64 / TICKS_PER_MS;
+                p.pc_latency = Some(ms);
+                proc_.pc_latency.push_back((ts, ms));
+                trim_pairs(&mut proc_.pc_latency, ts);
+            }
+        }
         // Animation error (PresentMon's): between consecutive displayed real frames, the screen time
-        // delta minus the simulation time delta. The simulation time is the Reflex simulation start of the
-        // frame, else the CPU start (the previous present call returning). A repeated simulation time is a
-        // generated frame: skipped.
-        let sim = proc_
-            .sim_starts
-            .iter()
-            .copied()
-            .filter(|&t| t <= start)
-            .max()
-            .or_else(|| proc_.stops.iter().copied().filter(|&t| t <= start).max());
+        // delta minus the simulation time delta. Without Reflex the simulation time is the CPU start (the
+        // previous present call returning). A repeated simulation time is a generated frame: skipped.
         if let Some(sim) = sim {
-            match proc_.last_anim {
+            match c.last_anim {
                 Some((_, prev_sim)) if sim == prev_sim => {}
                 Some((prev_screen, prev_sim)) if ts > prev_screen && sim > prev_sim => {
                     let err = ((ts - prev_screen) - (sim - prev_sim)) as f64 / TICKS_PER_MS;
-                    proc_.anim.push_back((ts, err));
-                    trim_pairs(&mut proc_.anim, ts);
-                    proc_.last_anim = Some((ts, sim));
+                    p.anim = Some(err);
+                    c.anim.push_back((ts, err));
+                    trim_pairs(&mut c.anim, ts);
+                    c.last_anim = Some((ts, sim));
                 }
-                _ => proc_.last_anim = Some((ts, sim)),
+                _ => c.last_anim = Some((ts, sim)),
             }
         }
-        proc_.displayed.push_back(ts);
-        trim(&mut proc_.displayed, ts);
+        c.displayed.push_back(ts);
+        trim(&mut c.displayed, ts);
         if ts >= start {
-            proc_.to_screen.push_back((ts, (ts - start) as f64 / TICKS_PER_MS));
-            trim_pairs(&mut proc_.to_screen, ts);
+            c.to_screen.push_back((ts, (ts - start) as f64 / TICKS_PER_MS));
+            trim_pairs(&mut c.to_screen, ts);
         }
         // Presents that DWM composed into this one are on screen at the same time.
         for dep in self.dependents.remove(&id).unwrap_or_default() {
@@ -984,18 +1162,18 @@ impl State {
         else {
             return;
         };
-        let Some((pid, start, runtime_present)) = self.presents.get_mut(&id).map(|p| {
+        let Some((pid, chain, start, runtime_present)) = self.presents.get_mut(&id).map(|p| {
             p.ready = Some(ts);
-            (p.pid, p.start, p.runtime_present)
+            (p.pid, p.chain, p.start, p.runtime_present)
         }) else {
             return;
         };
         // PresentMon's Ms Render Present Latency: Present() call to GPU work complete. Kernel
         // presents (Vulkan/OpenGL) have no Present() call time to measure from.
         if runtime_present && ts >= start {
-            let p = self.procs.entry(pid).or_default();
-            p.present_to_gpu.push_back((ts, (ts - start) as f64 / TICKS_PER_MS));
-            trim_pairs(&mut p.present_to_gpu, ts);
+            let c = self.procs.entry(pid).or_default().chains.entry(chain).or_default();
+            c.present_to_gpu.push_back((ts, (ts - start) as f64 / TICKS_PER_MS));
+            trim_pairs(&mut c.present_to_gpu, ts);
         }
     }
 
@@ -1032,7 +1210,9 @@ impl State {
         // A GPU packet whose stop event was lost would count as busy forever. Packets that are
         // really running keep producing start and stop events, so a long silence means it is stuck.
         let now = self.now;
+        self.open_calls.retain(|_, call| presents.contains_key(&call.id));
         for p in self.procs.values_mut() {
+            p.chains.retain(|_, c| c.presents.back().is_some_and(|&t| t >= cutoff));
             if p.gpu_running > 0 && now - p.gpu_last_event > 2 * TICKS_PER_SEC {
                 p.gpu_running = 0;
             }
@@ -1048,6 +1228,7 @@ impl State {
         p.gpu_running += 1;
         if p.gpu_running == 1 {
             p.gpu_run_start = ts;
+            p.gpu_frame_from = ts;
         }
     }
 
@@ -1060,8 +1241,30 @@ impl State {
         p.gpu_last_event = ts;
         p.gpu_running -= 1;
         if p.gpu_running == 0 && ts > p.gpu_run_start {
+            p.gpu_frame += (ts - p.gpu_frame_from).max(0);
             p.gpu_busy.push_back((ts, ts - p.gpu_run_start));
             trim_pairs(&mut p.gpu_busy, ts);
+        }
+    }
+
+    /// The GPU is done with this present's frame: the process's GPU time since the last frame was done
+    /// is this frame's. Work still running is split here, as PresentMon does. Several events can say so,
+    /// the first counts.
+    fn finish_gpu_frame(&mut self, id: u64, ts: i64) {
+        let Some(pres) = self.presents.get_mut(&id).filter(|p| !p.gpu_done) else { return };
+        pres.gpu_done = true;
+        let Some(p) = self.procs.get_mut(&pres.pid) else { return };
+        let mut busy = std::mem::take(&mut p.gpu_frame);
+        if p.gpu_running > 0 {
+            busy += (ts - p.gpu_frame_from).max(0);
+            p.gpu_frame_from = ts;
+        }
+        if busy > 0 {
+            let ms = busy as f64 / TICKS_PER_MS;
+            pres.gpu_busy = Some(ms);
+            let c = p.chains.entry(pres.chain).or_default();
+            c.gpu_frames.push_back((ts, ms));
+            trim_pairs(&mut c.gpu_frames, ts);
         }
     }
 
@@ -1129,7 +1332,7 @@ impl State {
                     Some(p) => p,
                     // No runtime present (Vulkan, OpenGL): the flip itself is the present.
                     None if self.procs.get(&pid).is_none_or(|p| ts - p.last_runtime_present > TICKS_PER_SEC) => {
-                        let id = self.new_present(pid, tid, ts, false);
+                        let id = self.new_present(pid, tid, 0, ts, false);
                         self.procs.get_mut(&pid).unwrap().runtime = "kernel";
                         id
                     }
@@ -1194,6 +1397,9 @@ impl State {
                 if self.contexts.get(&ctx).is_some_and(|c| c.hwqueue) {
                     self.complete(ctx, seq, ts);
                 }
+                if let Some(pres) = self.shown_by_seq(seq) {
+                    self.finish_gpu_frame(pres, ts);
+                }
                 if let Some(pres) = self.present_by_seq(seq) && self.presents[&pres].screen_on_queue_done {
                     self.set_screen(pres, ts);
                 }
@@ -1203,6 +1409,7 @@ impl State {
                     *self.mmio_flags.entry((flags, self.present_by_seq(seq).is_some())).or_default() += 1;
                 }
                 if let Some(pres) = self.present_by_seq(seq) {
+                    self.finish_gpu_frame(pres, ts);
                     let p = self.presents.get_mut(&pres)?;
                     if p.mode == Mode::Composed || p.mode == Mode::Unknown {
                         p.mode = Mode::IndependentFlip;
@@ -1231,30 +1438,31 @@ impl State {
                 if cfg!(debug_assertions) && self.last_mpo_seqs.len() < 256 {
                     self.last_mpo_seqs.push(seq);
                 }
-                // Waiting statuses get their screen time from the vsync DPC. Anything else is on screen
-                // now: FlipWaitComplete, and FlipWaitHSync (a tearing flip that lands at the next
-                // scanline, microseconds after this event).
-                if !matches!(status, Some(FLIP_WAIT_VSYNC | FLIP_WAIT_PASSIVE | FLIP_WAIT_POST)) {
-                    self.screen_by_seq(seq, ts);
+                // Waiting statuses get their screen time from the vsync or hsync event: the flip can come
+                // milliseconds before the frame is on screen. Anything else is on screen now.
+                let waits = matches!(status, Some(FLIP_WAIT_VSYNC | FLIP_WAIT_HSYNC | FLIP_WAIT_PASSIVE | FLIP_WAIT_POST));
+                // The driver may still hold the flip back (see `nv_flip_request`). Taken for a flip of
+                // any process, or it would be left for the thread's next one.
+                let delay = if waits { 0 } else { self.take_flip_delay(tid) };
+                if let Some(pres) = self.present_by_seq(seq) {
+                    self.finish_gpu_frame(pres, ts);
+                    if !waits {
+                        self.presents.get_mut(&pres)?.flip_delay = delay;
+                        self.set_screen(pres, ts + delay);
+                    }
                 }
             }
             DxgkEvent::VsyncDpc { seq } => self.screen_by_seq(seq, ts),
-            DxgkEvent::VsyncDpcMpo { raw, count, multi, hsync } => {
-                if cfg!(debug_assertions) && hsync {
-                    self.last_hsync = format!("count {count}, raw {:02x?}", &raw[..raw.len().min(32)]);
-                }
-                for chunk in raw.as_chunks::<8>().0.iter().take(count) {
-                    let v = u64::from_ne_bytes(*chunk);
-                    let seq = (v >> 32) as u32;
-                    if seq != 0 {
-                        if multi
-                            && let Some(p) = self.present_by_seq(seq).and_then(|pres| self.presents.get_mut(&pres))
-                            && matches!(p.mode, Mode::IndependentFlip | Mode::Composed)
-                        {
-                            p.mode = Mode::MpoFlip;
-                        }
-                        self.screen_by_seq(seq, ts);
+            DxgkEvent::SyncDpcMpo { seqs, multi } => {
+                for seq in seqs {
+                    // The plain vsync event usually came first and set the screen time already.
+                    if multi
+                        && let Some(p) = self.shown_by_seq(seq).and_then(|pres| self.presents.get_mut(&pres))
+                        && matches!(p.mode, Mode::IndependentFlip | Mode::Composed)
+                    {
+                        p.mode = Mode::MpoFlip;
                     }
+                    self.screen_by_seq(seq, ts);
                 }
             }
 
@@ -1325,11 +1533,25 @@ impl State {
         if cfg!(debug_assertions) {
             *p.markers.entry(marker).or_default() += 1;
         }
-        if marker > INPUT_SAMPLE {
-            return;
+        match marker {
+            // This frame took the latest input.
+            PC_LATENCY_PING => {
+                if let Some(input) = p.last_input.take() {
+                    p.pings.push_back((frame, input));
+                    if p.pings.len() > 64 {
+                        p.pings.pop_front();
+                    }
+                }
+            }
+            // With frame generation another thread presents, and marks its presents itself.
+            OUT_OF_BAND_PRESENT_START => {
+                p.pcl_out_of_band = true;
+                p.pcl_pending = Some(frame);
+            }
+            PRESENT_START if !p.pcl_out_of_band => p.pcl_pending = Some(frame),
+            _ => {}
         }
-        if marker == INPUT_SAMPLE {
-            p.frames.entry(frame).or_default().t[INPUT_SAMPLE as usize] = Some(ts);
+        if marker > PRESENT_END {
             return;
         }
         if marker == SIMULATION_START {
@@ -1355,10 +1577,6 @@ impl State {
             let q = &mut p.spans[slot];
             q.push_back((ts, (ts - start) as f64 / TICKS_PER_MS));
             trim_pairs(q, ts);
-        }
-        if marker == PRESENT_START && let Some(input) = f.t[INPUT_SAMPLE as usize].filter(|&i| ts >= i) {
-            p.input_age.push_back((ts, (ts - input) as f64 / TICKS_PER_MS));
-            trim_pairs(&mut p.input_age, ts);
         }
         if marker == PRESENT_START && let Some(start) = sim_start {
             p.latency.push_back((ts, (ts - start) as f64 / TICKS_PER_MS));
@@ -1475,13 +1693,35 @@ fn request_dxgk_rundown(session: &str) -> Result<(), String> {
 #[derive(Clone, Debug)]
 pub struct CpuStats {
     pub ms: f64,
-    /// "game thread", "render thread", "present" (the slowest parallel span) or "serial" (spans summed).
+    /// Without Reflex, the share of the time (0 to 1) the game's busiest thread was running, once
+    /// known (see `Stats::apply_thread_load`).
+    pub thread_share: Option<f64>,
+    /// "game thread", "render thread", "present" (the slowest parallel span), "serial" (spans summed)
+    /// or "present timing" (no Reflex: the gap between present calls).
     pub limiter: String,
     pub sim: f64,
     pub submit: f64,
     pub present: f64,
     pub overlapped: u32,
     pub pairs: u32,
+}
+
+/// One present as the frame log writes it. Times are in 100 ns units since 1601, durations in ms.
+pub struct LoggedFrame {
+    pub start: i64,
+    pub chain: u64,
+    pub runtime: &'static str,
+    pub mode: &'static str,
+    pub screen: Option<i64>,
+    pub in_present: Option<f64>,
+    pub render_present: Option<f64>,
+    pub to_screen: Option<f64>,
+    pub flip_delay: f64,
+    pub cpu_busy: Option<f64>,
+    pub gpu_busy: Option<f64>,
+    pub pc_latency: Option<f64>,
+    pub anim_error: Option<f64>,
+    pub reflex_frame: Option<u64>,
 }
 
 /// Per-frame stage times, each (time, ms), oldest first.
@@ -1521,13 +1761,15 @@ pub struct Stats {
     /// Present start -> on screen (GPU render, queued frames, waiting for scanout), ms; None if no
     /// frame was displayed.
     pub to_screen_ms: Option<f64>,
-    /// Input sample to the end of the frame, ms (games that send Reflex input markers).
-    pub input_age_ms: Option<f64>,
+    /// Input to on screen, ms (games with Reflex), as NVIDIA defines PC latency.
+    pub pc_latency_ms: Option<f64>,
     /// Mean absolute animation error over the last second, ms; None without screen times.
     pub anim_error_ms: Option<f64>,
     /// Presented frames of the last second that never reached the screen (only counted while frames
     /// are being displayed).
     pub dropped: usize,
+    /// Windows dropped tracing events in the last seconds: frames are missing from all of this.
+    pub lost: bool,
     /// SyncInterval of the game's latest present, and whether it allowed tearing.
     pub sync_interval: Option<u32>,
     pub allow_tearing: bool,
@@ -1574,7 +1816,7 @@ impl Stats {
         let pace_ms = if framegen && self.present_avg_ms > 0.0 { self.present_avg_ms } else { frame_ms };
         Some(if gpu_idle && vsync {
             "vsync"
-        } else if gpu_idle && (cpu < frame_ms * 0.75 || (on_common_cap(1000.0 / pace_ms) && self.pinned())) {
+        } else if gpu_idle && ((cpu < frame_ms * 0.75 && !self.cpu_waits()) || (on_common_cap(1000.0 / pace_ms) && self.held())) {
             "frame cap"
         } else if self.gpu_ms > cpu * 1.15 {
             "GPU bound"
@@ -1599,29 +1841,41 @@ impl Stats {
         stddev(&gaps) <= mean * 0.06 && fast_end >= mean * 0.9
     }
 
-    /// Special K's rule alone: "GPU bound" if GPU ms > CPU ms x 1.15, "CPU bound" for the reverse,
-    /// else "balanced" (no frame cap check).
-    pub fn bound(&self) -> Option<&'static str> {
-        let cpu = self.cpu.as_ref()?.ms;
-        if self.gpu_ms <= 0.0 {
-            return None;
+    /// Whether something holds the rate: the frames look it, or no thread of the game works all the time.
+    fn held(&self) -> bool {
+        self.pinned() || self.cpu_waits()
+    }
+
+    /// Whether even the game's busiest thread spends a good part of each frame waiting. On its own that
+    /// is no proof of a cap: threads that take turns can fill a frame with none of them always busy.
+    fn cpu_waits(&self) -> bool {
+        self.cpu.as_ref().and_then(|c| c.thread_share).is_some_and(|s| s < 0.85)
+    }
+
+    /// Takes the waiting out of the CPU time of a game without Reflex, whose gap between presents also
+    /// holds the time a frame limiter sleeps: no frame needs more than its busiest thread ran. The
+    /// thread time is an average, so the frames' own times all shrink by the same factor.
+    pub fn apply_thread_load(&mut self, share: f64) {
+        let Some(c) = self.cpu.as_mut().filter(|c| c.limiter == "present timing") else { return };
+        let ran = share * self.present_avg_ms;
+        if ran <= 0.0 || ran >= c.ms {
+            return;
         }
-        Some(if self.gpu_ms > cpu * 1.15 {
-            "GPU bound"
-        } else if cpu > self.gpu_ms * 1.15 {
-            "CPU bound"
-        } else {
-            "balanced"
-        })
+        let k = ran / c.ms;
+        c.ms = ran;
+        c.thread_share = Some(share);
+        for p in &mut self.frame_pts.cpu {
+            p.1 *= k;
+        }
     }
 
     /// The frame rate the game is held to, when the verdict is "frame cap" and the rate sits on a
     /// common cap (a refresh rate or a usual limiter setting).
     pub fn cap_fps(&self) -> Option<f64> {
-        // Vsync is told by the sync interval; a limiter must also look held (see `pinned`).
+        // Vsync is told by the sync interval; a limiter must also look held (see `held`).
         match self.verdict() {
             Some("vsync") => {}
-            Some("frame cap") if self.pinned() => {}
+            Some("frame cap") if self.held() => {}
             _ => return None,
         }
         let framegen = self.frame_gen_ratio().is_some_and(|r| r > 1.05);
@@ -1645,43 +1899,45 @@ fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
 
 /// Handles present calls: the `starts` and `stops` event ids of one graphics runtime.
 fn on_present(state: Arc<Mutex<State>>, starts: &'static [u16], stops: &'static [u16], runtime: &'static str) -> impl FnMut(&EventRecord, &SchemaLocator) + Send + Sync + 'static {
-    move |rec: &EventRecord, schemas: &SchemaLocator| {
+    move |rec: &EventRecord, _: &SchemaLocator| {
         let id = rec.event_id();
         let (start, stop) = (starts.contains(&id), stops.contains(&id));
         if !start && !stop {
             return;
         }
         let ts = rec.raw_timestamp();
-        // Read the event's own fields before taking the lock: the schema lookup is slow, and
-        // every other event waits behind the lock.
-        let sync = if start && runtime == "DXGI" {
-            schemas.event_schema(rec).ok().and_then(|schema| {
-                let parser = Parser::create(rec, &schema);
-                let interval = get!(parser, u32, "SyncInterval")?;
-                let tearing = get!(parser, u32, "Flags").is_some_and(|f| f & DXGI_PRESENT_ALLOW_TEARING != 0);
-                Some((interval, tearing))
-            })
-        } else {
-            None
-        };
-        let stack = if start { present_stack(rec) } else { None };
-        let mut s = lock(&state);
-        s.arrived(ts);
-        let pid = rec.process_id();
+        let (pid, tid) = (rec.process_id(), rec.thread_id());
+        // Start: the swap chain, the flags and (DXGI) the sync interval. Stop: the result.
+        let data = unsafe { event_user_data(rec) };
+        let u32_at = |o: usize| data.get(o..o + 4).map(|b| u32::from_ne_bytes(b.try_into().unwrap()));
         if stop {
-            let p = s.procs.entry(pid).or_default();
-            p.last_present_stop = Some(ts);
-            p.stops.push_back(ts);
-            trim(&mut p.stops, ts);
+            let mut s = lock(&state);
+            s.arrived(ts);
+            s.present_returned(tid, ts, u32_at(0).unwrap_or(0));
             return;
         }
-        s.new_present(pid, rec.thread_id(), ts, true);
-        s.runtime_present(pid, ts, runtime);
-        if let Some(sync) = sync {
-            s.procs.entry(pid).or_default().sync = Some(sync);
+        let pointer = pointer_size(rec);
+        let chain = match pointer {
+            4 => u32_at(0).map(u64::from),
+            _ => data.get(..8).map(|b| u64::from_ne_bytes(b.try_into().unwrap())),
+        }
+        .unwrap_or(0);
+        let flags = u32_at(pointer).unwrap_or(0);
+        let stack = present_stack(rec);
+        let mut s = lock(&state);
+        s.arrived(ts);
+        // A test only asks whether the window can be seen: nothing is presented.
+        if runtime == "DXGI" && flags & DXGI_PRESENT_TEST != 0 {
+            s.open_calls.remove(&tid);
+            return;
+        }
+        s.runtime_present(pid, tid, chain, ts, runtime);
+        if runtime == "DXGI" && let Some(interval) = u32_at(pointer + 4) {
+            let sync = (interval, flags & DXGI_PRESENT_ALLOW_TEARING != 0);
+            s.procs.entry(pid).or_default().chains.entry(chain).or_default().sync = Some(sync);
         }
         let p = s.procs.entry(pid).or_default();
-        p.present_tids.push_back((ts, rec.thread_id()));
+        p.present_tids.push_back((ts, tid));
         trim_pairs(&mut p.present_tids, ts);
         if let Some(stack) = stack {
             p.present_stacks.push_back((ts, stack));
@@ -1696,6 +1952,13 @@ fn on_present(state: Arc<Mutex<State>>, starts: &'static [u16], stops: &'static 
 /// Handles Reflex markers.
 fn on_pcl(state: Arc<Mutex<State>>) -> impl FnMut(&EventRecord, &SchemaLocator) + Send + Sync + 'static {
     move |rec: &EventRecord, schemas: &SchemaLocator| {
+        // "PCLStatsInput", or "ReflexStatsInput" from older versions: the player's input arrived.
+        if rec.event_name().ends_with("StatsInput") {
+            let mut s = lock(&state);
+            s.arrived(rec.raw_timestamp());
+            s.procs.entry(rec.process_id()).or_default().last_input = Some(rec.raw_timestamp());
+            return;
+        }
         let Ok(schema) = schemas.event_schema(rec) else { return };
         let parser = Parser::create(rec, &schema);
         let (Ok(marker), Ok(frame)) = (parser.try_parse::<u32>("Marker"), parser.try_parse::<u64>("FrameID"))
@@ -1707,6 +1970,49 @@ fn on_pcl(state: Arc<Mutex<State>>) -> impl FnMut(&EventRecord, &SchemaLocator) 
         s.arrived(ts);
         s.pcl(rec.process_id(), marker, frame, ts);
     }
+}
+
+/// The NVIDIA driver's flip announcement: the flip's number, its display, and when it is to show
+/// (performance counter). The driver registers no description of the event, so Windows can't name its
+/// fields: this is where they are on current drivers. Another size or version is not read.
+fn read_flip_request(data: &[u8], version: u8) -> Option<(u64, u32, u64)> {
+    if data.len() != 44 || version != 0 {
+        return None;
+    }
+    let u64_at = |o: usize| u64::from_ne_bytes(data[o..o + 8].try_into().unwrap());
+    Some((u64_at(0), u32::from_ne_bytes(data[24..28].try_into().unwrap()), u64_at(16)))
+}
+
+/// Handles the NVIDIA display driver's flip announcements.
+fn on_nv(state: Arc<Mutex<State>>) -> impl FnMut(&EventRecord, &SchemaLocator) + Send + Sync + 'static {
+    move |rec: &EventRecord, _: &SchemaLocator| {
+        if rec.event_id() != NV_FLIP_REQUEST {
+            return;
+        }
+        let Some((flip, head, at)) = read_flip_request(unsafe { event_user_data(rec) }, rec.version()) else { return };
+        let (at, ts) = (from_qpc(at), rec.raw_timestamp());
+        // Not a time near the event: a driver that moved its fields. Better no correction than a wrong one.
+        if (at - ts).abs() > TICKS_PER_SEC {
+            return;
+        }
+        let mut s = lock(&state);
+        s.arrived(ts);
+        s.nv_flip_request(rec.thread_id(), head, flip, at, ts);
+    }
+}
+
+/// A performance counter value as event time (100 ns units since 1601).
+fn from_qpc(at: u64) -> i64 {
+    use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+    use windows::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime;
+    let (mut now, mut freq) = (0i64, 0i64);
+    let ft = unsafe {
+        let _ = QueryPerformanceCounter(&mut now);
+        let _ = QueryPerformanceFrequency(&mut freq);
+        GetSystemTimePreciseAsFileTime()
+    };
+    let system = (((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64) as i64;
+    system + ((at as i64 - now) as i128 * TICKS_PER_SEC as i128 / freq.max(1) as i128) as i64
 }
 
 /// Handles the graphics kernel's events: flips, blits, queue packets and vertical blanks.
@@ -1722,6 +2028,8 @@ fn on_dxgk(state: Arc<Mutex<State>>) -> impl FnMut(&EventRecord, &SchemaLocator)
             Some(DxgkEvent::Flip { mmio: None })
         } else if id == BLIT_CANCEL {
             Some(DxgkEvent::BlitCancel)
+        } else if id == VSYNC_DPC_MPO || id == HSYNC_DPC_MPO {
+            read_sync_dpc(unsafe { event_user_data(rec) }, pointer_size(rec))
         } else if HOT_DXGK.contains(&id) {
             hot.read(rec, id, slow)
         } else {
@@ -1825,6 +2133,7 @@ impl Collector {
             )
             .enable(Provider::by_guid(D3D9).add_filter(EventFilter::ByEventIds(vec![D3D9_PRESENT_START, D3D9_PRESENT_STOP])).add_callback(on_present(state.clone(), &[D3D9_PRESENT_START], &[D3D9_PRESENT_STOP], "D3D9")).build())
             .enable(Provider::by_guid(PCL).add_callback(on_pcl(state.clone())).build())
+            .enable(Provider::by_guid(NVDD).add_filter(EventFilter::ByEventIds(vec![NV_FLIP_REQUEST])).add_callback(on_nv(state.clone())).build())
             .enable(
                 Provider::by_guid(DXGK)
                     .any(DXGK_KEYWORDS)
@@ -1892,15 +2201,12 @@ impl Collector {
             s.cleanup();
         }
         let mut st = s.stats(pid, detail)?;
-        // While Windows is throwing events away, flip events go missing and frames look undisplayed:
-        // no dropped-frame count then, rather than a wrong one.
-        if lost_recently {
-            st.dropped = 0;
-        }
+        st.lost = lost_recently;
         Some(st)
     }
 
-    /// Whether the session lost events in the last 2 s (logged when it happens).
+    /// Whether the session lost events in the last 5 s (logged when it happens): long enough to read the
+    /// notice, and for the second of statistics it spoiled to pass.
     fn lost_recently(&self, ask: bool) -> bool {
         let mut lost = self.lost.lock().unwrap_or_else(|e| e.into_inner());
         let now_lost = if ask { query_session(&self.session).ok().map(|p| p.EventsLost as u64 + p.RealTimeBuffersLost as u64) } else { None };
@@ -1908,7 +2214,13 @@ impl Collector {
             startup_log("collector", &format!("events lost: {} (Windows' session buffers were full)", now_lost - lost.0));
             *lost = (now_lost, Some(std::time::Instant::now()));
         }
-        lost.1.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(2))
+        lost.1.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(5))
+    }
+
+    /// The frames `pid` presented after `after`, oldest first, once each has had a second to reach the
+    /// screen, for the frame log.
+    pub fn frames_since(&self, pid: u32, after: i64) -> Vec<LoggedFrame> {
+        lock(&self.state).frames_since(pid, after)
     }
 
     /// Diagnostic lines (event counts, flip statuses, Reflex markers). Resets the per-interval counters.
@@ -1921,10 +2233,12 @@ impl Collector {
 impl State {
     fn stats(&self, pid: u32, detail: bool) -> Option<Stats> {
         let p = self.procs.get(&pid)?;
+        let none = Chain::default();
+        let c = p.chains.get(&p.main).unwrap_or(&none);
         let now = self.now;
         let from = now - WINDOW;
 
-        let mut recent: Vec<i64> = p.presents.iter().copied().filter(|&t| t >= from).collect();
+        let mut recent: Vec<i64> = c.presents.iter().copied().filter(|&t| t >= from).collect();
         // Events can arrive slightly out of order (they are buffered per processor): the gaps between
         // presents are only right with the times in order.
         recent.sort_unstable();
@@ -1932,27 +2246,27 @@ impl State {
         let gaps: Vec<f64> = present_gaps.iter().map(|g| g.1).collect();
         let real = p.sim_starts.iter().filter(|&&t| t >= from).count();
 
-        let mut shown: Vec<i64> = p.displayed.iter().copied().filter(|&t| t >= from).collect();
+        let mut shown: Vec<i64> = c.displayed.iter().copied().filter(|&t| t >= from).collect();
         shown.sort_unstable();
         let dgaps: Vec<f64> = shown.windows(2).map(|w| (w[1] - w[0]) as f64 / TICKS_PER_MS).collect();
         // Frame times for the graph: displayed frames over `GRAPH_WINDOW`, or presents if none were displayed.
         let graph_from = now - GRAPH_WINDOW;
-        let mut graph_src: Vec<i64> = p.displayed.iter().copied().filter(|&t| t >= graph_from).collect();
+        let mut graph_src: Vec<i64> = c.displayed.iter().copied().filter(|&t| t >= graph_from).collect();
         if graph_src.len() < 2 {
-            graph_src = p.presents.iter().copied().filter(|&t| t >= graph_from).collect();
+            graph_src = c.presents.iter().copied().filter(|&t| t >= graph_from).collect();
         }
         graph_src.sort_unstable();
         let frame_times = timed_gaps(&graph_src);
         let mut modes: BTreeMap<Mode, usize> = BTreeMap::new();
         let mut newest_shown: Option<i64> = None;
         let mut undisplayed: Vec<i64> = Vec::new();
-        for pr in self.presents.values().filter(|pr| pr.pid == pid) {
+        for pr in self.presents.values().filter(|pr| pr.pid == pid && pr.chain == p.main) {
             if pr.start >= from {
                 *modes.entry(pr.mode).or_default() += 1;
             }
             if pr.screen.is_some() {
                 newest_shown = newest_shown.max(Some(pr.start));
-            } else if pr.start >= from {
+            } else if pr.start >= from && !pr.unseen {
                 undisplayed.push(pr.start);
             }
         }
@@ -2006,14 +2320,15 @@ impl State {
             } else {
                 (sim + part(1) + part(2), "serial")
             };
-            CpuStats { ms, limiter: limiter.to_string(), sim, submit: part(1), present: part(2), overlapped, pairs }
+            CpuStats { ms, thread_share: None, limiter: limiter.to_string(), sim, submit: part(1), present: part(2), overlapped, pairs }
         });
         // Without Reflex: PresentMon's CPU busy (previous present returned -> this present called).
-        // It also counts time an in-game frame limiter sleeps on the CPU.
-        let busy: Vec<f64> = p.cpu_busy.iter().filter(|&&(t, _)| t >= from).map(|&(_, ms)| ms).collect();
+        // It also counts time an in-game frame limiter sleeps on the CPU (see `apply_thread_load`).
+        let busy: Vec<f64> = c.cpu_busy.iter().filter(|&&(t, _)| t >= from).map(|&(_, ms)| ms).collect();
         let cpu = cpu.or_else(|| {
             (!busy.is_empty()).then(|| CpuStats {
                 ms: avg(&busy),
+                thread_share: None,
                 limiter: String::from("present timing"),
                 sim: 0.0,
                 submit: 0.0,
@@ -2027,8 +2342,8 @@ impl State {
             // Frame start -> present start, where the frame starts when the previous present returned.
             lat = busy;
         }
-        let to_screen: Vec<f64> = p.to_screen.iter().filter(|&&(t, _)| t >= from).map(|&(_, ms)| ms).collect();
-        let present_to_gpu: Vec<f64> = p.present_to_gpu.iter().filter(|&&(t, _)| t >= from).map(|&(_, ms)| ms).collect();
+        let to_screen: Vec<f64> = c.to_screen.iter().filter(|&&(t, _)| t >= from).map(|&(_, ms)| ms).collect();
+        let present_to_gpu: Vec<f64> = c.present_to_gpu.iter().filter(|&&(t, _)| t >= from).map(|&(_, ms)| ms).collect();
         let pts = |q: &VecDeque<(i64, f64)>| -> Vec<(i64, f64)> {
             let mut v: Vec<(i64, f64)> = q.iter().copied().filter(|&(t, _)| t >= from).collect();
             v.sort_by_key(|x| x.0);
@@ -2037,7 +2352,7 @@ impl State {
         let frame_pts = FramePts {
             sim: pts(&p.spans[0]),
             submit: pts(&p.spans[1]),
-            scanout: pts(&p.to_screen),
+            scanout: pts(&c.to_screen),
             cpu: match cpu.as_ref().map(|c| c.limiter.as_str()) {
                 Some("game thread") => pts(&p.spans[0]),
                 Some("render thread") => pts(&p.spans[1]),
@@ -2048,27 +2363,9 @@ impl State {
                     let n = a.len().min(b.len()).min(c.len());
                     (0..n).rev().map(|k| (a[a.len() - 1 - k].0, a[a.len() - 1 - k].1 + b[b.len() - 1 - k].1 + c[c.len() - 1 - k].1)).collect()
                 }
-                _ => pts(&p.cpu_busy),
+                _ => pts(&c.cpu_busy),
             },
-            // GPU busy per frame: the busy runs that end between one present and the next, summed, so a
-            // frame's work is never split by a time slice.
-            gpu: {
-                // Busy time between two presents: the busy intervals sorted by end with running totals,
-                // so each pair costs two searches, not a pass over the whole queue.
-                let mut busy: Vec<(i64, i64)> = p.gpu_busy.iter().copied().collect();
-                busy.sort_unstable_by_key(|b| b.0);
-                let mut total = 0i64;
-                let prefix: Vec<i64> = busy.iter().map(|b| { total += b.1; total }).collect();
-                let upto = |t: i64| match busy.partition_point(|b| b.0 <= t) {
-                    0 => 0,
-                    n => prefix[n - 1],
-                };
-                recent
-                    .windows(2)
-                    .map(|w| (w[1], (upto(w[1]) - upto(w[0])) as f64 / TICKS_PER_MS))
-                    .filter(|&(_, ms)| ms > 0.0)
-                    .collect()
-            },
+            gpu: pts(&c.gpu_frames),
         };
         Some(Stats {
             presented_fps: recent.len(),
@@ -2087,7 +2384,7 @@ impl State {
             render_present_ms: (!present_to_gpu.is_empty()).then(|| avg(&present_to_gpu)),
             to_screen_ms: (!to_screen.is_empty()).then(|| avg(&to_screen)),
             anim_error_ms: {
-                let v: Vec<f64> = p.anim.iter().filter(|&&(t, _)| t >= from).map(|&(_, e)| e.abs()).collect();
+                let v: Vec<f64> = c.anim.iter().filter(|&&(t, _)| t >= from).map(|&(_, e)| e.abs()).collect();
                 (!v.is_empty()).then(|| avg(&v))
             },
             // Frames of the last second the screen skipped, as PresentMon counts them: never displayed,
@@ -2097,12 +2394,12 @@ impl State {
                 Some(newest) if !shown.is_empty() => undisplayed.iter().filter(|&&s| s < newest).count(),
                 _ => 0,
             },
-            sync_interval: p.sync.map(|s| s.0),
-            allow_tearing: p.sync.is_some_and(|s| s.1),
-            input_age_ms: {
-                let v: Vec<f64> = p.input_age.iter().filter(|&&(t, _)| t >= from).map(|&(_, ms)| ms).collect();
-                // To the end of the frame: the time to present start, then on to the screen.
-                (!v.is_empty()).then(|| avg(&v) + if to_screen.is_empty() { 0.0 } else { avg(&to_screen) })
+            sync_interval: c.sync.map(|s| s.0),
+            allow_tearing: c.sync.is_some_and(|s| s.1),
+            lost: false,
+            pc_latency_ms: {
+                let v: Vec<f64> = p.pc_latency.iter().filter(|&&(t, _)| t >= from).map(|&(_, ms)| ms).collect();
+                (!v.is_empty()).then(|| avg(&v))
             },
             frame_times,
             present_gaps,
@@ -2116,6 +2413,35 @@ impl State {
             },
             images: self.images.get(&pid).map(Arc::clone).unwrap_or_default(),
         })
+    }
+
+    fn frames_since(&self, pid: u32, after: i64) -> Vec<LoggedFrame> {
+        let ms = |from: i64, to: i64| (to - from) as f64 / TICKS_PER_MS;
+        let until = self.now - TICKS_PER_SEC;
+        let runtime = self.procs.get(&pid).map_or("", |p| p.runtime);
+        let mut frames: Vec<LoggedFrame> = self
+            .presents
+            .values()
+            .filter(|p| p.pid == pid && p.start > after && p.start <= until)
+            .map(|p| LoggedFrame {
+                start: p.start,
+                chain: p.chain,
+                runtime,
+                mode: p.mode.name(),
+                screen: p.screen,
+                in_present: p.stop.map(|t| ms(p.start, t)),
+                render_present: p.ready.map(|t| ms(p.start, t)),
+                to_screen: p.screen.map(|t| ms(p.start, t)),
+                flip_delay: p.flip_delay as f64 / TICKS_PER_MS,
+                cpu_busy: p.cpu_busy,
+                gpu_busy: p.gpu_busy,
+                pc_latency: p.pc_latency,
+                anim_error: p.anim,
+                reflex_frame: p.pcl_frame,
+            })
+            .collect();
+        frames.sort_by_key(|f| f.start);
+        frames
     }
 
     fn debug_text(&mut self, pid: u32) -> String {
@@ -2145,7 +2471,6 @@ impl State {
         self.mpo_status.clear();
         self.mmio_flags.clear();
         self.last_mpo_seqs.clear();
-        self.last_hsync.clear();
         if let Some(p) = self.procs.get(&pid).filter(|p| !p.markers.is_empty()) {
             let m: Vec<String> = p.markers.iter().map(|(k, n)| format!("{k}:{n}")).collect();
             text += &format!(
@@ -2167,7 +2492,7 @@ impl Collector {
         let busiest = s
             .procs
             .iter()
-            .map(|(&pid, p)| (pid, p.presents.iter().filter(|&&t| t >= from).count()))
+            .map(|(&pid, p)| (pid, p.chains.get(&p.main).map_or(0, |c| c.presents.iter().filter(|&&t| t >= from).count())))
             .filter(|&(_, n)| n > 0)
             .max_by_key(|&(_, n)| n);
         (s.events, busiest)
@@ -2339,24 +2664,15 @@ mod tests {
         let mut s = State::default();
         s.presents.insert(
             1,
-            Present {
-                pid: 42,
-                start: 1_000_000,
-                seq: None,
-                mode: Mode::Unknown,
-                screen: None,
-                ready: None,
-                screen_on_queue_done: false,
-                runtime_present: true,
-            },
+            Present::new(42, 0, 1_000_000, true),
         );
         s.set_screen(1, 1_000_000 + 125_000); // 12.5 ms later
-        let p = &s.procs[&42];
+        let p = &s.procs[&42].chains[&0];
         assert_eq!(p.displayed.len(), 1);
         assert_eq!(p.to_screen.front().map(|&(_, ms)| ms), Some(12.5));
         // A second screen event for the same present is ignored.
         s.set_screen(1, 2_000_000);
-        assert_eq!(s.procs[&42].to_screen.len(), 1);
+        assert_eq!(s.procs[&42].chains[&0].to_screen.len(), 1);
     }
 
     #[test]
@@ -2364,13 +2680,13 @@ mod tests {
         let mut s = State::default();
         let start = 10 * TICKS_PER_SEC;
         s.now = start + TICKS_PER_SEC / 2;
-        let id = s.new_present(42, 7, start, true);
+        let id = s.new_present(42, 7, 0, start, true);
         s.assign_seq(id, 9);
         s.set_ready(9, start + 32_500); // 3.25 ms
         let st = s.stats(42, false).unwrap();
         assert!((st.render_present_ms.unwrap() - 3.25).abs() < 1e-9);
         // A kernel-synthesized present has no Present() call time to measure from.
-        let kernel = s.new_present(42, 8, start + 1000, false);
+        let kernel = s.new_present(42, 8, 0, start + 1000, false);
         s.assign_seq(kernel, 10);
         s.set_ready(10, start + 1000 + 500_000); // 50 ms
         let st = s.stats(42, false).unwrap();
@@ -2380,16 +2696,7 @@ mod tests {
     fn present(s: &mut State, id: u64, pid: u32, tid: u32, start: i64) {
         s.presents.insert(
             id,
-            Present {
-                pid,
-                start,
-                seq: None,
-                mode: Mode::Unknown,
-                screen: None,
-                ready: None,
-                screen_on_queue_done: false,
-                runtime_present: true,
-            },
+            Present::new(pid, 0, start, true),
         );
         s.by_thread.insert(tid, id);
     }
@@ -2429,13 +2736,13 @@ mod tests {
     fn present_for_flip_index_matches_the_full_scan() {
         let mut s = State::default();
         s.now = 10 * TICKS_PER_SEC;
-        let old = s.new_present(42, 1, s.now - TICKS_PER_SEC / 5 - 1, true);
-        let recent = s.new_present(42, 2, s.now - 1000, true);
-        let sequenced = s.new_present(42, 3, s.now - 500, true);
+        let old = s.new_present(42, 1, 0, s.now - TICKS_PER_SEC / 5 - 1, true);
+        let recent = s.new_present(42, 2, 0, s.now - 1000, true);
+        let sequenced = s.new_present(42, 3, 0, s.now - 500, true);
         s.assign_seq(sequenced, 77);
-        s.new_present(7, 4, s.now - TICKS_PER_SEC / 5 - 1, true);
-        s.new_present(7, 5, s.now - 100, true);
-        s.new_present(99, 6, s.now - 100, true);
+        s.new_present(7, 4, 0, s.now - TICKS_PER_SEC / 5 - 1, true);
+        s.new_present(7, 5, 0, s.now - 100, true);
+        s.new_present(99, 6, 0, s.now - 100, true);
         assert_eq!(s.present_for_flip(42, 999, s.now), Some(recent), "thread miss takes the oldest recent unsequenced");
         assert_eq!(s.present_for_flip(7, 999, s.now), Some(5));
         assert_eq!(s.present_for_flip(42, 3, s.now), Some(recent), "a sequenced thread present falls to the index");
@@ -2454,7 +2761,7 @@ mod tests {
         s.token_surface(7, key);
         assert_eq!(s.presents[&1].mode, Mode::Composed);
         assert_eq!(s.presents[&1].screen, Some(1_200_000));
-        assert_eq!(s.procs[&42].to_screen.front().map(|&(_, ms)| ms), Some(20.0));
+        assert_eq!(s.procs[&42].chains[&0].to_screen.front().map(|&(_, ms)| ms), Some(20.0));
     }
 
     #[test]
@@ -2484,7 +2791,7 @@ mod tests {
         assert_eq!(s.presents[&1].screen, None);
         s.set_screen(2, 1_300_000);
         assert_eq!(s.presents[&1].screen, Some(1_300_000));
-        assert_eq!(s.procs[&42].displayed.len(), 1);
+        assert_eq!(s.procs[&42].chains[&0].displayed.len(), 1);
     }
 
     fn stats(present_avg_ms: f64, gpu_ms: f64, cpu_ms: f64) -> Stats {
@@ -2502,6 +2809,7 @@ mod tests {
             gpu_ms,
             cpu: Some(CpuStats {
                 ms: cpu_ms,
+                thread_share: None,
                 limiter: String::from("present timing"),
                 sim: 0.0,
                 submit: 0.0,
@@ -2512,11 +2820,12 @@ mod tests {
             latency_ms: None,
             render_present_ms: None,
             to_screen_ms: None,
-            input_age_ms: None,
+            pc_latency_ms: None,
             anim_error_ms: None,
             dropped: 0,
             sync_interval: None,
             allow_tearing: false,
+            lost: false,
             frame_times: vec![],
             present_gaps: vec![],
             frame_pts: Default::default(),
@@ -2527,6 +2836,152 @@ mod tests {
         }
     }
 
+    const MS: i64 = 10_000;
+
+    #[test]
+    fn a_failed_present_is_no_frame() {
+        let mut s = State::default();
+        let t = TICKS_PER_SEC;
+        s.runtime_present(42, 1, 0xA, t, "DXGI");
+        s.present_returned(1, t + MS, 0);
+        s.runtime_present(42, 1, 0xA, t + 5 * MS, "DXGI");
+        s.present_returned(1, t + 6 * MS, 0x887A_000A); // still drawing: try again
+        s.runtime_present(42, 1, 0xA, t + 9 * MS, "DXGI");
+        let c = &s.procs[&42].chains[&0xA];
+        assert_eq!(c.presents, [t, t + 9 * MS]);
+        // The CPU was busy from the last call that worked.
+        assert_eq!(c.cpu_busy, [(t + 9 * MS, 8.0)]);
+        // A stop without its start (a skipped test present) changes nothing.
+        s.present_returned(9, t, 0);
+        assert_eq!(s.presents.len(), 2);
+    }
+
+    #[test]
+    fn a_second_swap_chain_does_not_count_toward_the_first() {
+        let mut s = State::default();
+        for i in 0..60 {
+            let t = TICKS_PER_SEC + i * 16 * MS;
+            s.runtime_present(42, 1, 0xA, t, "DXGI");
+            if i % 2 == 0 {
+                s.runtime_present(42, 2, 0xB, t + 3 * MS, "DXGI");
+            }
+            s.now = t + 3 * MS;
+        }
+        assert_eq!(s.procs[&42].main, 0xA);
+        let st = s.stats(42, false).unwrap();
+        assert!((st.present_avg_ms - 16.0).abs() < 1e-9, "{}", st.present_avg_ms);
+    }
+
+    #[test]
+    fn two_planes_make_an_mpo_flip_even_after_the_vsync() {
+        // Two planes in use, two flips (one of them empty), as Windows lays the event out.
+        let dpc = |second: u64| {
+            let mut d = vec![0u8; 8];
+            d.extend(2u32.to_ne_bytes());
+            d.extend(0x1000u64.to_ne_bytes());
+            d.extend(second.to_ne_bytes());
+            d.extend([0u8; 8]);
+            d.extend(2u32.to_ne_bytes());
+            d.extend((9u64 << 32).to_ne_bytes());
+            d.extend(0u64.to_ne_bytes());
+            d
+        };
+        for (second, mode) in [(0x2000, Mode::MpoFlip), (0, Mode::IndependentFlip)] {
+            let mut s = State::default();
+            let id = s.new_present(42, 1, 0, 1000, true);
+            s.assign_seq(id, 9);
+            s.presents.get_mut(&id).unwrap().mode = Mode::IndependentFlip;
+            s.apply_dxgk(DxgkEvent::VsyncDpc { seq: 9 }, 0, 0, 5000);
+            s.apply_dxgk(read_sync_dpc(&dpc(second), 8).unwrap(), 0, 0, 5100);
+            assert_eq!((s.presents[&id].mode, s.presents[&id].screen), (mode, Some(5000)));
+        }
+        assert!(read_sync_dpc(&dpc(0)[..40], 8).is_none(), "a cut-off event is not read past its end");
+        assert!(read_sync_dpc(&[0xFF; 24], 8).is_none());
+    }
+
+    #[test]
+    fn the_drivers_flip_delay_moves_the_screen_time() {
+        let mut s = State::default();
+        let flip = |s: &mut State, seq: u32, at: i64, status: u32| {
+            let id = s.new_present(42, 1, 0, at - MS, true);
+            s.assign_seq(id, seq);
+            s.apply_dxgk(DxgkEvent::MmioFlipMpo { seq, status: Some(status) }, 42, 7, at);
+            s.presents[&id].screen
+        };
+        let t = TICKS_PER_SEC;
+        s.nv_flip_request(7, 0, 1, t + 4 * MS, t);
+        s.nv_flip_request(7, 0, 1, t + 40 * MS, t); // the same flip announced again
+        assert_eq!(flip(&mut s, 1, t, 11), Some(t + 4 * MS));
+        // Used up: the next flip is on time, unless the one before is still due.
+        assert_eq!(flip(&mut s, 2, t + 5 * MS, 11), Some(t + 5 * MS));
+        s.nv_flip_request(7, 0, 2, t + 20 * MS, t + 6 * MS);
+        s.nv_flip_request(7, 0, 3, t + 8 * MS, t + 7 * MS);
+        assert_eq!(flip(&mut s, 3, t + 7 * MS, 11), Some(t + 20 * MS));
+        // A flip that waits for vsync, or for a scanline, gets its time from the display's own event.
+        assert_eq!(flip(&mut s, 4, t + 30 * MS, FLIP_WAIT_VSYNC), None);
+        assert_eq!(flip(&mut s, 5, t + 40 * MS, FLIP_WAIT_HSYNC), None);
+        s.apply_dxgk(DxgkEvent::SyncDpcMpo { seqs: vec![5], multi: false }, 0, 0, t + 41 * MS);
+        assert!(s.presents.values().any(|p| p.seq == Some(5) && p.screen == Some(t + 41 * MS)));
+    }
+
+    #[test]
+    fn a_flip_announcement_is_read_from_its_bytes() {
+        // Captured on driver 32.0.16.2147: flip 344379 on display 1.
+        let mut data = vec![0x3b, 0x41, 5, 0, 0, 0, 0, 0, 0x2c, 0x41, 5, 0, 0, 0, 0, 0, 0xa8, 0x96, 0x0e, 0x3b, 0x28, 0, 0, 0, 1, 0, 0, 0, 1];
+        data.resize(44, 0);
+        assert_eq!(read_flip_request(&data, 0), Some((344_379, 1, 0x28_3b0e_96a8)));
+        assert_eq!(read_flip_request(&data, 1), None);
+        assert_eq!(read_flip_request(&data[..40], 0), None);
+    }
+
+    #[test]
+    fn gpu_time_goes_to_the_frame_that_was_done() {
+        let mut s = State::default();
+        let a = s.new_present(42, 1, 0, 0, true);
+        let b = s.new_present(42, 1, 0, 8 * MS, true);
+        s.gpu_start(Some(42), 2 * MS);
+        s.gpu_stop(Some(42), 5 * MS);
+        s.gpu_start(Some(42), 6 * MS);
+        // Work runs on past the end of the first frame: split there.
+        s.finish_gpu_frame(a, 10 * MS);
+        s.finish_gpu_frame(a, 11 * MS);
+        s.gpu_stop(Some(42), 13 * MS);
+        s.finish_gpu_frame(b, 14 * MS);
+        assert_eq!(s.procs[&42].chains[&0].gpu_frames, [(10 * MS, 7.0), (14 * MS, 3.0)]);
+    }
+
+    #[test]
+    fn pc_latency_runs_from_the_input_to_the_screen() {
+        let mut s = State::default();
+        let mut frame = |n: u64, t: i64, input: Option<i64>, screen: Option<i64>| {
+            if input.is_some() {
+                s.procs.entry(42).or_default().last_input = input;
+            }
+            s.pcl(42, SIMULATION_START, n, t);
+            if input.is_some() {
+                s.pcl(42, PC_LATENCY_PING, n, t + MS);
+            }
+            s.pcl(42, PRESENT_START, n, t + 5 * MS);
+            let id = s.new_present(42, 1, 0, t + 5 * MS, true);
+            if let Some(screen) = screen {
+                s.set_screen(id, screen);
+            }
+            s.presents[&id].pc_latency
+        };
+        // Input 3 ms before the simulation, on screen 20 ms after it.
+        assert_eq!(frame(1, 100 * MS, Some(97 * MS), Some(120 * MS)), Some(23.0));
+        // No new input: the same wait, this frame's own time.
+        assert_eq!(frame(2, 110 * MS, None, Some(128 * MS)), Some(21.0));
+        // An input whose frame is dropped waits for the next one: 13 ms, averaged in at a tenth.
+        assert_eq!(frame(3, 120 * MS, Some(117 * MS), None), None);
+        assert_eq!(frame(4, 130 * MS, None, Some(150 * MS)), Some(24.0));
+        // A generated frame has no input of its own.
+        let generated = s.new_present(42, 1, 0, 140 * MS, true);
+        s.set_screen(generated, 160 * MS);
+        assert_eq!(s.presents[&generated].pc_latency, None);
+        assert_eq!(s.procs[&42].chains[&0].anim.len(), 2);
+    }
+
     #[test]
     fn capped_unity_game_is_not_cpu_bound() {
         // Measured in Hollow Knight Silksong: 144 fps cap, GPU 2 ms, CPU busy fills the frame.
@@ -2534,6 +2989,32 @@ mod tests {
         st.present_gaps = (0..140).map(|i| (i, 6.99 + if i % 2 == 0 { 0.05 } else { -0.05 })).collect();
         assert_eq!(st.verdict(), Some("frame cap"));
         assert_eq!(st.cap_fps(), Some(144.0));
+    }
+
+    #[test]
+    fn a_game_that_waits_for_its_own_limiter_is_not_cpu_bound() {
+        // Measured in Petit Planet: 60 fps cap, the busiest thread runs 13.1 of 16.7 ms, uneven presents.
+        let mut st = stats(16.67, 6.0, 16.5);
+        st.present_gaps = (0..60).map(|i| (i, if i % 2 == 0 { 14.0 } else { 19.3 })).collect();
+        st.frame_pts.cpu = vec![(1, 16.5)];
+        assert_eq!(st.verdict(), Some("CPU bound"));
+        st.apply_thread_load(0.786);
+        assert_eq!(st.verdict(), Some("frame cap"));
+        assert_eq!(st.cap_fps(), Some(60.0));
+        assert!((st.cpu.as_ref().unwrap().ms - 13.1).abs() < 0.05);
+        assert!((st.frame_pts.cpu[0].1 - 13.1).abs() < 0.05);
+    }
+
+    #[test]
+    fn threads_that_take_turns_are_no_cap_at_an_odd_rate() {
+        // 97 fps, no thread busy all the time: work handed from thread to thread, not a limiter.
+        let mut st = stats(10.3, 4.0, 10.1);
+        st.apply_thread_load(0.7);
+        assert_eq!(st.verdict(), Some("CPU bound"));
+        // A thread that never waits leaves the CPU time as it was.
+        let mut st = stats(16.67, 6.0, 16.5);
+        st.apply_thread_load(1.0);
+        assert_eq!((st.verdict(), st.cpu.unwrap().ms), (Some("CPU bound"), 16.5));
     }
 
     #[test]

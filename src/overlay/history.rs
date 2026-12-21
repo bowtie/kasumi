@@ -3,7 +3,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 use crate::overlay::bar::BarState;
-use kasumi::collector_loop::Frames;
+use kasumi::collector_loop::{Frames, Source};
 
 /// The fields of one collector record (see `kasumi::collector_loop`).
 pub struct Record(HashMap<String, String>);
@@ -38,9 +38,11 @@ pub struct History {
     game: String,
     /// Right edge of the frame graph last drawn (100 ns units); the view only moves forward.
     pub view_end: f64,
-    /// The last 1000 frame times (end time in 100 ns units, ms): Special K's ring for the lows and the
-    /// average.
+    /// The last minute's frame times (end time in 100 ns units, ms), for the lows, the average and the
+    /// hitches.
     window: VecDeque<(i64, f32)>,
+    /// What the window's times are: from present to present, or from screen to screen.
+    window_source: Source,
     /// The newest present-to-present times, for the pacing widget's graph and variation.
     pub pframes: VecDeque<(i64, f32)>,
     /// Where frame time goes, one point per frame over the last second, for the latency widget: (time,
@@ -53,22 +55,33 @@ pub struct History {
     hitches: VecDeque<(i64, f32)>,
     /// End time of the newest frame already checked for a hitch.
     hitch_seen: i64,
-    /// The ring's figures for the frames and cutoffs they were last worked out for.
+    /// The window's figures for the frames and cutoffs they were last worked out for.
     lows_cache: std::cell::Cell<Option<(usize, i64, [f32; 2], RingStats)>>,
 }
 
-/// The frames Special K's statistics cover: a ring of the last 1000.
-pub const RING_FRAMES: usize = 1000;
+/// The time the lows and the average cover. A fixed number of frames (Special K's 1000) is 17 seconds at 60
+/// fps and only 3 at 360, so the same stutter weighed differently from game to game.
+pub const LOWS_SPAN: i64 = 60 * 10_000_000;
 
-/// Special K's two lows: the mean of the slowest 1% and 0.1% of the ring.
+/// A low is shown once it is the mean of at least this many frames: of one frame alone, it is only the
+/// slowest frame. The 0.1% low then needs 1500 frames, 25 seconds at 60 fps.
+pub const LOW_MIN_FRAMES: usize = 2;
+
+/// A frame this many times the average is a stutter (CapFrameX's default).
+pub const STUTTER_FACTOR: f64 = 2.5;
+
+/// The two lows: the mean of the slowest 1% and 0.1% of the frames, as Special K works them out.
 pub const LOW_CUTOFFS: [f32; 2] = [1.0, 0.1];
 
-/// Special K's figures over the ring: the average fps (of the mean frame time), the two lows (the mean
+/// The figures over the window: the average fps (of the mean frame time), the two lows (the mean
 /// of the slowest p% of the frames, as fps) and how many seconds the frames cover.
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
 pub struct RingStats {
     pub avg_fps: Option<f32>,
     pub lows: [Option<f32>; 2],
+    /// The share of the time (percent) spent in frames that took over 2.5 times the average, as
+    /// CapFrameX's overlay gives it.
+    pub stutter: Option<f32>,
     pub span_secs: f32,
 }
 
@@ -78,16 +91,25 @@ pub fn ring_stats(frames: &VecDeque<(i64, f32)>, pct: [f32; 2]) -> RingStats {
         return RingStats::default();
     }
     let mean = frames.iter().map(|f| f.1 as f64).sum::<f64>() / n as f64;
+    let (total, slow) = frames.iter().fold((0.0f64, 0.0f64), |(total, slow), f| {
+        let ms = f.1 as f64;
+        (total + ms, if ms > STUTTER_FACTOR * mean { slow + ms } else { slow })
+    });
     let mut ms: Vec<f32> = frames.iter().map(|f| f.1).collect();
-    ms.sort_by(|a, b| b.total_cmp(a)); // slowest first
-    let low = |p: f32| {
+    let mut low = |p: f32| {
         let end = ((n as f64 * p as f64 / 100.0).round() as usize).min(n);
-        let slow = if end > 0 { ms[..end].iter().map(|v| *v as f64).sum::<f64>() / end as f64 } else { 0.0 };
+        if end < LOW_MIN_FRAMES {
+            return None;
+        }
+        // The slowest `end` frames to the front, in any order: a minute can hold 30,000 frames.
+        ms.select_nth_unstable_by(end - 1, |a, b| b.total_cmp(a));
+        let slow = ms[..end].iter().map(|v| *v as f64).sum::<f64>() / end as f64;
         (slow > 0.0).then(|| (1000.0 / slow) as f32)
     };
     RingStats {
         avg_fps: (mean > 0.0).then(|| (1000.0 / mean) as f32),
         lows: [low(pct[0]), low(pct[1])],
+        stutter: (total > 0.0).then(|| (100.0 * slow / total) as f32),
         span_secs: (frames[n - 1].0 - frames[0].0) as f32 / 10_000_000.0,
     }
 }
@@ -131,7 +153,7 @@ pub fn now_ticks() -> i64 {
 }
 
 impl History {
-    /// The ring's figures for the given cutoffs (percent of frames).
+    /// The window's figures for the given cutoffs (percent of frames).
     pub fn lows(&self, pct: [f32; 2]) -> RingStats {
         let key = (self.window.len(), self.window.back().map_or(0, |f| f.0));
         if let Some((n, t, p, stats)) = self.lows_cache.get() && (n, t) == key && p == pct {
@@ -160,6 +182,12 @@ impl History {
             self.hitch_seen = 0;
             self.bar.clear_warnings();
         }
+        // Lows of the two kinds of times can't be mixed: start over when frame generation goes on or off.
+        if frames.source != Source::Unsteady && frames.source != self.window_source && !frames.fp.is_empty() {
+            self.window_source = frames.source;
+            self.window.clear();
+            self.hitch_seen = 0;
+        }
         // The frame graph plots present-to-present times, as Special K and RTSS do: when frames reach the
         // screen also carries the scanout's own jitter, so a steady game drew a wobbling line. The
         // on-screen times are the fallback for a record without presents.
@@ -182,18 +210,22 @@ impl History {
             let rate = if measured > self.lag { 0.3 } else { 0.02 };
             self.lag = (self.lag + (measured - self.lag) * rate).clamp(MIN_LAG, MAX_LAG);
         }
-        // Present-to-present times for the pacing widget (what Special K measures).
+        // The same times for the pacing widget (what Special K measures).
         let newest_known = self.pframes.back().map_or(i64::MIN, |f| f.0);
         for &(t, ms) in &frames.fp {
             if t > newest_known {
                 self.pframes.push_back((t, ms));
-                self.window.push_back((t, ms));
+                if frames.source != Source::Unsteady {
+                    self.window.push_back((t, ms));
+                }
             }
         }
         while self.pframes.len() > GRAPH_KEEP {
             self.pframes.pop_front();
         }
-        while self.window.len() > RING_FRAMES {
+        // By the newest frame of any kind, so old figures don't stay while the times are unsteady.
+        let newest = self.pframes.back().map_or(0, |f| f.0);
+        while self.window.front().is_some_and(|f| f.0 < newest - LOWS_SPAN) {
             self.window.pop_front();
         }
         while self.frames.front().is_some_and(|f| (f.0 as f64) < now as f64 - GRAPH_SPAN - MAX_LAG - 1.0e7) {
@@ -250,21 +282,21 @@ impl History {
     /// forgets hitches older than a minute.
     pub fn note_hitches(&mut self) {
         // Nothing new since the last look: the answer would be the same.
-        if self.frames.back().is_none_or(|f| f.0 <= self.hitch_seen) {
+        if self.window.back().is_none_or(|f| f.0 <= self.hitch_seen) {
             return;
         }
-        let recent: Vec<f32> = self.frames.iter().rev().take(240).map(|f| f.1).collect();
+        let recent: Vec<f32> = self.window.iter().rev().take(240).map(|f| f.1).collect();
         if recent.len() < 30 {
             return;
         }
         let median = typical_frame(&recent);
         let seen = self.hitch_seen;
-        for &(t, ms) in self.frames.iter().filter(|f| f.0 > seen) {
+        for &(t, ms) in self.window.iter().rev().take_while(|f| f.0 > seen).collect::<Vec<_>>().into_iter().rev() {
             if ms > median * 2.0 {
                 self.hitches.push_back((t, ms));
             }
         }
-        self.hitch_seen = self.frames.back().map_or(seen, |f| f.0);
+        self.hitch_seen = self.window.back().map_or(seen, |f| f.0);
         let cut = self.hitch_seen - (60_000.0 * TICKS_PER_MS) as i64;
         while self.hitches.front().is_some_and(|h| h.0 < cut) {
             self.hitches.pop_front();
@@ -321,10 +353,43 @@ mod tests {
         assert!((r.avg_fps.unwrap() - 1000.0 / 10.12).abs() < 0.01);
         // The slowest 1% is 10 frames: nine at 20 ms and the 40 ms one, mean 22 ms. The 0.1% is the one at 40 ms.
         assert!((r.lows[0].unwrap() - 1000.0 / 22.0).abs() < 0.01, "{:?}", r.lows);
-        assert!((r.lows[1].unwrap() - 25.0).abs() < 0.01);
-        // Too few frames for a 0.1% low: no figure, as Special K shows none.
-        let few: VecDeque<(i64, f32)> = (0..100).map(|i| (i as i64 * 100_000, 10.0)).collect();
-        assert_eq!(ring_stats(&few, [1.0, 0.1]).lows[1], None);
+        // The 0.1% would be that one frame: no figure.
+        assert_eq!(r.lows[1], None);
+        // Of 10120 ms, the 40 ms frame is over 2.5 times the average.
+        assert!((r.stutter.unwrap() - 100.0 * 40.0 / 10120.0).abs() < 0.001, "{:?}", r.stutter);
+        // Twice the frames: the two slowest.
+        let twice: VecDeque<(i64, f32)> = frames.iter().chain(&frames).copied().collect();
+        assert!((ring_stats(&twice, [1.0, 0.1]).lows[1].unwrap() - 25.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn the_lows_cover_a_minute_of_one_kind_of_times() {
+        let rec = Record::parse("name=game");
+        let mut hist = History::default();
+        let start = now_ticks() - 100 * 10_000_000;
+        let mut t = start;
+        // `n` frames of `ms`, sent as `source`.
+        let mut send = |hist: &mut History, source: Source, n: usize, ms: f32| {
+            let fp = (0..n).map(|_| { t += (ms as f64 * TICKS_PER_MS) as i64; (t, ms) }).collect();
+            hist.ingest(&rec, Frames { fp, source, ..Default::default() });
+        };
+        // 90 s at 200 fps: the last minute is kept.
+        send(&mut hist, Source::Present, 18_000, 5.0);
+        assert_eq!(hist.lows(LOW_CUTOFFS).span_secs.round(), 60.0);
+        // Unsteady times go to the graphs, not to the lows.
+        send(&mut hist, Source::Unsteady, 10, 50.0);
+        assert_eq!(hist.lows(LOW_CUTOFFS).lows[0].map(f32::round), Some(200.0));
+        assert_eq!(hist.pframes.back().unwrap().1, 50.0);
+        // Frame generation: a fresh start with the times on screen.
+        send(&mut hist, Source::Screen, 300, 4.0);
+        assert_eq!(hist.lows(LOW_CUTOFFS).avg_fps.map(f32::round), Some(250.0));
+        assert_eq!(hist.lows(LOW_CUTOFFS).lows[0].map(f32::round), Some(250.0));
+        assert_eq!(hist.lows(LOW_CUTOFFS).lows[1], None, "300 frames are too few for a 0.1% low");
+        hist.note_hitches();
+        assert_eq!(hist.fresh_hitch(), None);
+        send(&mut hist, Source::Screen, 1, 30.0);
+        hist.note_hitches();
+        assert_eq!(hist.hitches.len(), 1);
     }
 
     #[test]

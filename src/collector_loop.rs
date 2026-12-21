@@ -5,15 +5,16 @@
 //!
 //! Fields: name, pid, status (only when there is nothing to show), mode, mode_ok (1 if the game is not
 //! composed by DWM), fps, real, ratio, fg_kind (whose frame generation), gpu_ms, cpu_ms, verdict,
-//! bound, lat, fg (1 while the game is in focus or still showing: at least 1/16 of its window not
+//! lost (1 while Windows drops tracing events, so the frame figures are incomplete), lat, fg (1 while the game is in focus or still showing: at least 1/16 of its window not
 //! covered by other windows), gwin (its window handle), mon (where the overlay goes on the game window's
 //! monitor, l,t,r,b: the whole monitor for a fullscreen or borderless game, else its work area),
 //! api, ms (average displayed frame time), pms (average time between presents), anim (animation
-//! error, ms), dropped (frames a second), input_age, t_sim / t_submit / t_present (CPU
+//! error, ms), dropped (frames a second), pc_lat (input to screen), t_sim / t_submit / t_present (CPU
 //! simulation, render submit and present spans of a frame, ms; Reflex games only), gpu_lat (Present()
 //! call to GPU work complete, ms; not for kernel-only presents), to_screen (present start to on
 //! screen, ms), cap (the fps a limiter holds the game to, when known), and hardware fields
-//! gpu_util, gpu_temp, gpu_power, vram_used, vram_total, vram_game, cpu_pct, cpu_game, ram_used,
+//! gpu_util, gpu_temp, gpu_power, vram_used, vram_total, vram_game, gpu_limit (what holds
+//! the GPU's clocks back), cpu_pct, cpu_core (the busiest core), cpu_game, vrr (its name, or off, where the display can), ram_used,
 //! ram_total, ram_game (GB, %, degrees C, W; sent even while waiting for a game). The frame times,
 //! present gaps and latency series travel beside the line as typed [`Frames`] samples.
 //!
@@ -22,7 +23,7 @@
 use crate::collector::{Collector, Stats};
 use crate::process::{foreground_pid, process_name};
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -33,7 +34,8 @@ const SEP: char = '\u{1f}';
 #[derive(Default, Clone)]
 pub struct Frames {
     pub ft: Vec<(i64, f32)>,        // displayed (or present) frame end time, frame time ms
-    pub fp: Vec<(i64, f32)>,        // present end time, present-to-present ms
+    pub fp: Vec<(i64, f32)>,        // frame end time, ms since the one before (see `Source`)
+    pub source: Source,             // what the times in `fp` are
     pub fl: [Vec<(i64, f32)>; 5],   // latency series: sim, submit, scan, cpu, gpu (absolute time, ms)
     pub reset: bool,                // game changed or status line: drop history
 }
@@ -47,6 +49,11 @@ impl Frames {
             self.fl.iter_mut().for_each(Vec::clear);
             self.reset = true;
         }
+        // One kind of times at a time.
+        if other.source != self.source {
+            self.fp.clear();
+            self.source = other.source;
+        }
         self.ft.extend(other.ft);
         self.fp.extend(other.fp);
         for (a, b) in self.fl.iter_mut().zip(other.fl) {
@@ -55,9 +62,42 @@ impl Frames {
     }
 }
 
+/// What the frame times are measured between.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub enum Source {
+    /// Present calls, as Special K and RTSS do.
+    #[default]
+    Present,
+    /// Frames reaching the screen, while frame generation runs: it presents in pairs, a generated frame
+    /// right after a real one, and spaces them out only on the way to the screen.
+    Screen,
+    /// Times to draw but not to judge by: events were lost, or frame generation runs and the screen times
+    /// are incomplete.
+    Unsteady,
+}
+
+/// How long after the game gets focus, or events were lost, the frame times are unsteady: the statistics
+/// look a second back.
+const SETTLE: Duration = Duration::from_millis(1200);
+
+/// Which frame times to send: `frame_gen` with screen times known for enough frames (`shown`) wants those.
+/// `settled`: focused, and nothing lost, for a while.
+fn source_of(frame_gen: bool, shown: bool, focused: bool, settled: bool, lost: bool) -> Source {
+    match (frame_gen, shown && focused && settled) {
+        _ if lost => Source::Unsteady,
+        (false, _) => Source::Present,
+        (true, true) => Source::Screen,
+        (true, false) => Source::Unsteady,
+    }
+}
+
 /// The newest timestamp sent of each frame series; only samples newer than these go out.
 struct FrameCursors {
     game: String,
+    /// When the game last lacked focus or events were lost.
+    unsteady: Option<Instant>,
+    /// Whether frame generation runs, and since when the ratio says otherwise.
+    frame_gen: (bool, Option<Instant>),
     ft: i64,
     fp: i64,
     fl: [i64; 5],
@@ -65,12 +105,25 @@ struct FrameCursors {
 
 impl Default for FrameCursors {
     fn default() -> Self {
-        FrameCursors { game: String::new(), ft: i64::MIN, fp: i64::MIN, fl: [i64::MIN; 5] }
+        FrameCursors { game: String::new(), unsteady: None, frame_gen: (false, None), ft: i64::MIN, fp: i64::MIN, fl: [i64::MIN; 5] }
     }
 }
 
 impl FrameCursors {
+    /// Whether frame generation runs, by the ratio of presented to real frames. A change counts once it has
+    /// lasted a second: the ratio wavers when the frame rate jumps.
+    fn frame_gen(&mut self, now_on: bool) -> bool {
+        let (on, since) = &mut self.frame_gen;
+        if now_on == *on {
+            *since = None;
+        } else if since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(1) {
+            (*on, *since) = (now_on, None);
+        }
+        *on
+    }
+
     fn reset(&mut self) {
+        self.frame_gen = (false, None);
         self.ft = i64::MIN;
         self.fp = i64::MIN;
         self.fl = [i64::MIN; 5];
@@ -83,6 +136,8 @@ struct HwWorker {
     nvml: Option<crate::hw::Nvml>,
     gpu_mem: Option<crate::hw::GpuProcessMemory>,
     system: crate::hw::System,
+    slowdowns: crate::hw::Slowdowns,
+    vrr: Option<crate::vrr::Vrr>,
 }
 unsafe impl Send for HwWorker {}
 
@@ -120,10 +175,12 @@ pub fn run(stop: &AtomicBool, on_line: &mut dyn FnMut(&str, Frames) -> bool) -> 
     // ms): this loop only picks up the latest fields and says which game to look at.
     let hw_fields = Arc::new(Mutex::new(String::new()));
     let hw_pid = Arc::new(AtomicU32::new(0));
+    let hw_window = Arc::new(AtomicIsize::new(0));
     let hw_stop = HwStop(Arc::new(AtomicBool::new(false)));
     {
         let (fields, pid_cell, stop_flag) = (hw_fields.clone(), hw_pid.clone(), hw_stop.0.clone());
-        let worker = HwWorker { nvml, gpu_mem, system };
+        let worker = HwWorker { nvml, gpu_mem, system, slowdowns: Default::default(), vrr: crate::vrr::Vrr::open() };
+        let window_cell = hw_window.clone();
         std::thread::spawn(move || {
             crate::thread_cpu::name_current("hardware");
             let mut worker = worker; // the whole struct moves, not its fields one by one
@@ -136,7 +193,16 @@ pub fn run(stop: &AtomicBool, on_line: &mut dyn FnMut(&str, Frames) -> bool) -> 
                 if let (Some(g), Some(v)) = (gpu.as_mut(), game_vram) {
                     g.vram_game_gb = Some(v);
                 }
-                let text = hw_record(gpu, worker.system.read(game_pid));
+                if let Some(g) = gpu.as_mut() {
+                    g.slowdown = worker.slowdowns.add(g.slowdown);
+                }
+                let mut text = hw_record(gpu, worker.system.read(game_pid));
+                let window = window_cell.load(Ordering::Relaxed);
+                if window != 0
+                    && let Some(state) = worker.vrr.as_ref().and_then(|v| v.state_at(windows::Win32::Foundation::HWND(window as *mut _)))
+                {
+                    let _ = write!(text, "{SEP}vrr={state}");
+                }
                 *fields.lock().unwrap_or_else(|e| e.into_inner()) = text;
                 std::thread::sleep(HW_INTERVAL);
             }
@@ -154,6 +220,10 @@ pub fn run(stop: &AtomicBool, on_line: &mut dyn FnMut(&str, Frames) -> bool) -> 
     // API and frame generation as last detected for a pid.
     let mut detected: Option<Detected> = None;
     let mut cursors = FrameCursors::default();
+    let mut thread_load = crate::thread_load::ThreadLoad::default();
+    // Off again after a restart, so it is not left running by mistake.
+    crate::frame_log::set_on(false);
+    let mut frame_log = crate::frame_log::FrameLog::default();
     // The game's window (handle, area, whether it is in front), looked up a few times a second: each
     // lookup walks every window on the desktop.
     let mut win_info: Option<(Instant, u32, WindowInfo)> = None;
@@ -208,7 +278,12 @@ pub fn run(stop: &AtomicBool, on_line: &mut dyn FnMut(&str, Frames) -> bool) -> 
         let mut line = match game {
             Some((pid, last_frames)) => {
                 let detail = detail_at.is_none_or(|(p, t)| p != pid || t.elapsed() >= SCAN_INTERVAL);
-                let stats = collector.stats(pid, detail);
+                let mut stats = collector.stats(pid, detail);
+                if let Some(st) = stats.as_mut().filter(|st| st.real_fps.is_none())
+                    && let Some(share) = thread_load.busiest(pid)
+                {
+                    st.apply_thread_load(share);
+                }
                 if detail && stats.as_ref().is_some_and(|s| s.presented_fps > 0) {
                     detail_at = Some((pid, Instant::now()));
                 }
@@ -252,7 +327,9 @@ pub fn run(stop: &AtomicBool, on_line: &mut dyn FnMut(&str, Frames) -> bool) -> 
         if let Some((l, t, r, b)) = window.and_then(|w| w.area) {
             line += &format!("{SEP}mon={l},{t},{r},{b}");
         }
+        frame_log.tick(&collector, game.map(|(pid, _)| pid), |pid| process_name(pid).unwrap_or_else(|| format!("pid {pid}")));
         hw_pid.store(game.map_or(0, |(pid, _)| pid), Ordering::Relaxed);
+        hw_window.store(window.and_then(|w| w.handle).unwrap_or(0), Ordering::Relaxed);
         crate::thread_cpu::FOLLOWED_PID.store(game.map_or(0, |(pid, _)| pid), Ordering::Relaxed);
         line += &hw_fields.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(win) = window.and_then(|w| w.handle) {
@@ -434,21 +511,21 @@ fn record(pid: u32, focused: bool, stats: Option<Stats>, apis: &mut crate::hw::A
     if let Some(v) = st.verdict() {
         field("verdict", v.into());
     }
-    if let Some(b) = st.bound() {
-        field("bound", b.into());
-    }
     if let Some(cap) = st.cap_fps() {
         field("cap", format!("{cap:.0}"));
     }
     field("pms", format!("{:.3}", st.present_avg_ms));
-    // Figures built on when frames reach the screen (animation error, dropped frames, scanout) only
-    // while the game has focus: without it Windows handles its frames differently and screen times go
-    // missing, so shown frames read as dropped and the other figures are off.
-    if let Some(a) = st.anim_error_ms.filter(|_| focused) {
+    // Without focus Windows may compose the game's frames and some screen times go missing. The animation
+    // error compares two frames that were shown, whatever came between, so it only needs most of them;
+    // dropped frames would count every missing one, so they need the focus.
+    if let Some(a) = st.anim_error_ms.filter(|_| st.displayed_fps * 2 > st.presented_fps && !st.lost) {
         field("anim", format!("{a:.2}"));
     }
-    if focused {
+    if focused && !st.lost {
         field("dropped", st.dropped.to_string());
+    }
+    if st.lost {
+        field("lost", "1".into());
     }
     if let Some(l) = st.latency_ms {
         field("lat", format!("{l:.2}"));
@@ -463,25 +540,30 @@ fn record(pid: u32, focused: bool, stats: Option<Stats>, apis: &mut crate::hw::A
     if let Some(g) = st.render_present_ms {
         field("gpu_lat", format!("{g:.2}"));
     }
-    if let Some(t) = st.to_screen_ms.filter(|_| focused) {
+    if let Some(t) = st.to_screen_ms {
         field("to_screen", format!("{t:.2}"));
     }
-    if let Some(a) = st.input_age_ms {
-        field("input_age", format!("{a:.2}"));
+    if let Some(l) = st.pc_latency_ms {
+        field("pc_lat", format!("{l:.2}"));
     }
-    // The frame graph plots present-to-present times when there are any, else displayed frame times.
+    // The frame times: between presents, or on screen with frame generation. Without presents, whatever
+    // was displayed.
+    if !focused || st.lost {
+        cursors.unsteady = Some(Instant::now());
+    }
+    let settled = cursors.unsteady.is_none_or(|t| t.elapsed() >= SETTLE);
+    let frame_gen = cursors.frame_gen(st.frame_gen_ratio().is_some_and(|r| r > 1.05));
+    frames.source = source_of(frame_gen, st.displayed_fps * 2 > st.presented_fps, focused, settled, st.lost);
     if st.present_gaps.is_empty() {
         send_new(&st.frame_times, &mut cursors.ft, &mut frames.ft);
+    } else if frames.source == Source::Screen {
+        send_new(&st.frame_times, &mut cursors.fp, &mut frames.fp);
     } else {
         send_new(&st.present_gaps, &mut cursors.fp, &mut frames.fp);
     }
     // Per-frame stage times for the latency graph.
     let pts = &st.frame_pts;
     for (i, series) in [&pts.sim, &pts.submit, &pts.scanout, &pts.cpu, &pts.gpu].into_iter().enumerate() {
-        // Without focus screen times go missing (see above).
-        if i == 2 && !focused {
-            continue;
-        }
         send_new(series, &mut cursors.fl[i], &mut frames.fl[i]);
     }
     r
@@ -516,6 +598,9 @@ fn hw_record(gpu: Option<crate::hw::GpuReadout>, sys: crate::hw::SystemReadout) 
         if let Some(v) = g.power_w {
             field("gpu_power", format!("{v:.0}"));
         }
+        if let Some(v) = crate::hw::slowdown_name(g.slowdown) {
+            field("gpu_limit", v.into());
+        }
         if let (Some(used), Some(total)) = (g.vram_used_gb, g.vram_total_gb) {
             field("vram_used", format!("{used:.1}"));
             field("vram_total", format!("{total:.1}"));
@@ -526,6 +611,9 @@ fn hw_record(gpu: Option<crate::hw::GpuReadout>, sys: crate::hw::SystemReadout) 
     }
     if let Some(v) = sys.cpu_pct {
         field("cpu_pct", format!("{v:.0}"));
+    }
+    if let Some(v) = sys.core_pct {
+        field("cpu_core", format!("{v:.0}"));
     }
     if let Some(v) = sys.cpu_game_pct {
         field("cpu_game", format!("{v:.0}"));
@@ -551,6 +639,25 @@ fn strip_exe(name: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_generation_is_judged_by_its_screen_times() {
+        // (frame generation, shown, focused, settled, lost)
+        assert_eq!(source_of(false, false, false, false, false), Source::Present);
+        assert_eq!(source_of(true, true, true, true, false), Source::Screen);
+        assert_eq!(source_of(true, true, false, true, false), Source::Unsteady, "without focus screen times go missing");
+        assert_eq!(source_of(true, true, true, false, false), Source::Unsteady, "just focused");
+        assert_eq!(source_of(true, false, true, true, false), Source::Unsteady, "composed: few screen times");
+        assert_eq!(source_of(false, true, true, true, true), Source::Unsteady, "events lost");
+        // A ratio that wavers for a moment changes nothing.
+        let mut c = FrameCursors::default();
+        assert!(!c.frame_gen(true));
+        assert!(!c.frame_gen(false));
+        assert!(!c.frame_gen(true));
+        c.frame_gen.1 = Instant::now().checked_sub(Duration::from_secs(2));
+        assert!(c.frame_gen(true));
+        assert!(c.frame_gen(false));
+    }
 
     #[test]
     fn a_frame_in_overlapping_windows_is_sent_once() {

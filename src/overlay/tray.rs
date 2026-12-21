@@ -14,6 +14,7 @@ pub const WM_TRAY: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
 pub const CMD_SETTINGS: usize = 1;
 pub const CMD_TOGGLE: usize = 2;
 pub const CMD_QUIT: usize = 3;
+pub const CMD_LOG: usize = 4;
 pub static TRAY_SETTINGS: AtomicBool = AtomicBool::new(false);
 pub static TRAY_TOGGLE: AtomicBool = AtomicBool::new(false);
 pub static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
@@ -110,7 +111,7 @@ pub unsafe fn show_tray_menu(hwnd: HWND) {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::POINT;
     use windows::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, MF_SEPARATOR, MF_STRING, PostMessageW,
+        AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, MF_CHECKED, MF_SEPARATOR, MF_STRING, PostMessageW,
         SetForegroundWindow, TrackPopupMenu, TPM_BOTTOMALIGN, TPM_RIGHTBUTTON, WM_NULL,
     };
     let Ok(menu) = CreatePopupMenu() else { return };
@@ -125,6 +126,8 @@ pub unsafe fn show_tray_menu(hwnd: HWND) {
     let toggle = label("Show / hide overlay", &keys.toggle);
     let quit: Vec<u16> = "Quit".encode_utf16().chain([0]).collect();
     let _ = AppendMenuW(menu, MF_STRING, CMD_TOGGLE, PCWSTR(toggle.as_ptr()));
+    let log = if kasumi::frame_log::is_on() { MF_STRING | MF_CHECKED } else { MF_STRING };
+    let _ = AppendMenuW(menu, log, CMD_LOG, w!("Log frames to a file"));
     let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT, PCWSTR(quit.as_ptr()));
     let mut pt = POINT::default();
     if GetCursorPos(&mut pt).is_ok() {
@@ -160,7 +163,8 @@ pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
         WM_COMMAND => {
             match wparam.0 & 0xFFFF {
                 CMD_SETTINGS => TRAY_SETTINGS.store(true, Ordering::Relaxed),
-                CMD_TOGGLE => TRAY_TOGGLE.store(true, Ordering::Relaxed),
+                CMD_LOG => kasumi::frame_log::set_on(!kasumi::frame_log::is_on()),
+            CMD_TOGGLE => TRAY_TOGGLE.store(true, Ordering::Relaxed),
                 CMD_QUIT => PostQuitMessage(0),
                 _ => {}
             }

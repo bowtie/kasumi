@@ -91,6 +91,7 @@ struct Overlay {
 
 pub unsafe fn run(text: &Mutex<(u64, String, Frames)>, settings: &mut Option<SettingsProcess>) -> Result<()> {
     let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    surface::without_input_method();
     let instance = GetModuleHandleW(None)?;
     RegisterClassW(&WNDCLASSW {
         lpfnWndProc: Some(wndproc),

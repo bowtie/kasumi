@@ -6,7 +6,7 @@ use crate::overlay::gfx::Gfx;
 use crate::overlay::history::{History, LOW_CUTOFFS, Record};
 use crate::overlay::painter::Painter;
 use crate::overlay::style::{lows_color, mix_rgb, rect, rgb, th};
-use crate::overlay::widget::{frame_gen_color, frame_gen_label};
+use crate::overlay::widget::{frame_gen_color, frame_gen_label, lost_notice};
 use kasumi::config::{BAR_HEIGHT, BAR_PAD, BAR_RADIUS, BAR_SEP, BarGroup, Config};
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::Dxgi::DXGI_PRESENT;
@@ -332,13 +332,7 @@ fn game_groups(rec: &Record, hist: &History, cfg: &Config, limit: [f32; 2], fram
     };
     let ring = hist.lows(LOW_CUTOFFS);
     let frame_gen = frame_gen_label(rec);
-    // What the lows are judged against. Under frame generation the presents come in pairs, a
-    // generated frame right after each real one, so the slowest gaps are about one real frame
-    // apart: judged against the generated rate they would always look bad.
-    let fps_avg = match (&frame_gen, rec.f("real")) {
-        (Some(_), Some(real)) => real,
-        _ => ring.avg_fps.or(rec.f("fps")).unwrap_or(0.0),
-    };
+    let fps_avg = ring.avg_fps.or(rec.f("fps")).unwrap_or(0.0);
     let groups = cfg.bar_groups();
     let mut out = Vec::new();
     for &group in &groups {
@@ -358,8 +352,9 @@ fn game_groups(rec: &Record, hist: &History, cfg: &Config, limit: [f32; 2], fram
                     (Some(_), Some(real)) => format!("{real:.0}"),
                     _ => rec.s("fps").unwrap_or("0").into(),
                 };
-                chip("FPS", fps, th().green, th().fg, 0.0)
+                chip("FPS", fps, th().green, if lost_notice(rec).is_some() { th().yellow } else { th().fg }, 0.0)
             }
+            BarGroup::Api if lost_notice(rec).is_some() => badge("DATA LOST", th().orange),
             BarGroup::Api => match rec.s("api") {
                 Some(api) => badge(api_short(api), th().blue),
                 None => continue,

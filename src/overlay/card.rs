@@ -4,7 +4,7 @@ use crate::overlay::gfx::Gfx;
 use crate::overlay::history::{History, LOW_CUTOFFS, Record};
 use crate::overlay::painter::Painter;
 use crate::overlay::style::{load_color, lows_color, rect, rgb, temp_color, th};
-use crate::overlay::widget::{frame_gen_color, frame_graph, PAD};
+use crate::overlay::widget::{frame_gen_color, frame_graph, gpu_limit, lost_notice, mode_text, PAD, with_limit};
 use kasumi::config::{Config, PANEL_RADIUS};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Dxgi::DXGI_PRESENT;
@@ -62,8 +62,10 @@ pub unsafe fn draw(gfx: &Gfx, rec: &Record, hist: &mut History, w: f32, cfg: &Co
     // Header: render API and display mode.
     let api = rec.s("api").unwrap_or("Kasumi");
     p.text(api, &g.f_head, PAD, 24.0, th().blue)?;
-    if let Some(mode) = rec.s("mode") {
-        let ok = rec.s("mode_ok") == Some("1");
+    let lost = lost_notice(rec);
+    let mode = rec.s("mode").map(|m| mode_text(rec, m, false));
+    if let Some(mode) = lost.or(mode.as_deref()) {
+        let ok = lost.is_none() && rec.s("mode_ok") == Some("1");
         let mw = p.width(mode, &g.f_head)?;
         p.text(mode, &g.f_head, w - PAD - mw, 24.0, if ok { th().green } else { th().orange })?;
     }
@@ -104,7 +106,7 @@ pub unsafe fn draw(gfx: &Gfx, rec: &Record, hist: &mut History, w: f32, cfg: &Co
             // 1% and 0.1% lows on the right: the labels line up in one column and the values under
             // each other, so the two rows read as a table.
             if cfg.show_lows {
-                // Special K's lows, the same figures as the frame pacing widget's.
+                // The same figures as the frame pacing widget's.
                 let ring = hist.lows(LOW_CUTOFFS);
                 let avg = ring.avg_fps.or(rec.f("fps")).unwrap_or(0.0);
                 let rows: Vec<(&str, String, f32, bool, f32)> = [("1%", ring.lows[0], mid - 11.0, true), ("0.1%", ring.lows[1], mid + 11.0, false)]
@@ -132,6 +134,7 @@ pub unsafe fn draw(gfx: &Gfx, rec: &Record, hist: &mut History, w: f32, cfg: &Co
 
     // Hardware rows. The limit chip marks the CPU or GPU when it sets the frame rate.
     let verdict = rec.s("verdict");
+    let limit = gpu_limit(rec);
     let row = |label: &str, color: u32, cy: f32, limit: bool| -> Result<()> {
         if limit {
             let lw = p.width(label, &g.f_head)?;
@@ -153,10 +156,12 @@ pub unsafe fn draw(gfx: &Gfx, rec: &Record, hist: &mut History, w: f32, cfg: &Co
             p.value_unit(&format!("{ms:.1}"), "ms", COLS[1], cy, th().fg)?;
         }
         if let Some(t) = rec.s("gpu_temp") {
-            p.value_unit(t, "°C", COLS[2], cy, t.parse().map_or(th().fg, temp_color))?;
+            let color = if limit == Some("heat limit") { th().orange } else { t.parse().map_or(th().fg, temp_color) };
+            p.value_unit(t, "°C", COLS[2], cy, color)?;
         }
         if let Some(pw) = rec.s("gpu_power") {
-            p.value_unit(pw, "W", COLS[3], cy, th().fg)?;
+            let limited = matches!(limit, Some("power limit" | "PSU limit"));
+            p.value_unit(pw, "W", COLS[3], cy, if limited { th().orange } else { th().fg })?;
         }
         p.area(spark(cy), hist.gpu.as_slices(), 100.0, th().teal)?;
         cy += 32.0;
@@ -171,9 +176,14 @@ pub unsafe fn draw(gfx: &Gfx, rec: &Record, hist: &mut History, w: f32, cfg: &Co
         if let Some(ms) = rec.f("cpu_ms") {
             p.value_unit(&format!("{ms:.1}"), "ms", COLS[1], cy, th().fg)?;
         }
-        if let Some(gp) = rec.s("cpu_game") {
-            p.value_unit(gp, "%", COLS[2], cy, th().dim)?;
-            p.text("game", &g.f_small, COLS[2] + 6.0, cy + 2.0, th().comment)?;
+        // The game's share, and the busiest core: a game held up by one thread shows there, not in the
+        // whole CPU's load.
+        for (value, name, dy) in [(rec.f("cpu_game"), "game", -7.0), (rec.f("cpu_core"), "top core", 7.0)] {
+            if let Some(v) = value {
+                let color = if name == "game" || v < 80.0 { th().dim } else { load_color(v) };
+                p.text_right(&format!("{v:.0}%"), &g.f_small, COLS[2], cy + dy, color)?;
+                p.text(name, &g.f_small, COLS[2] + 6.0, cy + dy, th().comment)?;
+            }
         }
         p.area(spark(cy), hist.cpu.as_slices(), 100.0, th().orange)?;
         cy += 32.0;
@@ -210,9 +220,10 @@ pub unsafe fn draw(gfx: &Gfx, rec: &Record, hist: &mut History, w: f32, cfg: &Co
             }
         }
         if cfg.show_verdict && let Some(v) = verdict {
-            let vw = p.width(v, &g.f_small)?;
+            let text = with_limit(v, limit);
+            let vw = p.width(&text, &g.f_small)?;
             let color = if matches!(v, "balanced" | "frame cap" | "vsync") { th().green } else { th().orange };
-            p.text(v, &g.f_small, w - PAD - vw, footer_cy, color)?;
+            p.text(&text, &g.f_small, w - PAD - vw, footer_cy, color)?;
         }
     }
 

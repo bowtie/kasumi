@@ -5,7 +5,7 @@ use crate::overlay::history::{History, LOW_CUTOFFS, now_ticks, Record};
 use crate::overlay::painter::Painter;
 use crate::overlay::style::{heat, rect, rgb, th};
 use crate::overlay::surface::refresh_hz;
-use crate::overlay::widget::{fill_under, frame_points, gridline, labelled, labelled_right, PAD, widget_frame};
+use crate::overlay::widget::{fill_under, frame_points, gridline, labelled, labelled_right, lost_notice, mode_text, PAD, widget_frame};
 use kasumi::config::Config;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Dxgi::DXGI_PRESENT;
@@ -75,14 +75,26 @@ pub unsafe fn draw_pacing(gfx: &Gfx, rec: &Record, hist: &mut History, w: f32, h
     let shown = widget_frame(&p, rec, "Frame pacing", None, w, h, cfg)?;
     // Title row, right to left as Special K's status line: the present latency (present call to on
     // screen), how frames reach the screen (orange when DWM composes them) and the API, spaced apart.
-    if shown && let Some(mode) = rec.s("mode") {
+    let lost = lost_notice(rec);
+    if shown && let Some(notice) = lost {
+        p.text_right(notice, &g.f_text, w - PAD, 22.0, th().orange)?;
+    } else if shown && let Some(mode) = rec.s("mode") {
         let mut x = w - PAD;
         if let Some(t) = rec.f("to_screen") {
             x = labelled_right(&p, x, 22.0, "Present", &format!("{t:.2}"), "ms", th().fg)? - 16.0;
         }
-        x = p.text_right(mode, &g.f_text, x, 22.0, if rec.s("mode_ok") == Some("1") { th().dim } else { th().orange })? - 16.0;
+        let mode = mode_text(rec, mode, true);
+        x = p.text_right(&mode, &g.f_text, x, 22.0, if rec.s("mode_ok") == Some("1") { th().dim } else { th().orange })? - 16.0;
         if let Some(api) = rec.s("api") {
-            p.text_right(api, &g.f_text, x, 22.0, th().fg)?;
+            // Clear of the title: shortened, or left out (the panel names it too), when there is no room.
+            let title_end = PAD + p.width("Frame pacing", &g.f_head)? + 8.0;
+            let short = api.replace("Direct3D ", "D3D");
+            for name in [api, &short] {
+                if p.width(name, &g.f_text)? <= x - title_end {
+                    p.text_right(name, &g.f_text, x, 22.0, th().fg)?;
+                    break;
+                }
+            }
         }
     }
     if shown {
@@ -136,6 +148,10 @@ pub unsafe fn draw_pacing(gfx: &Gfx, rec: &Record, hist: &mut History, w: f32, h
         let fps = if avg_ms > 0.0 { 1000.0 / avg_ms } else { 0.0 };
         let x = labelled(&p, PAD, 122.0, "Average frame time:", &format!("{avg_ms:.3}"), "ms", th().fg)?;
         p.text(&format!("target {target:.3}"), &g.f_unit, x + 12.0, 122.5, th().comment)?;
+        if let Some(stutter) = ring.stutter {
+            let color = if stutter >= 1.0 { th().orange } else { th().fg };
+            labelled_right(&p, w - PAD, 122.0, "Stutter:", &format!("{stutter:.1}"), "% of time", color)?;
+        }
         let to_screen = rec.f("to_screen");
         if let Some(total) = match (rec.f("lat"), to_screen) {
             (Some(lat), ts) => Some(lat + ts.unwrap_or(0.0)),

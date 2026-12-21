@@ -273,7 +273,7 @@ pub(super) fn preview_panel(cfg: &Config) -> Div {
         abs_text(14.0, 24.0, "Direct3D 12", 17.0, semibold, rgb(th().blue), 24.0).into_any_element(),
     );
     el.push(
-        abs_right_text(PREVIEW_W - 14.0, 24.0, "Independent flip", 17.0, semibold, rgb(th().green), 24.0)
+        abs_right_text(PREVIEW_W - 14.0, 24.0, "Independent flip (VRR)", 17.0, semibold, rgb(th().green), 24.0)
             .into_any_element(),
     );
     el.push(
@@ -421,7 +421,10 @@ pub(super) fn preview_panel(cfg: &Config) -> Div {
         el.push(row_label("CPU", th().orange, cy, verdict == "CPU bound").into_any_element());
         el.push(value_unit(146.0, cy, "64", "%", rgb(load_color(64.0))).into_any_element());
         el.push(value_unit(214.0, cy, "6.1", "ms", rgb(th().fg)).into_any_element());
-        el.push(value_unit(330.0, cy, "31", "% game", rgb(th().dim)).into_any_element());
+        for (value, name, dy, color) in [("31%", "game", -7.0, th().dim), ("86%", "top core", 7.0, load_color(86.0))] {
+            el.push(abs_right_text(266.0, cy + dy, value, 12.0, medium, rgb(color), 20.0).into_any_element());
+            el.push(abs_text(272.0, cy + dy, name, 12.0, medium, rgb(th().comment), 20.0).into_any_element());
+        }
         el.push(area_canvas(
             342.0,
             cy - 11.0,
@@ -636,6 +639,7 @@ pub(super) fn preview_pacing(cfg: &Config) -> Div {
         }
     }
     el.push(text_run(14.0, 304.0, 8.0, vec![s("Variation:", 13.0, th().dim), s("0.210", 13.0, heat(0.02)), s("ms", 12.0, th().dim)]));
+    el.push(text_run_right(14.0, 122.0, vec![s("Stutter:", 13.0, th().dim), s("0.2", 13.0, th().fg), s("% of time", 12.0, th().dim)]));
     el.push(text_run_right(14.0, 144.0, vec![s("Anim error:", 13.0, th().dim), s("0.31", 13.0, th().fg), s("ms", 12.0, th().dim)]));
     el.push(text_run_right(14.0, 304.0, vec![s("141.8", 13.0, th().fg), s("FPS", 12.0, th().dim), s("± 0.0 frames", 12.0, th().comment)]));
     // Title row, right to left: the present latency, how frames reach the screen and the API, spaced apart.
@@ -649,8 +653,8 @@ pub(super) fn preview_pacing(cfg: &Config) -> Div {
             .gap(sp(16.0))
             .text_size(sp(13.0))
             .font_weight(FontWeight::MEDIUM)
-            .child(div().text_color(rgb(th().fg)).child("Direct3D 12"))
-            .child(div().text_color(rgb(th().dim)).child("Independent flip"))
+            .child(div().text_color(rgb(th().fg)).child("D3D12"))
+            .child(div().text_color(rgb(th().dim)).child("Independent flip (VRR)"))
             .child(
                 h_flex()
                     .gap(sp(4.0))
@@ -749,7 +753,7 @@ pub(super) fn preview_latency(cfg: &Config) -> Div {
         ("GPU busy", th().teal, "1.76"),
         ("CPU busy", th().orange, "0.60"),
         ("Total frame", th().fg, "1.91"),
-        ("Input age", th().fg, "1.70"),
+        ("PC latency", th().fg, "24.70"),
     ];
     for (i, (name, color, v)) in cells.into_iter().enumerate() {
         let (x0, cy) = (14.0 + (i % 3) as f32 * cw, 272.0 + (i / 3) as f32 * 24.0);

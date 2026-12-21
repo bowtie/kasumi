@@ -613,15 +613,27 @@ pub fn run() {
                         hide_window();
                         false
                     });
-                    // Should nothing be measured, show it anyway.
+                    crate::collector::startup_log("settings", "window opening");
+                    let view = cx.new(Settings::new);
+                    crate::collector::startup_log("settings", "view built");
+                    let settings = view.clone();
                     window.spawn(cx, async move |cx| {
+                        // A hidden window gets no paint messages, and it stays hidden until its page is
+                        // measured: draw it here.
+                        for _ in 0..5 {
+                            let revealed = cx.update(|window, cx| {
+                                window.draw(cx).clear(cx);
+                                settings.read(cx).revealed
+                            });
+                            if revealed.unwrap_or(true) {
+                                break;
+                            }
+                        }
+                        // Should nothing be measured, show it anyway.
                         cx.background_executor().timer(Duration::from_millis(900)).await;
                         let _ = cx.update(|window, _| window.activate_window());
                     })
                     .detach();
-                    crate::collector::startup_log("settings", "window opening");
-                    let view = cx.new(Settings::new);
-                    crate::collector::startup_log("settings", "view built");
                     cx.new(|cx| Root::new(view, window, cx))
                 },
             )

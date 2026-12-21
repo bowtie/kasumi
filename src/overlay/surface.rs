@@ -141,13 +141,11 @@ impl Surface {
         }
     }
 
-    /// Moves the window to `pos` and puts it directly above the game window, so other windows over the
-    /// game cover it too (without a game window it is topmost). The z-order is checked on every pass,
-    /// not only when the spot or a record changes: activating the game raises it above the overlay,
-    /// and waiting for the next record to put the overlay back blinks it behind the game.
+    /// Moves the window to `pos` and into its place in the z-order (see `above_game`), which is checked
+    /// on every pass, as other windows move without the overlay hearing of it.
     pub unsafe fn place(&mut self, pos: (i32, i32), game: Option<HWND>) {
         let moved = self.last_pos != Some(pos);
-        let wanted = above_game(self.hwnd, game);
+        let wanted = above_game(self.hwnd, game, (pos.0, pos.1, pos.0 + self.w as i32, pos.1 + self.h as i32));
         if wanted.is_none() {
             self.z_asked = None;
         }
@@ -166,18 +164,62 @@ impl Surface {
     }
 }
 
+/// Keeps Windows from giving this thread an input method window. Call before the first window is made. That
+/// hidden window belongs to the thread's first window (the panel). With another window over the game,
+/// Windows can make it topmost by itself, and then ignores, without an error, every request to make its
+/// owner topmost: the panel stayed below the game. The overlay takes no typing.
+pub unsafe fn without_input_method() {
+    let _ = windows::Win32::UI::Input::Ime::ImmDisableIME(0);
+}
+
 /// How soon an insert into the z-order that did not take is tried again.
 pub const Z_RETRY: Duration = Duration::from_millis(100);
 
-/// Where to insert `hwnd` so it sits directly above the game window, ignoring our own windows:
-/// inside the game's z-order band. `None` if it already sits there. Without a game window: topmost.
-pub unsafe fn above_game(hwnd: HWND, game: Option<HWND>) -> Option<HWND> {
+/// Whether a window the user can see lies between the game and the topmost windows, over `area` (left,
+/// top, right, bottom).
+unsafe fn covered(game: HWND, area: (i32, i32, i32, i32)) -> bool {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+    use windows::Win32::UI::WindowsAndMessaging::{GW_HWNDPREV, GWL_EXSTYLE, GetClassNameW, GetWindow, GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindowVisible};
+    let mut above = GetWindow(game, GW_HWNDPREV).ok();
+    while let Some(w) = above {
+        if GetWindowLongPtrW(w, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 {
+            return false;
+        }
+        let mut r = RECT::default();
+        if IsWindowVisible(w).as_bool()
+            && !IsIconic(w).as_bool()
+            && GetWindowRect(w, &mut r).is_ok()
+            && r.left < area.2 && r.right > area.0 && r.top < area.3 && r.bottom > area.1
+        {
+            let mut class = [0u16; 32];
+            let n = GetClassNameW(w, &mut class).max(0) as usize;
+            // Suspended apps and other desktops' windows stay in the list, visible but cloaked.
+            let mut cloaked = 0u32;
+            let _ = DwmGetWindowAttribute(w, DWMWA_CLOAKED, (&mut cloaked as *mut u32).cast(), 4);
+            if cloaked == 0 && String::from_utf16_lossy(&class[..n.min(32)]) != "KasumiWindow" {
+                return true;
+            }
+        }
+        above = GetWindow(w, GW_HWNDPREV).ok();
+    }
+    false
+}
+
+/// Where to insert `hwnd`, which is to lie over `area`; `None` if it is in its place. Topmost, so a click
+/// on the game, which raises the game over every ordinary window, never lifts it over the overlay (it
+/// blinked behind the game until the next pass). Only while another window covers that spot, directly
+/// above the game instead, ignoring our own windows, so that window covers the overlay too.
+pub unsafe fn above_game(hwnd: HWND, game: Option<HWND>, area: (i32, i32, i32, i32)) -> Option<HWND> {
     use windows::Win32::UI::WindowsAndMessaging::{GW_HWNDPREV, GWL_EXSTYLE, GetClassNameW, GetWindow, GetWindowLongPtrW, HWND_NOTOPMOST, HWND_TOP, IsWindow};
     let topmost = |w: HWND| GetWindowLongPtrW(w, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0;
     let Some(game) = game.filter(|g| IsWindow(Some(*g)).as_bool()) else {
         return (!topmost(hwnd)).then_some(HWND_TOPMOST);
     };
     let game_topmost = topmost(game);
+    if !game_topmost && !covered(game, area) {
+        return (!topmost(hwnd)).then_some(HWND_TOPMOST);
+    }
     // Left topmost from when there was no game: HWND_TOP alone would keep it in the topmost band, over
     // every other window and never next to the game.
     if !game_topmost && topmost(hwnd) {
@@ -246,34 +288,91 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_overlay_leaves_the_topmost_band_for_an_ordinary_game() {
+    fn the_overlay_is_topmost_until_a_window_covers_it() {
         use crate::overlay::tray::wndproc;
-        use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, RegisterClassW, SWP_NOMOVE, SWP_NOSIZE, WNDCLASSW};
+        use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, GWL_EXSTYLE, GetWindowLongPtrW, HWND_TOP, RegisterClassW, SWP_NOMOVE, SWP_NOSIZE, WNDCLASSW};
         unsafe {
             RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(wndproc), lpszClassName: w!("KasumiWindow"), ..Default::default() });
             let window = |class: PCWSTR| {
                 CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, class, w!("z-order test"), WS_POPUP, -3000, -3000, 4, 4, None, None, None, None).unwrap()
             };
-            let (game, overlay) = (window(w!("STATIC")), window(w!("KasumiWindow")));
-            // Without a game: topmost, once.
-            let insert = |after: HWND| SetWindowPos(overlay, Some(after), 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE).unwrap();
-            assert_eq!(above_game(overlay, None), Some(HWND_TOPMOST));
-            insert(HWND_TOPMOST);
-            assert_eq!(above_game(overlay, None), None);
-            // With one: a few inserts settle it (other programs' windows may move meanwhile).
-            let mut settled = false;
+            let (game, cover, overlay) = (window(w!("STATIC")), window(w!("STATIC")), window(w!("KasumiWindow")));
+            let area = (-3000, -3000, -2996, -2996);
+            let insert = |w: HWND, after: HWND| SetWindowPos(w, Some(after), 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+            let topmost = || GetWindowLongPtrW(overlay, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0;
+            // Without a game, and over one that nothing covers: topmost, once.
+            assert_eq!(above_game(overlay, None, area), Some(HWND_TOPMOST));
+            assert_eq!(above_game(overlay, Some(game), area), Some(HWND_TOPMOST));
+            insert(overlay, HWND_TOPMOST).unwrap();
+            assert_eq!(above_game(overlay, None, area), None);
+            assert_eq!(above_game(overlay, Some(game), area), None);
+            // Activating the game raises it: the overlay needs no repair.
+            insert(game, HWND_TOP).unwrap();
+            assert_eq!(above_game(overlay, Some(game), area), None);
+            // A window over that spot: out of the topmost band. One elsewhere changes nothing.
+            insert(cover, HWND_TOP).unwrap();
+            let _ = ShowWindow(cover, SW_SHOWNOACTIVATE);
+            assert_eq!(above_game(overlay, Some(game), (-2000, -3000, -1996, -2996)), None);
+            // A few inserts settle it (other programs' windows may move meanwhile). Windows refuses a place
+            // next to an administrator's window, unless the test runs as administrator like Kasumi.
+            let (mut settled, mut refused) = (false, false);
             for _ in 0..10 {
-                match above_game(overlay, Some(game)) {
-                    Some(after) => insert(after),
+                match above_game(overlay, Some(game), area) {
+                    Some(after) => refused |= insert(overlay, after).is_err(),
                     None => {
                         settled = true;
                         break;
                     }
                 }
             }
-            let _ = DestroyWindow(overlay);
-            let _ = DestroyWindow(game);
-            assert!(settled, "the overlay must end up directly above the game");
+            let left = !topmost();
+            // Uncovered again: back to topmost.
+            let _ = ShowWindow(cover, SW_HIDE);
+            let back = above_game(overlay, Some(game), area);
+            for w in [overlay, cover, game] {
+                let _ = DestroyWindow(w);
+            }
+            assert!(left, "the overlay must leave the topmost band");
+            assert!(settled || refused, "the overlay must end up directly above the game");
+            assert_eq!(back, Some(HWND_TOPMOST));
+        }
+    }
+
+    /// The panel, the thread's first window, once stayed below a game that had been covered for a while.
+    #[test]
+    fn every_surface_is_topmost_over_a_game_that_was_covered() {
+        use crate::overlay::tray::wndproc;
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, GWL_EXSTYLE, GetWindowLongPtrW, HWND_TOP, RegisterClassW, SWP_NOMOVE, SWP_NOSIZE, WNDCLASSW};
+        unsafe {
+            without_input_method();
+            let instance = GetModuleHandleW(None).unwrap();
+            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: instance.into(), lpszClassName: w!("KasumiWindow"), ..Default::default() });
+            // A machine without a graphics device has no overlay either.
+            let Ok(shared) = crate::overlay::gfx::create_shared() else { return };
+            let mut surfaces = [w!("panel"), w!("pacing"), w!("latency")].map(|t| Surface::create(&shared, instance, t, (400.0, 300.0), 1.0).unwrap());
+            let window = || {
+                let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("STATIC"), w!("z-order test"), WS_POPUP, -6000, -6000, 900, 900, None, None, None, None).unwrap();
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                hwnd
+            };
+            let (game, cover) = (window(), window());
+            std::thread::sleep(Duration::from_millis(1200));
+            // The game comes to the front.
+            let _ = SetWindowPos(game, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+            for _ in 0..3 {
+                for s in &mut surfaces {
+                    s.set_shown(true);
+                    s.place((-5900, -5900), Some(game));
+                    s.reveal();
+                }
+                std::thread::sleep(Z_RETRY);
+            }
+            let topmost = surfaces.each_ref().map(|s| GetWindowLongPtrW(s.hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0);
+            for hwnd in surfaces.iter().map(|s| s.hwnd).chain([game, cover]) {
+                let _ = DestroyWindow(hwnd);
+            }
+            assert_eq!(topmost, [true; 3]);
         }
     }
 }

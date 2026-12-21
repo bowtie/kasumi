@@ -29,11 +29,59 @@ pub struct GpuReadout {
     pub vram_total_gb: Option<f64>,
     /// The game's own VRAM; NVML often cannot report it under Windows' driver model.
     pub vram_game_gb: Option<f64>,
+    /// What holds the GPU's clocks back, by NVML's bits (see `slowdown_name`).
+    pub slowdown: u64,
+}
+
+// NVML's reasons for lower clocks (nvmlClocksEventReason*).
+const SW_POWER_CAP: u64 = 0x4;
+const HW_SLOWDOWN: u64 = 0x8;
+const SW_THERMAL: u64 = 0x20;
+const HW_THERMAL: u64 = 0x40;
+const HW_POWER_BRAKE: u64 = 0x80;
+const BOARD_LIMIT: u64 = 0x200;
+const RELIABILITY: u64 = 0x400;
+
+/// The reason worth naming, most serious first. Idle and clocks set by the user are no slowdown.
+pub fn slowdown_name(reasons: u64) -> Option<&'static str> {
+    let any = |bits: u64| reasons & bits != 0;
+    if any(SW_THERMAL | HW_THERMAL) {
+        Some("heat limit")
+    } else if any(HW_POWER_BRAKE) {
+        Some("PSU limit")
+    } else if any(SW_POWER_CAP | BOARD_LIMIT) {
+        Some("power limit")
+    } else if any(HW_SLOWDOWN) {
+        Some("hardware limit")
+    } else if any(RELIABILITY) {
+        Some("voltage limit")
+    } else {
+        None
+    }
+}
+
+/// The reasons seen in at least half of the last four readings (two seconds): the driver reports some for a
+/// moment whenever the clocks change.
+#[derive(Default)]
+pub struct Slowdowns {
+    last: std::collections::VecDeque<u64>,
+}
+
+impl Slowdowns {
+    pub fn add(&mut self, reasons: u64) -> u64 {
+        self.last.push_back(reasons);
+        if self.last.len() > 4 {
+            self.last.pop_front();
+        }
+        (0..64).map(|b| 1u64 << b).filter(|bit| self.last.iter().filter(|r| *r & bit != 0).count() >= 2).sum()
+    }
 }
 
 #[derive(Default, Clone)]
 pub struct SystemReadout {
     pub cpu_pct: Option<f64>,
+    /// The busiest logical core.
+    pub core_pct: Option<f64>,
     pub cpu_game_pct: Option<f64>,
     pub ram_used_gb: f64,
     pub ram_total_gb: f64,
@@ -92,6 +140,7 @@ struct NvmlFns {
     power: unsafe extern "C" fn(Device, *mut u32) -> i32,
     memory: unsafe extern "C" fn(Device, *mut NvmlMemory) -> i32,
     memory_v2: Option<unsafe extern "C" fn(Device, *mut NvmlMemoryV2) -> i32>,
+    reasons: Option<unsafe extern "C" fn(Device, *mut u64) -> i32>,
     processes: Option<unsafe extern "C" fn(Device, *mut u32, *mut NvmlProcessInfo) -> i32>,
 }
 
@@ -132,6 +181,8 @@ impl Nvml {
                 power: sym!(s!("nvmlDeviceGetPowerUsage"))?,
                 memory: sym!(s!("nvmlDeviceGetMemoryInfo"))?,
                 memory_v2: sym!(s!("nvmlDeviceGetMemoryInfo_v2")),
+                // The newer of the two names (NVML 12) isn't in older drivers; both give the same.
+                reasons: sym!(s!("nvmlDeviceGetCurrentClocksThrottleReasons")),
                 processes: sym!(s!("nvmlDeviceGetGraphicsRunningProcesses_v3")),
             };
             if init() != NVML_SUCCESS {
@@ -160,6 +211,10 @@ impl Nvml {
             let mut mw = 0u32;
             if (f.power)(self.device, &mut mw) == NVML_SUCCESS {
                 r.power_w = Some(mw as f64 / 1000.0);
+            }
+            let mut reasons = 0u64;
+            if f.reasons.is_some_and(|f| f(self.device, &mut reasons) == NVML_SUCCESS) {
+                r.slowdown = reasons;
             }
             // Newer drivers report the memory the driver and firmware reserve; usable = total - reserved,
             // and "used" then counts only allocations. Older drivers: total and used as reported.
@@ -207,22 +262,66 @@ impl Drop for GameHandle {
     }
 }
 
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtQuerySystemInformation(class: u32, info: *mut core::ffi::c_void, len: u32, needed: *mut u32) -> i32;
+}
+const SYSTEM_PROCESSOR_PERFORMANCE: u32 = 8;
+
+/// SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION: one core's times so far, in 100 ns; kernel includes idle.
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct CoreTimes {
+    idle: i64,
+    kernel: i64,
+    user: i64,
+    dpc: i64,
+    interrupt: i64,
+    interrupts: u32,
+}
+
+/// Every logical core's times (of the first 64: Windows gives one processor group).
+fn core_times() -> Vec<CoreTimes> {
+    let mut cores = vec![CoreTimes::default(); 64];
+    let mut len = 0u32;
+    let size = std::mem::size_of::<CoreTimes>();
+    let status = unsafe { NtQuerySystemInformation(SYSTEM_PROCESSOR_PERFORMANCE, cores.as_mut_ptr().cast(), (size * cores.len()) as u32, &mut len) };
+    cores.truncate(if status == 0 { len as usize / size } else { 0 });
+    cores
+}
+
+/// The load of the busiest core between two readings, percent.
+fn busiest_core(before: &[CoreTimes], now: &[CoreTimes]) -> Option<f64> {
+    if before.len() != now.len() {
+        return None;
+    }
+    let load = |(b, n): (&CoreTimes, &CoreTimes)| {
+        let total = (n.kernel + n.user) - (b.kernel + b.user);
+        (total > 0).then(|| 100.0 * (1.0 - (n.idle - b.idle) as f64 / total as f64).clamp(0.0, 1.0))
+    };
+    before.iter().zip(now).filter_map(load).max_by(f64::total_cmp)
+}
+
 /// CPU usage (system and one process) and memory. Usage is measured between calls.
 pub struct System {
     last_sys: Option<(u64, u64)>, // (idle, kernel + user) in 100 ns
+    last_cores: Vec<CoreTimes>,
     game: Option<GameHandle>,
     cpus: f64,
 }
 
 impl Default for System {
     fn default() -> Self {
-        System { last_sys: None, game: None, cpus: std::thread::available_parallelism().map_or(1, |n| n.get()) as f64 }
+        System { last_sys: None, last_cores: Vec::new(), game: None, cpus: std::thread::available_parallelism().map_or(1, |n| n.get()) as f64 }
     }
 }
 
 impl System {
     pub fn read(&mut self, game_pid: Option<u32>) -> SystemReadout {
         let mut r = SystemReadout::default();
+        let cores = core_times();
+        r.core_pct = busiest_core(&self.last_cores, &cores);
+        self.last_cores = cores;
         unsafe {
             let (mut idle, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default());
             if GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)).is_ok() {
@@ -603,7 +702,33 @@ fn range_at(ranges: &[(usize, usize)], addr: usize) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{api_from_modules, api_from_stacks, frame_gen_from_modules};
+    use super::*;
+
+    #[test]
+    fn slowdowns_that_last_are_named() {
+        assert_eq!(slowdown_name(0x1), None, "idle");
+        assert_eq!(slowdown_name(0x4), Some("power limit"));
+        assert_eq!(slowdown_name(0x4 | 0x20), Some("heat limit"));
+        assert_eq!(slowdown_name(0x8 | 0x80), Some("PSU limit"));
+        assert_eq!(slowdown_name(0x8), Some("hardware limit"));
+        assert_eq!(slowdown_name(0x400), Some("voltage limit"));
+        let mut s = Slowdowns::default();
+        assert_eq!(s.add(0x8), 0, "seen once: a clock change");
+        assert_eq!(s.add(0x4), 0);
+        assert_eq!(s.add(0x4), 0x4);
+        assert_eq!(s.add(0x5), 0x4);
+        assert_eq!([s.add(0), s.add(0), s.add(0)], [0x4, 0x4, 0], "gone once it is in one of the four");
+    }
+
+    #[test]
+    fn the_busiest_core_sets_the_figure() {
+        let core = |idle: i64, kernel: i64, user: i64| CoreTimes { idle, kernel, user, ..Default::default() };
+        // Kernel time includes idle time: 100 passed on each; idle 90 and 20.
+        let (before, now) = ([core(0, 0, 0), core(50, 60, 40)], [core(90, 95, 5), core(70, 100, 100)]);
+        assert_eq!(busiest_core(&before, &now).map(f64::round), Some(80.0));
+        assert_eq!(busiest_core(&[], &now), None);
+        assert_eq!(core_times().len(), std::thread::available_parallelism().unwrap().get().min(64));
+    }
 
     #[test]
     fn the_present_path_beats_loaded_drivers() {

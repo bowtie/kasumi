@@ -105,6 +105,33 @@ pub unsafe fn frame_graph(p: &Painter, r: D2D_RECT_F, hist: &mut History) -> Res
     result
 }
 
+/// What holds the GPU's clocks back, when it is worth saying. Any card at full boost sits at its voltage
+/// limit, so that one only matters while the GPU sets the frame rate.
+pub fn gpu_limit(rec: &Record) -> Option<&str> {
+    rec.s("gpu_limit").filter(|l| *l != "voltage limit" || rec.s("verdict") == Some("GPU bound"))
+}
+
+/// The verdict with the GPU's limit after it.
+pub fn with_limit(verdict: &str, limit: Option<&str>) -> String {
+    limit.map_or(verdict.to_string(), |l| format!("{verdict} · {l}"))
+}
+
+/// The presentation mode with the variable refresh in brackets. `off` says so too while the display could
+/// but doesn't.
+pub fn mode_text(rec: &Record, mode: &str, off: bool) -> String {
+    match rec.s("vrr") {
+        Some("off") if off => format!("{mode} (VRR off)"),
+        None | Some("off") => mode.to_string(),
+        Some(name) => format!("{mode} ({name})"),
+    }
+}
+
+/// Shown in place of the presentation mode while Windows drops tracing events: the figures are then
+/// missing frames.
+pub fn lost_notice(rec: &Record) -> Option<&'static str> {
+    (rec.s("lost") == Some("1")).then_some("Windows lost data")
+}
+
 /// The background and title row shared by the widgets. Returns false when there is no game data to
 /// draw (the waiting text is drawn instead).
 pub unsafe fn widget_frame(p: &Painter, rec: &Record, title: &str, right: Option<(&str, u32)>, w: f32, h: f32, cfg: &Config) -> Result<bool> {

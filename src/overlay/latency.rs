@@ -6,7 +6,7 @@ use crate::overlay::history::{ease_rate, History, LAT_CPU, LAT_GPU, LAT_SCAN, LA
 use crate::overlay::names::{cpu_name, gpu_name};
 use crate::overlay::painter::Painter;
 use crate::overlay::style::{cpu_color, gpu_color, pt, rect, rgb, th};
-use crate::overlay::widget::{cell, fill_under, frame_points, gridline, PAD, widget_frame};
+use crate::overlay::widget::{cell, fill_under, frame_points, gpu_limit, gridline, lost_notice, PAD, widget_frame, with_limit};
 use kasumi::config::Config;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
@@ -137,7 +137,7 @@ pub unsafe fn draw_latency_graph(gfx: &Gfx, hist: &mut History, w: f32, h: f32, 
 
 /// Latency, laid out like Special K's: the GPU and CPU with the frame rate each could reach on its
 /// own; the graph of where a frame's time goes in its own layer above (see `draw_latency_graph`);
-/// under it the stage times in the colours of the lines, GPU latency, the frame total and input age,
+/// under it the stage times in the colours of the lines, GPU latency, the frame total and PC latency,
 /// and a bar of the latency's parts.
 pub unsafe fn draw_latency(gfx: &Gfx, rec: &Record, w: f32, h: f32, cfg: &Config) -> Result<bool> {
     let p = Painter::new(gfx, cfg.opacity);
@@ -152,12 +152,18 @@ pub unsafe fn draw_latency(gfx: &Gfx, rec: &Record, w: f32, h: f32, cfg: &Config
         chip(&p, x + 10.0, 22.0, cpu_name(), cpu_ms.map(|ms| format!("{:.1}", 1000.0 / ms)), cpu_color())?;
 
         // The verdict on the right of the header row: a chip in the colour of the one that limits.
-        if let Some(v) = rec.s("bound") {
+        let lost = lost_notice(rec);
+        if let Some(v) = lost.or(rec.s("verdict")) {
+            let cap = rec.s("cap").map(|c| format!("{c} fps cap"));
             let (label, color) = match v {
+                notice if lost.is_some() => (notice, th().orange),
+                "frame cap" => (cap.as_deref().unwrap_or("Frame cap"), th().green),
+                "vsync" => ("VSync", th().green),
                 "GPU bound" => ("GPU bound", gpu_color()),
                 "CPU bound" => ("CPU bound", cpu_color()),
                 _ => ("Balanced", th().green),
             };
+            let label = &with_limit(label, gpu_limit(rec).filter(|_| lost.is_none()));
             let lw = p.width(label, &g.f_text)?;
             p.rounded(rect(w - PAD - lw - 16.0, 11.0, w - PAD, 33.0), 6.0, color, 0.3)?;
             p.text(label, &g.f_text, w - PAD - lw - 8.0, 22.0, color)?;
@@ -186,12 +192,12 @@ pub unsafe fn draw_latency(gfx: &Gfx, rec: &Record, w: f32, h: f32, cfg: &Config
             ("GPU busy", gpu_color(), gpu_ms, false),
             ("CPU busy", cpu_color(), cpu_ms, false),
             ("Total frame", th().fg, total, false),
-            ("Input age", th().fg, ms("input_age"), true),
+            ("PC latency", th().fg, ms("pc_lat"), true),
         ]
         .into_iter()
         // Render (the frame up to present) stands in for the three Reflex stages when they are missing.
         .filter(|c| if reflex { c.0 != "Render" } else { !c.3 })
-        // Time to screen is not known while the game is out of focus: left out then.
+        // Time to screen is not known for every way of presenting: left out then.
         .filter(|c| c.0 != "To screen" || c.2.is_some())
         .map(|(n, c, v, _)| (n, c, v))
         .collect();
@@ -203,7 +209,7 @@ pub unsafe fn draw_latency(gfx: &Gfx, rec: &Record, w: f32, h: f32, cfg: &Config
             cell(&p, PAD + (i % 3) as f32 * cw, cw, 272.0 + (i / 3) as f32 * 24.0, name, color, &digits, unit, th().fg)?;
         }
         if !reflex {
-            p.text("Simulation, render submit, present and input age need a game with NVIDIA Reflex.", &g.f_unit, PAD, 320.0, th().comment)?;
+            p.text("Simulation, render submit, present and PC latency need a game with NVIDIA Reflex.", &g.f_unit, PAD, 320.0, th().comment)?;
         }
         // A bar of the latency's parts across the bottom, in the same colours, each as its share of
         // their sum, with no text (the cells above name and time them): the stages with Reflex; without it, the frame up
