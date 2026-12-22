@@ -1,7 +1,7 @@
 //! The look of the Bar, floating or attached to an edge as a Notch: its chips, their order and its sizes. The overlay
 //! (`src/overlay/bar.rs`) and the settings window's preview both draw from these.
 
-use crate::config::{BarGroup, Config};
+use crate::config::{BarGroup, Config, FpsShown};
 use crate::theme::{colors, mix};
 
 /// The Bar's sizes (96-dpi units).
@@ -61,9 +61,9 @@ pub fn sizes(notch: bool) -> BarSizes {
 }
 
 /// The groups the Bar can show, in its own order.
-pub const GROUPS: [BarGroup; 10] = {
+pub const GROUPS: [BarGroup; 9] = {
     use BarGroup::*;
-    [Api, FrameGen, Fps, Frame, Lows, Latency, Gpu, Cpu, Vram, Ram]
+    [Api, Fps, Frame, Lows, Latency, Gpu, Cpu, Vram, Ram]
 };
 
 /// The space between the groups `a` and `b`, which stand side by side: those that belong together are closer.
@@ -83,8 +83,11 @@ pub fn gap(a: BarGroup, b: BarGroup) -> f32 {
 pub fn sample(g: BarGroup, cfg: &Config) -> (&'static str, &'static str, &'static str) {
     match g {
         BarGroup::Api => ("DX12", "", ""),
-        BarGroup::FrameGen => ("DLSS", "142", ""),
-        BarGroup::Fps => ("FPS", "71", ""),
+        BarGroup::Fps => match cfg.fps_shown {
+            FpsShown::Both => ("DLSS", "142 / 71", ""),
+            FpsShown::Screen => ("DLSS", "142", ""),
+            FpsShown::Real => ("FPS", "71", ""),
+        },
         BarGroup::Frame => ("FT", "7.04", "ms"),
         BarGroup::Lows => ("LOW", "98 / 61", ""),
         BarGroup::Gpu => ("GPU", "87", "%"),

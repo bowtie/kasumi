@@ -3,7 +3,8 @@
 use crate::overlay::bar_parts::{BarPiece, chip};
 use crate::overlay::history::{History, LOW_CUTOFFS, Record};
 use crate::overlay::style::{lows_color, th};
-use kasumi::config::BarGroup;
+use crate::overlay::widget::{frame_gen_color, frame_gen_label};
+use kasumi::config::{BarGroup, FpsShown};
 
 /// The figures of one moment.
 pub struct Figures<'a> {
@@ -38,6 +39,21 @@ fn load(pct: f32) -> u32 {
 }
 
 impl Figures<'_> {
+    /// The frame rate. While frames are generated it goes by the generator's name, unless only the real one is asked for.
+    /// `lost`: the figures are wrong for now.
+    pub fn fps(&self, shown: FpsShown, lost: bool) -> BarPiece {
+        let color = if lost { th().yellow } else { th().fg };
+        let screen = self.rec.s("fps").unwrap_or("0");
+        let generated = frame_gen_label(self.rec).zip(self.rec.s("real"));
+        let (name, value, tint) = match (generated, shown) {
+            (Some((kind, real)), FpsShown::Both) => (kind, format!("{screen} / {real}"), frame_gen_color(self.rec)),
+            (Some((kind, _)), FpsShown::Screen) => (kind, screen.into(), frame_gen_color(self.rec)),
+            (Some((_, real)), FpsShown::Real) => ("FPS".into(), real.into(), th().green),
+            (None, _) => ("FPS".into(), screen.into(), th().green),
+        };
+        chip(&name, value, tint, color, 0.0)
+    }
+
     pub fn frame(&self) -> BarPiece {
         let (text, color) = match self.hist.fresh_hitch().filter(|_| self.hitch) {
             Some(ms) => (ms_text(ms), th().red),

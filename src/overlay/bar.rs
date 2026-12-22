@@ -8,10 +8,10 @@ use crate::overlay::gfx::Gfx;
 use crate::overlay::history::{History, Record};
 use crate::overlay::painter::Painter;
 use crate::overlay::style::{mix_rgb, rect, rgb, th};
-use crate::overlay::widget::{frame_gen_color, frame_gen_label};
 use kasumi::design::{bright, gap, label, lift, sizes};
 use kasumi::config::{BarGroup, Config};
 use windows::Win32::Graphics::Direct2D::*;
+use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Dxgi::DXGI_PRESENT;
 use windows::core::Result;
 
@@ -34,9 +34,8 @@ pub const BAR_WARN_FADE: Duration = Duration::from_millis(300);
 /// How long a limit highlight takes to fade in or out.
 pub const BAR_LIMIT_FADE: Duration = Duration::from_millis(220);
 
-/// How long a Bar group's text stays narrower before the group narrows to it (a settings change
-/// narrows it at once).
-pub const BAR_SHRINK_AFTER: Duration = Duration::from_millis(1500);
+/// How quickly a group follows its text's width, a part per second: most of the way in a fifth of a second.
+const BAR_FIT_RATE: f32 = 11.0;
 
 /// How long a Bar group takes to grow in or shrink out.
 pub const BAR_ANIM: Duration = Duration::from_millis(280);
@@ -52,13 +51,11 @@ fn smoothstep(t: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// The room a group has: the width it heads for, the width drawn, and since when its text has been
-/// narrower than that.
+/// The room a group has: the width it heads for and the width drawn.
 struct Fit {
     group: BarGroup,
     target: f32,
     width: f32,
-    narrower: Option<Instant>,
 }
 
 /// How far a chip (a group's piece) has faded to its warning colour, and that colour.
@@ -91,8 +88,6 @@ pub struct BarState {
     /// The game the widths and groups below are from.
     game: String,
     fits: Vec<Fit>,
-    /// The settings that shape the Bar's text, as last drawn: a change narrows groups at once.
-    setup: (Vec<BarGroup>, bool, bool, bool),
     groups: Vec<Growing>,
     /// How far the GPU and CPU limit highlights have faded in (0 to 1).
     limit: [f32; 2],
@@ -159,18 +154,13 @@ impl BarState {
         fading
     }
 
-    /// Starts over for another game, whose groups are simply there. Returns whether the
-    /// settings that shape the text changed.
-    fn follow(&mut self, game: &str, cfg: &Config) -> bool {
+    /// Starts over for another game, whose groups are simply there.
+    fn follow(&mut self, game: &str) {
         if self.game != game {
             self.game = game.to_string();
             self.fits.clear();
             self.groups.clear();
         }
-        let setup = (cfg.bar_groups(), cfg.bar_vram_system, cfg.bar_ram_system, cfg.bar_frame_hitch);
-        let resettled = self.setup != setup;
-        self.setup = setup;
-        resettled
     }
 
     /// Groups that come and go (frame generation, say) grow in and shrink out. While a game runs the
@@ -193,21 +183,15 @@ impl BarState {
         self.groups = next;
     }
 
-    /// Each group fits its text (`text_w` wide), easing to it both ways: it heads wider at once, and
-    /// narrower once its text has stayed narrower a moment, so the gaps stay even without the Bar
-    /// wobbling as digits come and go. Widening is quick, so text never sits over the gap for long;
-    /// narrowing is gentle. Returns the group's width and whether it still eases.
-    fn fit(&mut self, group: BarGroup, text_w: f32, resettled: bool, now: Instant, dt: f32) -> (f32, bool) {
+    /// Each group fits its text (`text_w` wide), gliding to it as soon as a digit comes or goes. Returns the group's width
+    /// and whether it still glides.
+    fn fit(&mut self, group: BarGroup, text_w: f32, dt: f32) -> (f32, bool) {
         let Some(f) = self.fits.iter_mut().find(|f| f.group == group) else {
-            self.fits.push(Fit { group, target: text_w, width: text_w, narrower: None });
+            self.fits.push(Fit { group, target: text_w, width: text_w });
             return (text_w, false);
         };
-        if text_w >= f.target - 0.5 || resettled || f.narrower.get_or_insert(now).elapsed() >= BAR_SHRINK_AFTER {
-            f.target = text_w;
-            f.narrower = None;
-        }
-        let rate = if f.target > f.width { 20.0 } else { 8.0 };
-        f.width += (f.target - f.width) * (dt * rate).min(1.0);
+        f.target = text_w;
+        f.width += (f.target - f.width) * (1.0 - (-BAR_FIT_RATE * dt).exp());
         let easing = (f.target - f.width).abs() >= 0.25;
         if !easing {
             f.width = f.target;
@@ -218,30 +202,13 @@ impl BarState {
 
 /// The groups to show and what each says. `limit`: how far the GPU and CPU highlights are lit.
 fn game_groups(rec: &Record, hist: &History, cfg: &Config, limit: [f32; 2]) -> Vec<(BarGroup, Vec<BarPiece>)> {
-    let frame_gen = frame_gen_label(rec);
     let groups = cfg.bar_groups();
     let says = Figures { rec, hist, system: [cfg.bar_vram_system, cfg.bar_ram_system], hitch: cfg.bar_frame_hitch, limit };
     let lost = lost_short(rec);
     let mut out = Vec::new();
     for &group in &groups {
         let piece = match group {
-            BarGroup::FrameGen => match (&frame_gen, rec.s("real")) {
-                (Some(label), Some(_)) => chip(label, rec.s("fps").unwrap_or("0").into(), frame_gen_color(rec), th().dim, 0.0),
-                (Some(label), None) => badge(label, frame_gen_color(rec)),
-                (None, _) => continue,
-            },
-            BarGroup::Fps => {
-                let color = if lost.is_some() { th().yellow } else { th().fg };
-                let with_real = groups.contains(&BarGroup::FrameGen) && frame_gen.is_some();
-                let shown = rec.s("fps").unwrap_or("0");
-                // With the frame generation chip showing, the FPS is the frames the game renders (the
-                // real ones) and the chip has the displayed rate. Without it, the FPS is what is on screen.
-                let fps = match rec.f("real").filter(|_| with_real) {
-                    Some(real) => format!("{real:.0}"),
-                    None => shown.into(),
-                };
-                chip("FPS", fps, th().green, color, 0.0)
-            }
+            BarGroup::Fps => says.fps(cfg.fps_shown, lost.is_some()),
             BarGroup::Api => match (lost, rec.s("api")) {
                 (Some(notice), _) => badge(notice, th().orange),
                 (None, Some(api)) => badge(api_short(api), th().blue),
@@ -276,24 +243,39 @@ fn gap_before(shown: &[Shown], i: usize) -> f32 {
     space
 }
 
-/// The Bar, floating or as a notch: one slim strip of figures (see `Parts`). Frame
-/// generation shows only while it runs. A warning turns its value yellow or red, and what limits the frame rate
-/// lights up.
-/// Draws the Bar into the panel's surface, `anchor` (0 left, 1 right) of the way along its first `view_w` (96-dpi units).
-/// Returns whether it is still animating.
-pub unsafe fn draw_bar(gfx: &Gfx, rec: &Record, hist: &mut History, cfg: &Config, anchor: f32, view_w: f32) -> Result<bool> {
+/// The Bar's groups as they stand this time.
+pub struct Laid {
+    shown: Vec<Shown>,
+    gaps: Vec<f32>,
+    /// How wide they are together.
+    inner: f32,
+    pub animating: bool,
+}
+
+impl Laid {
+    /// The Bar's left edge on the first `view_w` (96-dpi units) of its surface, and its width.
+    pub fn span(&self, cfg: &Config, view_w: f32) -> (f32, f32) {
+        // Whole pixels, so the right edge and its rounded corners are as crisp as the left ones.
+        let width = (self.inner + 2.0 * sizes(cfg.bar_notch).pad).round();
+        // The surface is the widest Bar's width and never moves: the Bar sits in it where its spot puts
+        // it, so its width can change every frame without moving the window.
+        ((cfg.panel_spot().0.clamp(0.0, 1.0) * (view_w - width).max(0.0)).round(), width)
+    }
+}
+
+/// Lays out the Bar, floating or as a notch: one slim strip of figures (see `Parts`). Frame generation shows only while
+/// it runs. A warning turns its value yellow or red, and what limits the frame rate lights up.
+pub unsafe fn lay_out(gfx: &Gfx, rec: &Record, hist: &mut History, cfg: &Config) -> Result<Laid> {
     let p = Painter::new(gfx, cfg.opacity);
-    let sizes = sizes(cfg.bar_notch);
     let parts = Parts { p: &p };
     hist.note_hitches();
-    let now = Instant::now();
-    let dt = hist.bar.tick(now);
+    let dt = hist.bar.tick(Instant::now());
     let mut animating = hist.bar.step_limits(rec.s("verdict").filter(|_| cfg.marks_limit()), dt);
 
     let mut shown: Vec<Shown> = Vec::new();
     let status = rec.s("status");
     if let Some(status) = status {
-        hist.bar.follow("", cfg);
+        hist.bar.follow("");
         let fps = chip("FPS", "–".into(), th().comment, th().comment, 0.0);
         for (group, piece) in [(BarGroup::Fps, fps), (BarGroup::Api, plain(status, label()))] {
             shown.push(Shown { group, progress: 1.0, width: parts.width(&piece)?, pieces: vec![piece] });
@@ -302,7 +284,7 @@ pub unsafe fn draw_bar(gfx: &Gfx, rec: &Record, hist: &mut History, cfg: &Config
         let mut groups = game_groups(rec, hist, cfg, hist.bar.limit.map(smoothstep));
         let bar = &mut hist.bar;
         animating |= bar.fade_warnings(&mut groups, bright(), dt);
-        let resettled = bar.follow(rec.s("name").unwrap_or(""), cfg);
+        bar.follow(rec.s("name").unwrap_or(""));
         bar.step_groups(groups, cfg, dt);
         for i in 0..bar.groups.len() {
             let Growing { group, progress, ref pieces } = bar.groups[i];
@@ -311,91 +293,94 @@ pub unsafe fn draw_bar(gfx: &Gfx, rec: &Record, hist: &mut History, cfg: &Config
             for piece in &pieces {
                 text_w += parts.width(piece)?;
             }
-            let (width, easing) = bar.fit(group, text_w, resettled, now, dt);
+            let (width, easing) = bar.fit(group, text_w, dt);
             animating |= easing || progress < 1.0;
             shown.push(Shown { group, progress, pieces, width });
         }
     }
 
     let gaps: Vec<f32> = (0..shown.len()).map(|i| gap_before(&shown, i)).collect();
-    // Whole pixels, so the right edge and its rounded corners are as crisp as the left ones.
     let inner: f32 = shown.iter().zip(&gaps).map(|(s, gap)| ease(s.progress) * (gap + s.width)).sum();
-    let w = (inner + 2.0 * sizes.pad).round();
-    // The surface is the widest Bar's width and never moves: the Bar sits in it where its spot puts
-    // it, so its width can change every frame without moving the window.
-    let left = (anchor.clamp(0.0, 1.0) * (view_w - w).max(0.0)).round();
-    let h = sizes.height;
-    let cy = h / 2.0 + lift(cfg.notch_edge());
-    // Where a notch is stuck to an edge of the screen, its corners are pushed past the edge, so only the others show as
-    // round.
-    let past = cfg.attached().map(|on| if on { sizes.radius } else { 0.0 });
-    let shape = rect(left - past[0], -past[1], left + w + past[2], h + past[3]);
+    Ok(Laid { shown, gaps, inner, animating })
+}
 
-    gfx.dc.BeginDraw();
-    gfx.dc.Clear(Some(&rgb(0, 0.0)));
-    // The surface goes on a little past the screen's right and bottom edge, onto a monitor beside this one.
-    gfx.dc.PushAxisAlignedClip(&rect(0.0, 0.0, view_w, h), D2D1_ANTIALIAS_MODE_ALIASED);
-    let filled = p.rounded(shape, sizes.radius, th().panel, cfg.opacity);
-    gfx.dc.PopAxisAlignedClip();
-    filled?;
-    let mut x = left + sizes.pad;
-    for (s, gap) in shown.iter().zip(&gaps) {
+/// The Bar's background with its left edge at `left`. Where a notch is stuck to an edge of the screen, its corners are
+/// pushed past the edge, so only the others show as round.
+fn plate(cfg: &Config, left: f32, width: f32) -> D2D_RECT_F {
+    let sizes = sizes(cfg.bar_notch);
+    let past = cfg.attached().map(|on| if on { sizes.radius } else { 0.0 });
+    rect(left - past[0], -past[1], left + width + past[2], sizes.height + past[3])
+}
+
+/// Draws the Bar's figures, its left edge at 0.
+pub unsafe fn draw_figures(gfx: &Gfx, cfg: &Config, laid: &Laid) -> Result<()> {
+    let p = Painter::new(gfx, cfg.opacity);
+    let parts = Parts { p: &p };
+    let sizes = sizes(cfg.bar_notch);
+    let cy = sizes.height / 2.0 + lift(cfg.notch_edge());
+    let mut x = sizes.pad;
+    for (s, gap) in laid.shown.iter().zip(&laid.gaps) {
         let k = ease(s.progress);
         x += k * gap;
         // Growing in: the group fades and scales up from the middle of the room it has so far.
         let growing = k < 0.999;
         let middle = x + k * s.width / 2.0;
-        if growing {
-            push_growth(gfx, middle, cy, k);
-        }
         // Whole pixels: text that slides by fractions of a pixel shimmers as it moves.
         let mut px = (if growing { middle - s.width / 2.0 } else { x }).round();
-        for piece in &s.pieces {
-            parts.draw(piece, px, cy)?;
-            px += parts.width(piece)?;
-        }
+        let mut draw = || -> Result<()> {
+            // The last piece takes the room the group has beyond its text.
+            let end = px + s.width;
+            for (i, piece) in s.pieces.iter().enumerate() {
+                let width = if i + 1 == s.pieces.len() { end - px } else { parts.width(piece)? };
+                parts.draw(piece, px, cy, width)?;
+                px += width;
+            }
+            Ok(())
+        };
         if growing {
-            gfx.dc.PopLayer();
-            gfx.dc.SetTransform(&windows_numerics::Matrix3x2::identity());
+            let size = 0.55 + 0.45 * k;
+            p.moved(size, (middle * (1.0 - size), cy * (1.0 - size)), k, draw)?;
+        } else {
+            draw()?;
         }
         x += k * s.width;
     }
-    gfx.dc.EndDraw(None, None)?;
-    gfx.swapchain.Present(0, DXGI_PRESENT(0)).ok()?;
-    Ok(animating)
+    Ok(())
 }
 
-/// Scales and fades what is drawn next around `(mx, my)`, `k` (0 to 1) of the way in. Undone by
-/// `PopLayer` and an identity transform.
-unsafe fn push_growth(gfx: &Gfx, mx: f32, my: f32, k: f32) {
-    let s = 0.55 + 0.45 * k;
-    gfx.dc.SetTransform(&windows_numerics::Matrix3x2 { M11: s, M12: 0.0, M21: 0.0, M22: s, M31: mx * (1.0 - s), M32: my * (1.0 - s) });
-    gfx.dc.PushLayer(
-        &D2D1_LAYER_PARAMETERS1 {
-            contentBounds: rect(-1e6, -1e6, 1e6, 1e6),
-            maskTransform: windows_numerics::Matrix3x2::identity(),
-            opacity: k,
-            layerOptions: D2D1_LAYER_OPTIONS1_NONE,
-            ..Default::default()
-        },
-        None,
-    );
+/// Draws the Bar into the first `view_w` (96-dpi units) of the panel's surface. Returns whether it is still animating.
+pub unsafe fn draw_bar(gfx: &Gfx, rec: &Record, hist: &mut History, cfg: &Config, view_w: f32) -> Result<bool> {
+    let laid = lay_out(gfx, rec, hist, cfg)?;
+    let (left, width) = laid.span(cfg, view_w);
+    let p = Painter::new(gfx, cfg.opacity);
+    let sizes = sizes(cfg.bar_notch);
+    gfx.dc.BeginDraw();
+    gfx.dc.Clear(Some(&rgb(0, 0.0)));
+    // The surface goes on a little past the screen's right and bottom edge, onto a monitor beside this one.
+    gfx.dc.PushAxisAlignedClip(&rect(0.0, 0.0, view_w, sizes.height), D2D1_ANTIALIAS_MODE_ALIASED);
+    let filled = p.rounded(plate(cfg, left, width), sizes.radius, th().panel, cfg.opacity);
+    gfx.dc.PopAxisAlignedClip();
+    filled?;
+    p.moved(1.0, (left, 0.0), 1.0, || draw_figures(gfx, cfg, &laid))?;
+    gfx.dc.EndDraw(None, None)?;
+    gfx.swapchain.Present(0, DXGI_PRESENT(0)).ok()?;
+    Ok(laid.animating)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kasumi::config::FpsShown;
 
     #[test]
-    fn a_group_widens_quickly_and_narrows_only_after_a_moment() {
-        let (mut bar, now) = (BarState::default(), Instant::now());
-        assert_eq!(bar.fit(BarGroup::Gpu, 50.0, false, now, 0.01), (50.0, false));
-        let (wider, easing) = bar.fit(BarGroup::Gpu, 60.0, false, now, 0.01);
-        assert!(easing && (wider - 52.0).abs() < 0.01, "{wider}");
-        assert_eq!(bar.fit(BarGroup::Gpu, 60.0, false, now, 1.0), (60.0, false));
-        // Narrower text: the room stays, unless the settings changed.
-        assert_eq!(bar.fit(BarGroup::Gpu, 40.0, false, now, 1.0), (60.0, false));
-        assert_eq!(bar.fit(BarGroup::Gpu, 40.0, true, now, 1.0), (40.0, false));
+    fn a_group_glides_to_its_text_both_ways_at_once() {
+        let mut bar = BarState::default();
+        assert_eq!(bar.fit(BarGroup::Gpu, 50.0, 0.01), (50.0, false));
+        let (wider, easing) = bar.fit(BarGroup::Gpu, 60.0, 0.01);
+        assert!(easing && wider > 50.5 && wider < 52.0, "{wider}");
+        assert_eq!(bar.fit(BarGroup::Gpu, 60.0, 1.0), (60.0, false));
+        let (narrower, easing) = bar.fit(BarGroup::Gpu, 50.0, 0.01);
+        assert!(easing && (60.0 - narrower - (wider - 50.0)).abs() < 0.01, "{narrower}");
     }
 
     #[test]
@@ -406,12 +391,12 @@ mod tests {
         bar.step_groups(vec![group(BarGroup::Fps)], &cfg, 0.07);
         assert_eq!(progress(&bar, BarGroup::Fps), Some(1.0));
         // Half way in, half way out again, gone.
-        bar.step_groups(vec![group(BarGroup::Fps), group(BarGroup::FrameGen)], &cfg, 0.14);
-        assert!((progress(&bar, BarGroup::FrameGen).unwrap() - 0.5).abs() < 0.01);
+        bar.step_groups(vec![group(BarGroup::Fps), group(BarGroup::Lows)], &cfg, 0.14);
+        assert!((progress(&bar, BarGroup::Lows).unwrap() - 0.5).abs() < 0.01);
         bar.step_groups(vec![group(BarGroup::Fps)], &cfg, 0.07);
-        assert!((progress(&bar, BarGroup::FrameGen).unwrap() - 0.25).abs() < 0.01);
+        assert!((progress(&bar, BarGroup::Lows).unwrap() - 0.25).abs() < 0.01);
         bar.step_groups(vec![group(BarGroup::Fps)], &cfg, 0.14);
-        assert_eq!(progress(&bar, BarGroup::FrameGen), None);
+        assert_eq!(progress(&bar, BarGroup::Lows), None);
     }
 
     #[test]
@@ -441,13 +426,22 @@ mod tests {
     }
 
     #[test]
-    fn the_fps_is_the_real_one_only_beside_the_one_on_screen() {
+    fn with_frame_generation_the_fps_is_what_was_picked() {
         let game = "name=x|fps=142|real=71|ratio=2.0|fg_kind=DLSS|verdict=GPU bound";
         let find = |line: &str, g| said(line).into_iter().find(|s| s.0 == g).map(|s| (s.1, s.2));
         let pair = |a: &str, b: &str| Some((a.to_string(), b.to_string()));
-        assert_eq!(find(game, BarGroup::Fps), pair("FPS", "71"));
-        assert_eq!(find(game, BarGroup::FrameGen), pair("DLSS", "142"));
-        assert_eq!(find("name=x|fps=60|ratio=1.0", BarGroup::Fps), pair("FPS", "60"));
+        for (shown, name, value) in [(FpsShown::Both, "DLSS", "142 / 71"), (FpsShown::Screen, "DLSS", "142"), (FpsShown::Real, "FPS", "71")] {
+            let fps = |line: &str| {
+                let rec = Record::parse(&line.replace('|', "\u{1f}"));
+                let hist = History::default();
+                let says = Figures { rec: &rec, hist: &hist, system: [false; 2], hitch: false, limit: [0.0; 2] };
+                let piece = says.fps(shown, false);
+                let BarKind::Split { tail, .. } = piece.kind else { unreachable!() };
+                Some((piece.text, tail))
+            };
+            assert_eq!(fps(game), pair(name, value));
+            assert_eq!(fps("name=x|fps=60|real=60|ratio=1.0"), pair("FPS", "60"), "without frame generation it is plain");
+        }
         assert_eq!(find(&format!("{game}|lost=1"), BarGroup::Api), pair("DATA LOST", ""));
     }
 
@@ -462,7 +456,7 @@ mod tests {
     #[test]
     fn the_space_between_groups_closes_smoothly_when_one_goes() {
         let shown = |progress: f32| -> Vec<Shown> {
-            [(BarGroup::Api, 1.0), (BarGroup::FrameGen, progress), (BarGroup::Fps, 1.0), (BarGroup::Gpu, 1.0)].into_iter().map(|(group, progress)| Shown { group, progress, pieces: Vec::new(), width: 0.0 }).collect()
+            [(BarGroup::Fps, 1.0), (BarGroup::Frame, progress), (BarGroup::Lows, 1.0), (BarGroup::Gpu, 1.0)].into_iter().map(|(group, progress)| Shown { group, progress, pieces: Vec::new(), width: 0.0 }).collect()
         };
         let widths = |progress| -> f32 {
             let s = shown(progress);

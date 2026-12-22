@@ -374,13 +374,13 @@ pub(super) fn preview_panel(cfg: &Config) -> Div {
             .h(sp(58.0))
             .items_center()
             .gap(sp(16.0))
-            .child(div().text_size(sp(46.0)).font_weight(FontWeight::BOLD).text_color(rgb(bright())).child("142"))
-            // The real frame rate only shows while frame generation is on.
+            .child(div().text_size(sp(46.0)).font_weight(FontWeight::BOLD).text_color(rgb(bright())).child(if cfg.fps_shown == FpsShown::Real { "71" } else { "142" }))
+            // The sample game generates frames.
             .child(
                 v_flex()
                     .gap(sp(2.0))
                     .when(cfg.show_frame, |d| d.child(ms_row()))
-                    .when(cfg.show_framegen, |d| {
+                    .when(cfg.fps_shown != FpsShown::Real, |d| {
                         d.child(
                             div()
                                 .h(sp(20.0))
@@ -391,7 +391,7 @@ pub(super) fn preview_panel(cfg: &Config) -> Div {
                                 .text_color(rgb(th().green))
                                 .gap(sp(10.0))
                                 .child("DLSS")
-                                .child(h_flex().gap(sp(4.0)).child(div().text_color(rgb(bright())).child("71")).child(div().text_color(rgb(soft())).child("real fps"))),
+                                .when(cfg.fps_shown == FpsShown::Both, |d| d.child(h_flex().gap(sp(4.0)).child(div().text_color(rgb(bright())).child("71")).child(div().text_color(rgb(soft())).child("real fps")))),
                         )
                     }),
             )

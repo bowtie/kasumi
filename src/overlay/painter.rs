@@ -181,6 +181,30 @@ impl<'a> Painter<'a> {
     pub unsafe fn clipped(&self, r: D2D_RECT_F, radius: f32, draw: impl FnOnce() -> Result<()>) -> Result<()> {
         self.masked(r, radius, None, draw)
     }
+    /// What `draw` draws, scaled by `size`, then moved by `by`, `seen` (0 to 1) opaque. These can be nested.
+    pub unsafe fn moved(&self, size: f32, by: (f32, f32), seen: f32, draw: impl FnOnce() -> Result<()>) -> Result<()> {
+        use windows_numerics::Matrix3x2;
+        let dc = &self.gfx.dc;
+        let mut outer = Matrix3x2::identity();
+        dc.GetTransform(&mut outer);
+        dc.SetTransform(&(Matrix3x2 { M11: size, M12: 0.0, M21: 0.0, M22: size, M31: by.0, M32: by.1 } * outer));
+        if seen < 1.0 {
+            let layer = D2D1_LAYER_PARAMETERS1 {
+                contentBounds: rect(-1e6, -1e6, 1e6, 1e6),
+                maskTransform: Matrix3x2::identity(),
+                opacity: seen,
+                layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+                ..Default::default()
+            };
+            dc.PushLayer(&layer, None::<&ID2D1Layer>);
+        }
+        let result = draw();
+        if seen < 1.0 {
+            dc.PopLayer();
+        }
+        dc.SetTransform(&outer);
+        result
+    }
     /// `clipped`, and fading in from nothing at `from` to full strength at `to` (x).
     pub unsafe fn clipped_fade_in(&self, r: D2D_RECT_F, radius: f32, from: f32, to: f32, draw: impl FnOnce() -> Result<()>) -> Result<()> {
         // No colour is above 0xFFFFFF, so this can't meet a vertical fade's key.

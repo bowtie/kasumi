@@ -6,8 +6,8 @@ use crate::overlay::gfx::{create_graphics, create_layer, Gfx, Shared};
 use windows::Win32::Foundation::{COLORREF, HMODULE, HWND};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, HWND_TOPMOST, LWA_ALPHA, SetLayeredWindowAttributes, SetWindowPos, ShowWindow, SW_HIDE,
-    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    CreateWindowExW, HWND_NOTOPMOST, HWND_TOPMOST, LWA_ALPHA, SetLayeredWindowAttributes, SetWindowPos, ShowWindow, SW_HIDE,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{PCWSTR, Result, w};
@@ -161,11 +161,33 @@ impl Surface {
         }
     }
 
+    /// Shows this one, drawn and in place, and hides `other` in the same step.
+    pub unsafe fn take_over(&mut self, other: &mut Surface) {
+        use windows::Win32::UI::WindowsAndMessaging::{BeginDeferWindowPos, DeferWindowPos, EndDeferWindowPos, SWP_HIDEWINDOW, SWP_SHOWWINDOW};
+        if other.revealed && !self.revealed {
+            let swap = |flag| SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | flag;
+            let _ = BeginDeferWindowPos(2)
+                .and_then(|d| DeferWindowPos(d, self.hwnd, None, 0, 0, 0, 0, swap(SWP_SHOWWINDOW)))
+                .and_then(|d| DeferWindowPos(d, other.hwnd, None, 0, 0, 0, 0, swap(SWP_HIDEWINDOW)))
+                .and_then(|d| EndDeferWindowPos(d));
+        }
+        // Whatever that left to do.
+        self.reveal();
+        other.set_shown(false);
+    }
+
     /// Moves the window to `pos` and into its place in the z-order (see `above_game`), which is checked
     /// on every pass, as other windows move without the overlay hearing of it.
     pub unsafe fn place(&mut self, pos: (i32, i32), game: Option<HWND>) {
         let moved = self.last_pos != Some(pos);
-        let wanted = above_game(self.hwnd, game, (pos.0, pos.1, pos.0 + self.w as i32, pos.1 + self.h as i32));
+        let area = (pos.0, pos.1, pos.0 + self.w as i32, pos.1 + self.h as i32);
+        let mut wanted = above_game(self.hwnd, game, area);
+        // Leaving the topmost windows puts it over all the others: on to its place next to the game at once, before it can
+        // be seen there.
+        if wanted == Some(HWND_NOTOPMOST) && self.z_asked.is_none_or(|(asked, at)| asked != HWND_NOTOPMOST || at.elapsed() >= Z_RETRY) {
+            let _ = SetWindowPos(self.hwnd, wanted, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+            wanted = above_game(self.hwnd, game, area);
+        }
         if wanted.is_none() {
             self.z_asked = None;
         }
@@ -231,7 +253,7 @@ unsafe fn covered(game: HWND, area: (i32, i32, i32, i32)) -> bool {
 /// blinked behind the game until the next pass). Only while another window covers that spot, directly
 /// above the game instead, ignoring our own windows, so that window covers the overlay too.
 pub unsafe fn above_game(hwnd: HWND, game: Option<HWND>, area: (i32, i32, i32, i32)) -> Option<HWND> {
-    use windows::Win32::UI::WindowsAndMessaging::{GW_HWNDPREV, GWL_EXSTYLE, GetClassNameW, GetWindow, GetWindowLongPtrW, HWND_NOTOPMOST, HWND_TOP, IsWindow};
+    use windows::Win32::UI::WindowsAndMessaging::{GW_HWNDPREV, GWL_EXSTYLE, GetClassNameW, GetWindow, GetWindowLongPtrW, HWND_TOP, IsWindow};
     let topmost = |w: HWND| GetWindowLongPtrW(w, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0;
     let Some(game) = game.filter(|g| IsWindow(Some(*g)).as_bool()) else {
         return (!topmost(hwnd)).then_some(HWND_TOPMOST);
@@ -310,7 +332,7 @@ mod tests {
     #[test]
     fn the_overlay_is_topmost_until_a_window_covers_it() {
         use crate::overlay::tray::wndproc;
-        use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, GWL_EXSTYLE, GetWindowLongPtrW, HWND_TOP, RegisterClassW, SWP_NOMOVE, SWP_NOSIZE, WNDCLASSW};
+        use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, GWL_EXSTYLE, GetWindowLongPtrW, HWND_TOP, RegisterClassW, WNDCLASSW};
         unsafe {
             RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(wndproc), lpszClassName: w!("KasumiWindow"), ..Default::default() });
             let window = |class: PCWSTR| {
@@ -358,12 +380,48 @@ mod tests {
         }
     }
 
+    /// A widget that moved behind a window showed over it until the next pass.
+    #[test]
+    fn a_surface_that_moves_behind_a_window_is_there_at_once() {
+        use crate::overlay::tray::wndproc;
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, GW_HWNDPREV, GetWindow, RegisterClassW, WNDCLASSW};
+        unsafe {
+            without_input_method();
+            let instance = GetModuleHandleW(None).unwrap();
+            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: instance.into(), lpszClassName: w!("KasumiWindow"), ..Default::default() });
+            let Ok(shared) = crate::overlay::gfx::create_shared() else { return };
+            let mut surface = Surface::create(&shared, instance, w!("panel"), (100.0, 100.0), 1.0).unwrap();
+            let window = |x: i32, w: i32| {
+                let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("STATIC"), w!("z-order test"), WS_POPUP, x, -9000, w, 400, None, None, None, None).unwrap();
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                hwnd
+            };
+            // The cover is over the right half of the game.
+            let (game, cover) = (window(-9000, 800), window(-8600, 400));
+            surface.set_shown(true);
+            surface.place((-8900, -8900), Some(game));
+            surface.reveal();
+            surface.place((-8500, -8900), Some(game));
+            let mut above = GetWindow(cover, GW_HWNDPREV).ok();
+            let mut over = false;
+            while let Some(w) = above {
+                over |= w == surface.hwnd;
+                above = GetWindow(w, GW_HWNDPREV).ok();
+            }
+            for hwnd in [surface.hwnd, cover, game] {
+                let _ = DestroyWindow(hwnd);
+            }
+            assert!(!over, "the surface shows over the window that covers it");
+        }
+    }
+
     /// The panel, the thread's first window, once stayed below a game that had been covered for a while.
     #[test]
     fn every_surface_is_topmost_over_a_game_that_was_covered() {
         use crate::overlay::tray::wndproc;
         use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-        use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, GWL_EXSTYLE, GetWindowLongPtrW, HWND_TOP, RegisterClassW, SWP_NOMOVE, SWP_NOSIZE, WNDCLASSW};
+        use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, GWL_EXSTYLE, GetWindowLongPtrW, HWND_TOP, RegisterClassW, WNDCLASSW};
         unsafe {
             without_input_method();
             let instance = GetModuleHandleW(None).unwrap();

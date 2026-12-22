@@ -105,14 +105,14 @@ impl Parts<'_> {
         })
     }
 
-    /// Draws the piece with its left edge at `x`, centred on `cy`.
-    pub unsafe fn draw(&self, piece: &BarPiece, x: f32, cy: f32) -> Result<()> {
+    /// Draws the piece `width` wide with its left edge at `x`, centred on `cy`.
+    pub unsafe fn draw(&self, piece: &BarPiece, x: f32, cy: f32, width: f32) -> Result<()> {
         let (fonts, color) = (&self.p.gfx.bar, piece.color);
         if matches!(piece.kind, BarKind::Text) {
             return self.line(&piece.text, &fonts.tag, x, cy, color);
         }
         let head = self.p.width(&piece.text, &fonts.tag)? + 2.0 * CHIP_PAD;
-        let pill = rect(x, cy - CHIP.0 / 2.0, x + self.width(piece)?, cy + CHIP.0 / 2.0);
+        let pill = rect(x, cy - CHIP.0 / 2.0, x + width, cy + CHIP.0 / 2.0);
         let strength = if let BarKind::Split { strength, .. } = piece.kind { strength } else { 0.0 };
         self.plate(pill, head, color, strength)?;
         self.line(&piece.text, &fonts.tag, x + CHIP_PAD, cy, on_chip())?;

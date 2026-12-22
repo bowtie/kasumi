@@ -6,7 +6,7 @@ use crate::design::*;
 /// A chip: its name, and its value if it has one; lit up where the frame rate is limited.
 fn stat_chip(cfg: &Config, group: BarGroup) -> Div {
     let (name, value, unit_text) = sample(group, cfg);
-    let color = if group == BarGroup::FrameGen { th().green } else { group_color(group) };
+    let color = group_color(group);
     // In the sample the CPU limits the frame rate.
     let lit = group == BarGroup::Cpu && cfg.marks_limit();
     let text = |t: &'static str, size: f32, weight: FontWeight, c: u32| div().flex_none().whitespace_nowrap().text_size(sp(size)).font_weight(weight).text_color(rgb(c)).child(t);

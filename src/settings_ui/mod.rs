@@ -31,7 +31,7 @@ use gpui_component::{
 use gpui_platform::application;
 use std::time::Duration;
 use crate::config::{
-    BarGroup, Config, HotkeyAction, LATENCY_SIZE, PACING_SIZE, PANEL_RADIUS,
+    BarGroup, Config, FpsShown, HotkeyAction, LATENCY_SIZE, PACING_SIZE, PANEL_RADIUS,
     PANEL_WIDTH, PanelStyle,
 };
 use controls::*;
@@ -221,6 +221,9 @@ struct Settings {
     /// Where each part is on its way to its spot, and the outline of where the dragged one lands.
     glides: [Option<Glide>; 3],
     landing_glide: Option<Glide>,
+    /// When the stats panel last changed shape, for the change to be animated.
+    shape_since: Option<std::time::Instant>,
+    flips: Flips,
     /// The mock screen as last drawn, for turning pointer positions into spots.
     screen: ScreenRect,
     /// The last save error, shown until a save works again.
@@ -372,6 +375,8 @@ impl Settings {
             drag: None,
             glides: [None; 3],
             landing_glide: None,
+            shape_since: None,
+            flips: Flips::default(),
             screen: ScreenRect::default(),
             error: None,
             recording: None,
@@ -517,7 +522,7 @@ impl Render for Settings {
         self.theme_cols = if compact_view { 2 } else { 4 };
         self.fit_to_page(compact_view, viewport, window, cx);
         let stage = (!compact_view).then(|| self.stage_column(viewport, cx));
-        if self.glides.iter().chain([&self.landing_glide]).flatten().any(Glide::moving) {
+        if self.shape_turning() || self.flips.moving() || self.glides.iter().chain([&self.landing_glide]).flatten().any(Glide::moving) {
             window.request_animation_frame();
         }
         let inspector = v_flex()
@@ -777,6 +782,9 @@ mod tests {
         assert!(first[0].right() <= first[1].left() && first[0].top() == first[1].top(), "{first:?}");
         for (at, style) in [(first[1], PanelStyle::Bar), (first[0], PanelStyle::Card)] {
             click(cx, at);
+            // The change runs by the real clock.
+            std::thread::sleep(Duration::from_millis(340));
+            draw(cx);
             let (cfg, k) = settings.read_with(cx, |s, _| (s.cfg.clone(), s.screen.k));
             assert_eq!(cfg.style, style);
             assert_eq!(tiles(cx), first, "the tiles stay put");
@@ -878,13 +886,74 @@ mod tests {
             list.into_iter().map(|g| tile(cx, &format!("figure-{}", g.key()))).collect::<Vec<_>>()
         };
         let card = rows(PanelStyle::Card);
-        assert!(card.windows(2).all(|w| w[0].bottom() < w[1].top()), "{card:?}");
+        let mut lines: Vec<_> = card.iter().map(|r| r.top()).collect();
+        lines.sort_by(|a, b| a.as_f32().total_cmp(&b.as_f32()));
+        lines.dedup();
         let bar = rows(PanelStyle::Bar);
-        assert_eq!(bar, card[..bar.len()], "row by row in the same places");
+        assert_eq!(bar.iter().map(|r| r.top()).collect::<Vec<_>>(), lines, "as many lines, in the same places, so the window keeps its height");
+        assert!(card.iter().enumerate().all(|(i, a)| card[..i].iter().all(|b| !a.intersects(b))), "{card:?}");
         // The last one, in the Bar alone.
         click(cx, bar[bar.len() - 1]);
         let after = settings.read_with(cx, |s, _| s.cfg.clone());
         assert_eq!((after.bar_limit, after.show_verdict), (false, true));
+    }
+
+    #[gpui::test]
+    fn the_fps_row_picks_which_frame_rate_shows_in_both_shapes(cx: &mut TestAppContext) {
+        let _one_at_a_time = serial();
+        let (settings, cx) = open_settings(cx, (341.0, 1000.0), true, Page::Widgets, false);
+        for style in PanelStyle::ALL {
+            settings.update(cx, |s, cx| {
+                s.cfg.style = style;
+                cx.notify();
+            });
+            draw(cx);
+            for want in [FpsShown::Screen, FpsShown::Real, FpsShown::Both] {
+                let at = cx.debug_bounds("fps-kind").expect("the FPS row's box");
+                click(cx, at);
+                assert_eq!(settings.read_with(cx, |s, _| s.cfg.fps_shown), want, "{style:?}");
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn the_window_keeps_its_height_while_the_shape_changes(cx: &mut TestAppContext) {
+        let _one_at_a_time = serial();
+        let (settings, cx) = open_settings(cx, (1280.0, 900.0), false, Page::Widgets, false);
+        let before = settings.read_with(cx, |s, _| s.page_content_h.get());
+        for name in ["shape-bar", "shape-card"] {
+            let at = tile(cx, name);
+            click(cx, at);
+            for _ in 0..8 {
+                std::thread::sleep(Duration::from_millis(40));
+                draw(cx);
+                assert_eq!(settings.read_with(cx, |s, _| s.page_content_h.get()), before, "{name}");
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn a_dragged_widget_jumps_onto_a_spot_and_comes_loose_again(cx: &mut TestAppContext) {
+        let _one_at_a_time = serial();
+        let (settings, cx) = open_settings(cx, (1280.0, 900.0), false, Page::Widgets, false);
+        let (screen, cfg) = settings.read_with(cx, |s, _| (s.screen, s.cfg.clone()));
+        let there = Config { pos_x: 1.0, pos_y: 0.0, ..cfg };
+        let (x, y) = screen.origin(Part::Panel, &there);
+        settings.update(cx, |s, _| {
+            s.screen = screen;
+            let from = screen.origin(Part::Panel, &s.cfg);
+            s.pick_up(Part::Panel, from);
+            let mut on = |dx: f32| {
+                s.drag_to((x - dx, y));
+                s.drag.as_ref().expect("the drag").on_spot
+            };
+            assert_eq!([200.0, 60.0, 30.0, 60.0, 80.0].map(&mut on), [false, false, true, true, false]);
+            // The overlay went along, and goes back if the widget is taken back.
+            let file = |s: &Settings| { let c = Config::load_from(&s.path); (c.pos_x, c.pos_y) };
+            assert_eq!((file(s), s.cfg.pos_x), ((1.0, 0.0), 0.0));
+            s.drag_to(from);
+            assert_eq!(file(s), (0.0, 0.0));
+        });
     }
 
     #[gpui::test]

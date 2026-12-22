@@ -90,11 +90,42 @@ pub const READOUT_MS: u64 = 100;
 
 /// Width of the overlay's panel window: the widest style, a bar with every section.
 pub const PANEL_WINDOW_WIDTH: f32 = 1200.0;
+/// Which frame rate the FPS figure is while a game generates frames; without that they are the same.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FpsShown {
+    /// Every frame on the screen, under the name of what generates them.
+    Screen,
+    /// The frames the game renders itself.
+    Real,
+    /// Both, the one on the screen first.
+    #[default]
+    #[serde(other)]
+    Both,
+}
+
+impl FpsShown {
+    /// The next one to pick.
+    pub fn next(self) -> FpsShown {
+        match self {
+            FpsShown::Both => FpsShown::Screen,
+            FpsShown::Screen => FpsShown::Real,
+            FpsShown::Real => FpsShown::Both,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            FpsShown::Both => "Both",
+            FpsShown::Screen => "Screen",
+            FpsShown::Real => "Real",
+        }
+    }
+}
+
 /// What the stats panel can show: `BarGroup::LIST` for the Card, `design::GROUPS` for the Bar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BarGroup {
-    /// The frame generation running ("DLSS"), left of the fps; only while it runs.
-    FrameGen,
     /// The fps: always shown.
     Fps,
     /// Frame time.
@@ -123,9 +154,8 @@ pub enum BarGroup {
 
 impl BarGroup {
     /// Every group, in the default order.
-    pub const ALL: [BarGroup; 13] = [
+    pub const ALL: [BarGroup; 12] = [
         BarGroup::Api,
-        BarGroup::FrameGen,
         BarGroup::Fps,
         BarGroup::Frame,
         BarGroup::Lows,
@@ -141,9 +171,8 @@ impl BarGroup {
 
     /// Every group in the order the settings window lists them, which is the same for every shape until the user
     /// rearranges the Bar. The Card can show them all.
-    pub const LIST: [BarGroup; 13] = [
+    pub const LIST: [BarGroup; 12] = [
         BarGroup::Api,
-        BarGroup::FrameGen,
         BarGroup::Fps,
         BarGroup::Frame,
         BarGroup::Lows,
@@ -161,7 +190,6 @@ impl BarGroup {
     pub fn key(self) -> &'static str {
         match self {
             BarGroup::Api => "api",
-            BarGroup::FrameGen => "framegen",
             BarGroup::Fps => "fps",
             BarGroup::Frame => "frame",
             BarGroup::Lows => "lows",
@@ -180,7 +208,6 @@ impl BarGroup {
     pub fn name(self) -> &'static str {
         match self {
             BarGroup::Api => "Graphics API",
-            BarGroup::FrameGen => "Frame gen",
             BarGroup::Fps => "FPS",
             BarGroup::Frame => "Frame time",
             BarGroup::Lows => "Lows",
@@ -402,12 +429,13 @@ pub struct Config {
     /// The Bar's groups in the order the user arranged them (keys, see `BarGroup::key`). Groups missing from the list
     /// go where they usually are.
     pub bar_order: Vec<String>,
+    /// Which frame rate the FPS is with frame generation, in the Card and the Bar.
+    pub fps_shown: FpsShown,
     /// What the Card shows besides the fps.
     pub show_api: bool,
     pub show_graph: bool,
     pub show_frame: bool,
     pub show_lows: bool,
-    pub show_framegen: bool,
     pub show_gpu: bool,
     pub show_cpu: bool,
     pub show_vram: bool,
@@ -455,7 +483,7 @@ impl Default for Config {
             bar_notch: false,
             notch_x: 0.5,
             notch_bottom: false,
-            bar_shown: keys(&[BarGroup::Api, BarGroup::FrameGen, BarGroup::Frame, BarGroup::Gpu, BarGroup::Cpu, BarGroup::Vram, BarGroup::Ram, BarGroup::Latency]),
+            bar_shown: keys(&[BarGroup::Api, BarGroup::Frame, BarGroup::Gpu, BarGroup::Cpu, BarGroup::Vram, BarGroup::Ram, BarGroup::Latency]),
             bar_vram_system: false,
             bar_ram_system: false,
             bar_limit: t(),
@@ -465,7 +493,7 @@ impl Default for Config {
             show_graph: t(),
             show_frame: t(),
             show_lows: t(),
-            show_framegen: t(),
+            fps_shown: FpsShown::Both,
             show_gpu: t(),
             show_cpu: t(),
             show_vram: t(),
@@ -488,19 +516,33 @@ impl Default for Config {
     }
 }
 
-/// What older files have besides: the Notch as a shape of its own, with its own figures, and orders for each look.
+/// What older files have besides: the Notch as a shape of its own, with its own figures, orders for each look, and frame
+/// generation as a figure apart from the FPS.
 #[derive(Default, Deserialize)]
 #[serde(default)]
-struct OldNotch {
+struct OldFile {
     notch_shown: Option<Vec<String>>,
     notch_limit: Option<bool>,
     notch_order: Vec<String>,
     design_orders: HashMap<String, Vec<String>>,
+    show_framegen: Option<bool>,
 }
 
-impl OldNotch {
+impl OldFile {
+    fn merge(self, c: &mut Config) {
+        let card = self.show_framegen;
+        self.merge_notch(c);
+        if let Some(card) = card {
+            let bar = c.bar_shown.iter().any(|k| k == "framegen");
+            // Without the figure, the FPS was the one on the screen.
+            c.fps_shown = if if c.style == PanelStyle::Card { card } else { bar } { FpsShown::Both } else { FpsShown::Screen };
+            c.bar_shown.retain(|k| k != "framegen");
+            c.bar_order.retain(|k| k != "framegen");
+        }
+    }
+
     /// Keeps the figures and the order of the one that was in use.
-    fn merge(mut self, c: &mut Config) {
+    fn merge_notch(mut self, c: &mut Config) {
         if self.notch_shown.is_none() {
             return;
         }
@@ -642,7 +684,6 @@ impl Config {
     pub fn card_group_on(&self, g: BarGroup) -> Option<bool> {
         Some(match g {
             BarGroup::Graph => self.show_graph,
-            BarGroup::FrameGen => self.show_framegen,
             BarGroup::Frame => self.show_frame,
             BarGroup::Lows => self.show_lows,
             BarGroup::Gpu => self.show_gpu,
@@ -662,7 +703,6 @@ impl Config {
         let Some(on) = self.card_group_on(g) else { return };
         let switch = match g {
             BarGroup::Graph => &mut self.show_graph,
-            BarGroup::FrameGen => &mut self.show_framegen,
             BarGroup::Frame => &mut self.show_frame,
             BarGroup::Lows => &mut self.show_lows,
             BarGroup::Gpu => &mut self.show_gpu,
@@ -831,7 +871,7 @@ impl Config {
     pub fn load_from(path: &Path) -> Self {
         let text = std::fs::read_to_string(path).unwrap_or_default();
         let mut c: Config = serde_json::from_str(&text).unwrap_or_default();
-        if let Ok(old) = serde_json::from_str::<OldNotch>(&text) {
+        if let Ok(old) = serde_json::from_str::<OldFile>(&text) {
             old.merge(&mut c);
         }
         c.sanitize();
@@ -870,7 +910,7 @@ mod tests {
         assert_eq!(c.bar_order()[0], BarGroup::Api, "the API leads by default");
         c.move_bar_group(BarGroup::Latency, BarGroup::Fps);
         let order = c.bar_order();
-        assert_eq!(order.iter().position(|&g| g == BarGroup::Latency), Some(2));
+        assert_eq!(order.iter().position(|&g| g == BarGroup::Latency), Some(1));
         assert_eq!(order.len(), crate::design::GROUPS.len());
         c.bar_order.push("nonsense".into());
         c.bar_order.push("fps".into());
@@ -932,6 +972,11 @@ mod tests {
         assert_eq!(Config::load_from(&path), c, "saved, it is no older file any more");
         let c = load(false);
         assert_eq!((c.bar_groups(), c.bar_limit), (vec![BarGroup::Fps, BarGroup::Gpu, BarGroup::Cpu], true));
+        for (figures, shown) in [(r#""gpu", "framegen""#, FpsShown::Both), (r#""gpu""#, FpsShown::Screen)] {
+            std::fs::write(&path, format!(r#"{{"style": "bar", "show_framegen": true, "bar_shown": [{figures}]}}"#)).unwrap();
+            let c = Config::load_from(&path);
+            assert_eq!((c.fps_shown, c.bar_shown), (shown, vec![String::from("gpu")]));
+        }
         let _ = std::fs::remove_file(&path);
     }
 
@@ -1052,7 +1097,7 @@ mod tests {
             }
         }
         let bar = Config { style: PanelStyle::Bar, ..Config::default() };
-        assert!(BarGroup::LIST.starts_with(&bar.group_list()[..10]), "row by row as the Card's");
+        assert!(BarGroup::LIST.starts_with(&bar.group_list()[..9]), "row by row as the Card's");
     }
 
     #[test]

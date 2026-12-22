@@ -4,9 +4,9 @@ use crate::overlay::gfx::Gfx;
 use crate::overlay::history::{History, LOW_CUTOFFS, Record};
 use crate::overlay::painter::Painter;
 use crate::overlay::style::{load_color, lows_color, rect, rgb, temp_color, th};
-use crate::overlay::widget::{bottleneck, frame_gen_color, frame_graph, gpu_limit, labelled, lost_notice, mode_text, PAD, spike};
+use crate::overlay::widget::{bottleneck, frame_gen_color, frame_gen_label, frame_graph, gpu_limit, labelled, lost_notice, mode_text, PAD, spike};
 use kasumi::design::{bright, soft};
-use kasumi::config::{Config, PANEL_RADIUS};
+use kasumi::config::{Config, PANEL_RADIUS, FpsShown};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Dxgi::DXGI_PRESENT;
 use windows::core::Result;
@@ -38,14 +38,18 @@ pub fn card_graph_plot(cfg: &Config) -> Option<D2D_RECT_F> {
 pub unsafe fn draw_card_graph(gfx: &Gfx, hist: &mut History, cfg: &Config, plot: D2D_RECT_F) -> Result<()> {
     let p = Painter::new(gfx, cfg.opacity);
     let (w, h) = (plot.right - plot.left, plot.bottom - plot.top);
-    let plot = rect(0.0, 0.0, w, h);
     gfx.dc.BeginDraw();
     gfx.dc.Clear(Some(&rgb(0, 0.0)));
-    // The box's bottom corners; its top ones are above the graph.
-    p.clipped(rect(0.0, -2.0 * SECTION_RADIUS, w, h), SECTION_RADIUS, || frame_graph(&p, plot, hist, 2.2, 0.5))?;
+    draw_graph(&p, hist, w, h)?;
     gfx.dc.EndDraw(None, None)?;
     gfx.swapchain.Present(0, DXGI_PRESENT(0)).ok()?;
     Ok(())
+}
+
+/// The frame graph itself, `w` x `h` at the origin.
+pub unsafe fn draw_graph(p: &Painter, hist: &mut History, w: f32, h: f32) -> Result<()> {
+    // The box's bottom corners; its top ones are above the graph.
+    p.clipped(rect(0.0, -2.0 * SECTION_RADIUS, w, h), SECTION_RADIUS, || frame_graph(p, rect(0.0, 0.0, w, h), hist, 2.2, 0.5))
 }
 
 /// The GPU's temperature and its power, each in its colour: a warning when that is what holds its clocks back.
@@ -61,9 +65,19 @@ pub fn gpu_power(rec: &Record) -> Option<(&str, u32)> {
 
 /// Draws the Card. Returns whether it is still animating.
 pub unsafe fn draw(gfx: &Gfx, rec: &Record, hist: &mut History, w: f32, cfg: &Config) -> Result<bool> {
+    gfx.dc.BeginDraw();
+    gfx.dc.Clear(Some(&rgb(0, 0.0)));
+    Painter::new(gfx, cfg.opacity).rounded(rect(0.0, 0.0, w, cfg.panel_height()), PANEL_RADIUS, th().panel, cfg.opacity)?;
+    let fading = draw_figures(gfx, rec, hist, w, cfg)?;
+    gfx.dc.EndDraw(None, None)?;
+    gfx.swapchain.Present(0, DXGI_PRESENT(0)).ok()?;
+    Ok(fading)
+}
+
+/// What stands on the Card, all but its moving graph. Returns whether it is still animating.
+pub unsafe fn draw_figures(gfx: &Gfx, rec: &Record, hist: &mut History, w: f32, cfg: &Config) -> Result<bool> {
     let p = Painter::new(gfx, cfg.opacity);
     let g = gfx;
-    let dc = &gfx.dc;
 
     // Layout depends on which parts are enabled in the config. The window is larger than the panel
     // (it is fully click-through and transparent), so a shorter panel just leaves empty space.
@@ -74,16 +88,11 @@ pub unsafe fn draw(gfx: &Gfx, rec: &Record, hist: &mut History, w: f32, cfg: &Co
     let rows = [cfg.show_gpu, cfg.show_cpu, cfg.show_vram, cfg.show_ram];
     let row_count = rows.iter().filter(|&&b| b).count();
     let footer_shown = cfg.footer_shown();
-    let panel_h = cfg.panel_height();
     let footer_cy = if row_count > 0 {
         first_cy + (row_count as f32 - 1.0) * 32.0 + 28.0
     } else {
         divider_y + 28.0
     };
-
-    dc.BeginDraw();
-    dc.Clear(Some(&rgb(0, 0.0)));
-    p.rounded(rect(0.0, 0.0, w, panel_h), PANEL_RADIUS, th().panel, cfg.opacity)?;
 
     // Header: render API and display mode.
     let api = rec.s("api").unwrap_or("Kasumi");
@@ -105,18 +114,19 @@ pub unsafe fn draw(gfx: &Gfx, rec: &Record, hist: &mut History, w: f32, cfg: &Co
             p.text(status, &g.f_val, sec.left + 14.0, sec_top + sec_h / 2.0, soft())?;
         }
         None => {
-            let fps = rec.s("fps").unwrap_or("0");
+            // While frames are generated: whose they are, in its maker's colour, and the real rate, as picked. That goes
+            // under the frame time.
+            let screen = rec.s("fps").unwrap_or("0");
+            let generated = frame_gen_label(rec).zip(rec.s("real"));
+            let (fps, kind, real) = match (generated, cfg.fps_shown) {
+                (Some((kind, real)), FpsShown::Both) => (screen, Some(kind), Some(real)),
+                (Some((kind, _)), FpsShown::Screen) => (screen, Some(kind), None),
+                (Some((_, real)), FpsShown::Real) => (real, None, None),
+                (None, _) => (screen, None, None),
+            };
             // The numbers sit centred in the part above the graph.
             let mid = sec_top + if cfg.show_graph { 33.0 } else { sec_h / 2.0 };
             let right = p.text(fps, &g.f_big, sec.left + 12.0, mid, bright())?;
-            // Frame generation and the real frames, only while it runs, under the frame time.
-            let fg_line = match (cfg.show_framegen, rec.s("real"), rec.f("ratio")) {
-                (true, Some(real), Some(r)) if r > 1.05 => {
-                    let kind = rec.s("fg_kind").unwrap_or("FG");
-                    Some((kind.to_string(), real, frame_gen_color(rec)))
-                }
-                _ => None,
-            };
             if let Some(secs) = rec.s("halt") {
                 let x = p.text(secs, &g.f_val, right + 16.0, mid, bright())?;
                 p.text("s without a frame", &g.f_text, x + 5.0, mid + 1.0, soft())?;
@@ -124,15 +134,16 @@ pub unsafe fn draw(gfx: &Gfx, rec: &Record, hist: &mut History, w: f32, cfg: &Co
             if let Some(ms) = rec.f("pms").or(rec.f("ms")).filter(|_| cfg.show_frame).map(|v| format!("{v:.1}")) {
                 let ms = ms.as_str();
                 let vw = p.width(ms, &g.f_val)?;
-                let cy = if fg_line.is_some() { mid - 11.0 } else { mid };
+                let cy = if kind.is_some() { mid - 11.0 } else { mid };
                 p.value_unit(ms, "ms", right + 16.0 + vw + 4.0 + p.width("ms", &g.f_text)?, cy, bright())?;
             }
-            // The frame generation kind in the vendor's colour, then the real frame rate.
-            if let Some((kind, real, color)) = fg_line {
+            if let Some(kind) = kind {
                 let cy = if cfg.show_frame { mid + 11.0 } else { mid };
-                let x = p.text(&kind, &g.f_text, right + 16.0, cy, color)?;
-                let x = p.text(real, &g.f_text, x + 10.0, cy, bright())?;
-                p.text("real fps", &g.f_text, x + 4.0, cy, soft())?;
+                let x = p.text(&kind, &g.f_text, right + 16.0, cy, frame_gen_color(rec))?;
+                if let Some(real) = real {
+                    let x = p.text(real, &g.f_text, x + 10.0, cy, bright())?;
+                    p.text("real fps", &g.f_text, x + 4.0, cy, soft())?;
+                }
             }
             // 1% and 0.1% lows on the right: the labels line up in one column and the values under
             // each other, so the two rows read as a table.
@@ -265,7 +276,5 @@ pub unsafe fn draw(gfx: &Gfx, rec: &Record, hist: &mut History, w: f32, cfg: &Co
         }
     }
 
-    dc.EndDraw(None, None)?;
-    gfx.swapchain.Present(0, DXGI_PRESENT(0)).ok()?;
     Ok(fading)
 }

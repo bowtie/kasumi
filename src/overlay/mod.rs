@@ -17,6 +17,7 @@ pub mod startup;
 pub mod style;
 pub mod surface;
 pub mod tray;
+pub mod turn;
 pub mod widget;
 
 use std::sync::Mutex;
@@ -32,6 +33,7 @@ use crate::overlay::pacing::{draw_pacing, draw_pacing_graph, pacing_plot};
 use crate::overlay::settings_process::{open_or_focus_settings, SettingsProcess};
 use crate::overlay::surface::{refresh_hz, Surface};
 use crate::overlay::tray::{refresh_tray_icon, TASKBAR_CREATED, TRAY_SETTINGS, TRAY_TOGGLE, TrayIcon, wndproc};
+use crate::overlay::turn::{draw_turn, Slide, Stage, Turn};
 use crate::overlay::widget::frame_gen_label;
 use kasumi::collector_loop::Frames;
 use kasumi::config::{Config, HotkeyAction, LATENCY_SIZE, PACING_SIZE, PanelStyle};
@@ -55,11 +57,18 @@ pub const HEIGHT: f32 = 356.0;
 
 pub const MARGIN: f32 = 20.0;
 
+/// The size of the window for the panel's changes of place while there is none.
+const TURN_AT_REST: (f32, f32) = (16.0, 16.0);
+
 /// The overlay's windows and everything they are drawn from.
 struct Overlay {
     /// Physical pixels per 96-dpi unit.
     scale: f32,
     panel: Surface,
+    turn: Turn,
+    /// Where the panel is drawn while it changes place.
+    turn_window: Surface,
+    slides: [Slide; 2],
     pacing: Surface,
     latency: Surface,
     cfg: Config,
@@ -195,6 +204,7 @@ impl Overlay {
         kasumi::collector::startup_log("overlay", "panel ready");
         let mut pacing = Surface::create(shared, instance, w!("Kasumi frame pacing"), PACING_SIZE, scale)?;
         let mut latency = Surface::create(shared, instance, w!("Kasumi latency"), LATENCY_SIZE, scale)?;
+        let turn_window = Surface::create(shared, instance, w!("Kasumi moving"), TURN_AT_REST, scale)?;
         pacing.add_graph(shared, pacing_plot(PACING_SIZE.0), scale)?;
         latency.add_graph(shared, latency_graph_rect(LATENCY_SIZE.0), scale)?;
         panel.add_graph(shared, graph_plot(), scale)?;
@@ -212,6 +222,9 @@ impl Overlay {
         Ok(Overlay {
             scale,
             panel,
+            turn: Turn::default(),
+            turn_window,
+            slides: Default::default(),
             pacing,
             latency,
             cfg_file: cfg.clone(),
@@ -244,9 +257,9 @@ impl Overlay {
         }
     }
 
-    /// Takes in what the settings window saved, looking four times a second.
+    /// Takes in what the settings window saved, looking often enough to follow a widget dragged in its preview.
     unsafe fn reload_config(&mut self) {
-        if self.cfg_checked.elapsed() < Duration::from_millis(250) {
+        if self.cfg_checked.elapsed() < Duration::from_millis(50) {
             return;
         }
         self.cfg_checked = Instant::now();
@@ -367,10 +380,22 @@ impl Overlay {
     unsafe fn draw_panel(&mut self, visible: bool) -> Result<()> {
         let (work, scale, cfg) = (self.work_area(), self.scale, &self.cfg);
         let panel = &mut self.panel;
-        panel.set_shown(visible && cfg.show_panel);
-        if !panel.shown {
+        let moving = &mut self.turn_window;
+        if !(visible && cfg.show_panel) {
+            panel.set_shown(false);
+            moving.set_shown(false);
             return Ok(());
         }
+        if let Some((start, clock)) = self.turn.step(cfg, Instant::now()) {
+            let stage = Stage::new(start, cfg, work, scale);
+            moving.set_shown(true);
+            moving.resize(stage.size.0, stage.size.1, scale)?;
+            moving.place(stage.pos, self.game_win);
+            self.turn.at = draw_turn(&moving.gfx, &self.shown, &mut self.hist, &stage, clock, scale)?;
+            moving.take_over(panel);
+            return Ok(());
+        }
+        panel.set_shown(true);
         let (mut pw, ph) = cfg.panel_size();
         if cfg.style == PanelStyle::Bar {
             // The surface is placed as for the widest Bar; the Bar itself is drawn where its spot
@@ -386,7 +411,7 @@ impl Overlay {
             panel.dirty = match cfg.style {
                 PanelStyle::Card => draw(&panel.gfx, &self.shown, &mut self.hist, pw, cfg)?,
                 PanelStyle::Bar => {
-                    draw_bar(&panel.gfx, &self.shown, &mut self.hist, cfg, cfg.panel_spot().0, pw)?
+                    draw_bar(&panel.gfx, &self.shown, &mut self.hist, cfg, pw)?
                 }
             };
         }
@@ -403,7 +428,8 @@ impl Overlay {
         }
         // Both layers hold this pass's frame now: attach the graph, then show the window.
         panel.set_graph_shown(plot.is_some());
-        panel.reveal();
+        panel.take_over(moving);
+        moving.resize(TURN_AT_REST.0 as u32, TURN_AT_REST.1 as u32, scale)?;
         Ok(())
     }
 
@@ -419,6 +445,7 @@ impl Overlay {
             return Ok(());
         }
         let pos = kasumi::config::place(widget.pos_x, widget.pos_y, work, surface.w as i32, surface.h as i32, scale);
+        let pos = self.slides[kind as usize].step((widget.pos_x, widget.pos_y), work, pos, Instant::now());
         surface.place(pos, self.game_win);
         if surface.dirty {
             let (w, h) = (surface.w as f32 / scale, surface.h as f32 / scale);
