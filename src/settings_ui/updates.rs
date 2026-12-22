@@ -176,6 +176,9 @@ impl Settings {
                 _ => ("Check now", false),
             };
             let progress = matches!(self.update_state, UpdateState::Installing);
+            // Filled for the step that finishes an update.
+            let rest = if primary { rgb(th().primary) } else { rgb(th().line) };
+            let hot = mix(rest, rgb(th().text), 0.14);
             // While an update downloads, the button is its bar: the fill grows across it and the label says how far.
             let label = label.to_string();
             let button = div()
@@ -194,7 +197,7 @@ impl Settings {
                 .text_size(px(12.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(if progress { if install_fraction > 0.5 { th().on_primary } else { th().text } } else if busy { th().muted } else if primary { th().on_primary } else { th().text }))
-                .bg(if progress { rgb(th().line) } else if busy { rgb(th().line).opacity(0.5) } else if primary { rgb(th().primary) } else { rgb(th().line) })
+                .bg(if progress { rgb(th().line) } else if busy { rgb(th().line).opacity(0.5) } else { rest })
                 .when(progress, |d| {
                     d.child(
                         div()
@@ -211,7 +214,6 @@ impl Settings {
             if busy {
                 button.into_any_element()
             } else {
-                let rest = if primary { rgb(th().primary) } else { rgb(th().line) };
                 let button = button
                     .cursor_pointer()
                     .active(|s| s.opacity(0.7))
@@ -228,7 +230,7 @@ impl Settings {
                             _ => this.check_now(cx),
                         }
                     }));
-                hover_fade(button, self.hovers.get("update-action").copied(), rest, mix(rest, rgb(th().text), 0.14), |e, c| e.bg(c)).into_any_element()
+                hover_fade(button, self.hovers.get("update-action").copied(), rest, hot, |e, c| e.bg(c)).into_any_element()
             }
         };
         div().flex_none().child(btn_inner).with_animation(
@@ -245,14 +247,14 @@ impl Settings {
         let (install_text, install_fraction) = Self::install_progress();
         self.ease_install_bar(install_fraction);
         let (u_symbol, u_color, u_title, u_sub, u_sub_color) = match (&self.update, &self.update_state) {
-            (_, UpdateState::Installing) => ("package-plus", th().accent, "Updating".to_string(), install_text.to_string(), th().muted),
+            (_, UpdateState::Installing) => ("package-plus", th().yellow, "Updating".to_string(), install_text.to_string(), th().muted),
             (_, UpdateState::Restarting) => ("package-open", th().yellow, "Updating".to_string(), "Restarting…".to_string(), th().muted),
             (r, UpdateState::Ready) => ("package-open", th().yellow, r.as_ref().map_or_else(|| String::from("Update ready"), |r| format!("Kasumi {} ready", r.version)), "Restart to finish".to_string(), th().muted),
-            (_, UpdateState::Checking) => ("refresh", th().accent, format!("Kasumi {running}"), "Checking…".to_string(), th().muted),
+            (_, UpdateState::Checking) => ("refresh", th().yellow, format!("Kasumi {running}"), "Checking…".to_string(), th().muted),
             (_, UpdateState::Failed(e)) => ("close", th().danger, format!("Kasumi {running}"), e.clone(), th().danger),
-            (Some(r), _) => ("package-plus", th().accent, format!("Kasumi {} available", r.version), format!("You have {running}"), th().muted),
-            (None, UpdateState::UpToDate) => ("package-x", th().muted, format!("Kasumi {running}"), "You're up to date".to_string(), th().muted),
-            (None, UpdateState::Idle) => ("package-question", th().muted, format!("Kasumi {running}"), "Not checked yet".to_string(), th().muted),
+            (Some(r), _) => ("package-plus", th().yellow, format!("Kasumi {} available", r.version), format!("You have {running}"), th().muted),
+            (None, UpdateState::UpToDate) => ("package-x", th().yellow, format!("Kasumi {running}"), "You're up to date".to_string(), th().muted),
+            (None, UpdateState::Idle) => ("package-question", th().yellow, format!("Kasumi {running}"), "Not checked yet".to_string(), th().muted),
         };
         let spinning = matches!(self.update_state, UpdateState::Checking);
         let state_key = match &self.update_state {
@@ -301,15 +303,13 @@ impl Settings {
             .py(px(4.0))
             .child(setting_row(
                 "refresh",
+                th().green,
                 "Check for updates",
                 div().w(px(100.0)).flex_none().child(slide_switch(
-                    4,
+                    3,
                     ["On", "Off"],
                     (!self.cfg.check_updates) as usize,
-                    self.switch_moved[4],
-                    26.0,
-                    rgb(th().line),
-                    th().text,
+                    self.switch_moved[3],
                     |this, i| {
                         this.cfg.check_updates = i == 0;
                         if i == 1 {
@@ -318,8 +318,6 @@ impl Settings {
                         }
                     },
                     cx,
-                    None,
-                    None,
                 )),
             ))
             .child(div().h(px(1.0)).bg(rgb(th().line)).opacity(0.6))

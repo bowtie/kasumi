@@ -1,8 +1,10 @@
 //! The overlay's window loop: takes the collector's records, decides what shows and draws the widgets.
 
 pub mod bar;
+pub mod bar_parts;
 pub mod card;
 pub mod demo;
+pub mod figures;
 pub mod gfx;
 pub mod history;
 pub mod hotkeys;
@@ -21,7 +23,7 @@ use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use crate::overlay::bar::{bar_view_width, draw_bar};
-use crate::overlay::card::{card_graph_plot, draw, draw_card_graph};
+use crate::overlay::card::{card_graph_plot, graph_plot, draw, draw_card_graph};
 use crate::overlay::gfx::{create_shared, Shared};
 use crate::overlay::history::{History, Record};
 use crate::overlay::hotkeys::{hotkey_being_recorded, HotkeySet, or_none, toggle_part, toggle_shown};
@@ -79,6 +81,8 @@ struct Overlay {
     hist: History,
     /// The collector's newest record, its number and its text (kept to reuse the allocation).
     rec: Record,
+    /// The record the numbers on screen are from: a redraw between two updates (a fade) shows the same ones.
+    shown: Record,
     seq: u64,
     text: String,
     /// When the numbers on screen were last redrawn: they update on their own slower clock.
@@ -193,7 +197,7 @@ impl Overlay {
         let mut latency = Surface::create(shared, instance, w!("Kasumi latency"), LATENCY_SIZE, scale)?;
         pacing.add_graph(shared, pacing_plot(PACING_SIZE.0), scale)?;
         latency.add_graph(shared, latency_graph_rect(LATENCY_SIZE.0), scale)?;
-        panel.add_graph(shared, card_graph_plot(), scale)?;
+        panel.add_graph(shared, graph_plot(), scale)?;
         kasumi::collector::startup_log("overlay", "widgets ready");
 
         let cfg = Config::load();
@@ -223,6 +227,7 @@ impl Overlay {
             game_win: None,
             hist: History::default(),
             rec: Record::parse(""),
+            shown: Record::parse(""),
             seq: 0,
             text: String::new(),
             osd_at: None,
@@ -312,7 +317,7 @@ impl Overlay {
             std::mem::take(&mut current.2)
         };
         let next = Record::parse(&self.text);
-        // The readouts update on their own slower clock (`osd_rate`), but a changed status,
+        // The readouts update on their own slower clock (`READOUT_MS`), but a changed status,
         // game, window or display repaints at once: the waiting panel and the monitor the
         // overlay sits on must not lag behind.
         let changed = frames.reset
@@ -325,13 +330,14 @@ impl Overlay {
             self.live_at = Some(now);
             note_live(&self.rec, self.game_win, &mut self.live, &mut self.exe_cache);
         }
-        // The readouts update at most once per `osd_rate` period; the graphs keep moving every
-        // pass and `hist` took the record above either way.
-        let due = self.osd_at.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(self.cfg_file.osd_rate.ms()));
+        // The readouts update once per `READOUT_MS`; the graphs keep moving every pass and `hist` took the
+        // record above either way.
+        let due = self.osd_at.is_none_or(|t| readout_due(now.duration_since(t)));
         if due {
             self.osd_at = Some(now);
         }
         if due || changed {
+            self.shown = Record::parse(&self.text);
             self.redraw_all();
         }
     }
@@ -378,20 +384,25 @@ impl Overlay {
         panel.place(pos, self.game_win);
         if panel.dirty {
             panel.dirty = match cfg.style {
-                PanelStyle::Card => draw(&panel.gfx, &self.rec, &mut self.hist, pw, cfg)?,
+                PanelStyle::Card => draw(&panel.gfx, &self.shown, &mut self.hist, pw, cfg)?,
                 PanelStyle::Bar => {
-                    let anchor = if cfg.bar_notch { 0.5 } else { cfg.bar_x };
-                    draw_bar(&panel.gfx, &self.rec, &mut self.hist, cfg, anchor, pw)?
+                    draw_bar(&panel.gfx, &self.shown, &mut self.hist, cfg, cfg.panel_spot().0, pw)?
                 }
             };
         }
-        let graph = cfg.style == PanelStyle::Card && cfg.show_graph && self.rec.s("status").is_none();
-        if graph && let Some(layer) = &panel.graph {
-            let (gw, gh) = layer.size(scale);
-            draw_card_graph(&layer.gfx, &mut self.hist, gw, gh, cfg)?;
+        let plot = match cfg.style {
+            PanelStyle::Card => card_graph_plot(cfg),
+            PanelStyle::Bar => None,
+        }
+        .filter(|_| self.rec.s("status").is_none());
+        if let Some(plot) = plot {
+            panel.place_graph(plot, scale)?;
+            if let Some(layer) = &panel.graph {
+                draw_card_graph(&layer.gfx, &mut self.hist, cfg, plot)?;
+            }
         }
         // Both layers hold this pass's frame now: attach the graph, then show the window.
-        panel.set_graph_shown(graph);
+        panel.set_graph_shown(plot.is_some());
         panel.reveal();
         Ok(())
     }
@@ -412,8 +423,8 @@ impl Overlay {
         if surface.dirty {
             let (w, h) = (surface.w as f32 / scale, surface.h as f32 / scale);
             surface.dirty = match kind {
-                WidgetKind::Pacing => draw_pacing(&surface.gfx, &self.rec, &mut self.hist, w, h, cfg, self.game_mon)?,
-                WidgetKind::Latency => draw_latency(&surface.gfx, &self.rec, w, h, cfg)?,
+                WidgetKind::Pacing => draw_pacing(&surface.gfx, &self.shown, &mut self.hist, w, h, cfg, self.game_mon)?,
+                WidgetKind::Latency => draw_latency(&surface.gfx, &self.shown, w, h, cfg)?,
             };
         }
         let graph = self.rec.s("status").is_none();
@@ -434,6 +445,12 @@ impl Overlay {
 pub enum WidgetKind {
     Pacing,
     Latency,
+}
+
+/// Whether the numbers are due, `since` their last update. The collector's records come every 33 ms: the third one
+/// always counts, also when it is a little early, so the numbers keep an even pace.
+fn readout_due(since: Duration) -> bool {
+    since + Duration::from_millis(16) >= Duration::from_millis(kasumi::config::READOUT_MS)
 }
 
 /// How long the overlay stays up after the game stops being the window in front, so opening the Start
@@ -532,6 +549,14 @@ pub unsafe fn note_live(rec: &Record, game_win: Option<HWND>, live: &mut kasumi:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_numbers_keep_an_even_pace() {
+        for tick in [32, 33, 34, 36] {
+            let nth = (1..).find(|n| readout_due(Duration::from_millis(n * tick))).unwrap();
+            assert_eq!(nth, 3, "{tick} ms between records");
+        }
+    }
 
     #[test]
     fn a_brief_loss_of_front_keeps_the_overlay_up() {

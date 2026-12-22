@@ -1,12 +1,12 @@
 //! The latency widget.
 
-use std::time::Instant;
 use crate::overlay::gfx::Gfx;
-use crate::overlay::history::{ease_rate, History, LAT_CPU, LAT_GPU, LAT_SCAN, Record};
+use crate::overlay::history::{History, LAT_CPU, LAT_GPU, LAT_SCAN, Record};
 use crate::overlay::names::{cpu_name, gpu_name};
 use crate::overlay::painter::Painter;
 use crate::overlay::style::{cpu_color, gpu_color, rect, rgb, th};
-use crate::overlay::widget::{bottleneck, cell, HEAD_CY, lost_notice, PAD, pill, PLOT_RADIUS, SCALE_FADE, scroll_points, spike_label, swatch, time_scale, view_end, widget_frame};
+use crate::overlay::widget::{bottleneck, cell, HEAD_CY, lost_notice, PAD, pill, PLOT_RADIUS, SCALE_FADE, scroll_points, swatch, tallest, time_scale, view_end, widget_frame};
+use kasumi::design::{bright, soft};
 use kasumi::config::Config;
 use kasumi::theme::mix;
 use windows::Win32::Graphics::Direct2D::Common::*;
@@ -29,10 +29,10 @@ pub fn span_series() -> [(usize, u32, f32); 3] {
 /// edge.
 pub unsafe fn part(p: &Painter, x: f32, name: &str, busy_ms: Option<f32>, color: u32) -> Result<f32> {
     let g = p.gfx;
-    let x = p.text(name, &g.f_text, swatch(p, x, HEAD_CY, color)?, HEAD_CY, th().dim)?;
+    let x = p.text(name, &g.f_text, swatch(p, x, HEAD_CY, color)?, HEAD_CY, soft())?;
     let Some(ms) = busy_ms else { return Ok(x) };
-    let x = p.text(&format!("{:.0}", 1000.0 / ms), &g.f_head, x + 10.0, HEAD_CY, th().fg)?;
-    p.text("fps", &g.f_unit, x + 4.0, HEAD_CY + 1.0, th().comment)
+    let x = p.text(&format!("{:.0}", 1000.0 / ms), &g.f_head, x + 10.0, HEAD_CY, bright())?;
+    p.text("fps", &g.f_text, x + 4.0, HEAD_CY + 0.7, soft())
 }
 
 /// The latency graph layer's rect in widget coordinates: the graph's box.
@@ -58,25 +58,16 @@ pub unsafe fn draw_latency_graph(gfx: &Gfx, hist: &mut History, w: f32, h: f32, 
         s.sorted.clear();
         for (i, ..) in span_series() {
             scroll_points(&hist.lat[i], end, plot, &mut s.slice_max, &mut s.lines[i]);
-            s.sorted.extend(s.lines[i].iter().map(|p| p.Y));
+            // What is still in sight, so the scale goes back down once a spike has faded out.
+            s.sorted.extend(s.lines[i].iter().filter(|p| p.X > SCALE_FADE.0).map(|p| p.Y));
         }
-        // Scale: from what nearly every frame stays under, so a spike runs into the top edge instead of
-        // squashing the rest flat. Eased so the graph does not jump.
+        // Scale: roomy for what nearly every frame stays under, and tall enough for the longest.
         s.sorted.sort_by(f32::total_cmp);
         let usual = s.sorted.get(s.sorted.len() * 9 / 10).copied().unwrap_or(0.0);
-        let target = (usual * 1.5).max(1.0);
-        let now = Instant::now();
-        let ease_dt = hist.spans_top_at.map_or(0.0, |t| now.duration_since(t).as_secs_f32());
-        hist.spans_top_at = Some(now);
-        let k = ease_rate(0.05, ease_dt);
-        hist.spans_top = if hist.spans_top <= 0.0 { target } else { hist.spans_top + (target - hist.spans_top) * k };
-        (std::mem::take(&mut s.lines), hist.spans_top)
+        let top = hist.lat_scale.fit((usual * 1.5).max(tallest(&s.sorted)).max(1.0), h);
+        (std::mem::take(&mut s.lines), top)
     };
     let y = |v: f32| plot.bottom - (v / top).clamp(0.0, 1.0) * (plot.bottom - plot.top);
-    let mut spikes: Vec<(f32, f32)> = Vec::new();
-    for (i, ..) in span_series() {
-        spikes.extend(lines[i].iter().filter(|p| p.Y > top && p.X > SCALE_FADE.1).map(|p| (p.X, p.Y)));
-    }
     for line in lines.iter_mut() {
         for point in line.iter_mut() {
             point.Y = y(point.Y);
@@ -91,7 +82,6 @@ pub unsafe fn draw_latency_graph(gfx: &Gfx, hist: &mut History, w: f32, h: f32, 
     });
     gfx.scratch.borrow_mut().lines = lines;
     drawn?;
-    spike_label(&p, plot, &spikes, th().fg)?;
     gfx.dc.EndDraw(None, None)?;
     gfx.swapchain.Present(0, DXGI_PRESENT(0)).ok()?;
     Ok(())
@@ -114,7 +104,7 @@ pub unsafe fn draw_latency(gfx: &Gfx, rec: &Record, w: f32, h: f32, cfg: &Config
 
         // What sets the frame rate, on the right of the header row.
         if let Some(notice) = lost_notice(rec) {
-            pill(&p, w - PAD, HEAD_CY, notice, &g.f_small, th().orange)?;
+            pill(&p, w - PAD, HEAD_CY, notice, &g.f_note, th().orange)?;
         } else {
             bottleneck(&p, rec, w - PAD, HEAD_CY)?;
         }
@@ -142,7 +132,7 @@ pub unsafe fn draw_latency(gfx: &Gfx, rec: &Record, w: f32, h: f32, cfg: &Config
             ("GPU busy", gpu_color(), gpu_ms, false),
             ("CPU busy", cpu_color(), cpu_ms, false),
             ("GPU latency", mix(gpu_color(), th().blue, 0.5), ms("gpu_lat"), false),
-            ("Total latency", th().fg, total, false),
+            ("Total latency", bright(), total, false),
             ("PC latency", th().comment, ms("pc_lat"), true),
         ]
         .into_iter()
@@ -156,7 +146,7 @@ pub unsafe fn draw_latency(gfx: &Gfx, rec: &Record, w: f32, h: f32, cfg: &Config
             cell(&p, PAD + (i % 3) as f32 * (cw + gutter), cw, 268.0 + (i / 3) as f32 * 24.0, name, color, value)?;
         }
         if !reflex {
-            p.text("Games with NVIDIA Reflex also show simulation, render submit, present and PC latency.", &g.f_unit, PAD, 316.0, th().comment)?;
+            p.text("Games with NVIDIA Reflex also show simulation, render submit, present and PC latency.", &g.f_text, PAD, 316.0, soft())?;
         }
         // A bar of the latency's parts across the bottom, in the same colours, each as its share of
         // their sum, with no text (the cells above name and time them): the stages with Reflex; without it, the frame up
@@ -170,14 +160,15 @@ pub unsafe fn draw_latency(gfx: &Gfx, rec: &Record, w: f32, h: f32, cfg: &Config
         let shown: Vec<(&str, u32, f32)> = parts.into_iter().filter_map(|(n, c, v)| v.map(|v| (n, c, v))).collect();
         let sum: f32 = shown.iter().map(|p| p.2).sum();
         if sum > 0.0 {
-            let gap = 3.0;
-            let room = bar.right - bar.left - gap * (shown.len() as f32 - 1.0);
-            let mut x = bar.left;
-            for (_, color, v) in shown {
-                let bw = v / sum * room;
-                p.rounded(rect(x, bar.top, x + bw, bar.bottom), 4.0, color, 1.0)?;
-                x += bw + gap;
-            }
+            p.clipped(bar, 4.0, || {
+                let mut x = bar.left;
+                for (_, color, v) in shown {
+                    let bw = v / sum * (bar.right - bar.left);
+                    p.rounded(rect(x, bar.top, x + bw, bar.bottom), 0.0, color, 1.0)?;
+                    x += bw;
+                }
+                Ok(())
+            })?;
         } else {
             p.rounded(bar, 4.0, th().divider, 0.7)?;
         }

@@ -6,6 +6,7 @@
 //! ignored.
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 /// A number from a config file: `default` when it is NaN or infinite, which `clamp` would pass through.
@@ -83,69 +84,13 @@ impl PanelStyle {
     }
 }
 
-/// How often the numbers on the overlay update, picked in the settings window. The scrolling graphs
-/// keep their own, faster clock; this only paces the readouts. Rates this build does not know load
-/// as the default.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum OsdRate {
-    /// Ten times a second (100 ms), like PresentMon's overlay: the figures still average the last
-    /// second, so they move in small steps instead of flickering.
-    #[serde(rename = "100ms")]
-    #[default]
-    Fast,
-    /// Twice a second (500 ms), RivaTuner's own refresh period.
-    #[serde(rename = "500ms")]
-    Half,
-    /// Once a second.
-    #[serde(rename = "1s")]
-    One,
-    /// Every two seconds.
-    #[serde(rename = "2s")]
-    Two,
-    /// A rate this build does not know: `Config::sanitize` turns it into the default.
-    #[serde(other)]
-    Unknown,
-}
-
-impl OsdRate {
-    pub const ALL: [OsdRate; 4] = [OsdRate::Fast, OsdRate::Half, OsdRate::One, OsdRate::Two];
-
-    pub fn name(self) -> &'static str {
-        match self {
-            OsdRate::Fast | OsdRate::Unknown => "0.1 s",
-            OsdRate::Half => "0.5 s",
-            OsdRate::One => "1 s",
-            OsdRate::Two => "2 s",
-        }
-    }
-
-    /// The time between two readout updates.
-    pub fn ms(self) -> u64 {
-        match self {
-            OsdRate::Fast | OsdRate::Unknown => 100,
-            OsdRate::Half => 500,
-            OsdRate::One => 1000,
-            OsdRate::Two => 2000,
-        }
-    }
-}
+/// How often the numbers on the overlay update, in milliseconds, as PresentMon's overlay does. They average the last
+/// second, so ten small steps in it glide; two, as other overlays have, leap back and forth.
+pub const READOUT_MS: u64 = 100;
 
 /// Width of the overlay's panel window: the widest style, a bar with every section.
 pub const PANEL_WINDOW_WIDTH: f32 = 1200.0;
-/// Height of the Bar strip and its padding at each end (96-dpi units).
-pub const BAR_HEIGHT: f32 = 40.0;
-pub const BAR_PAD: f32 = 9.0;
-/// The Bar's corners: the chips' own 4 px plus the 9 px of room around them, so the curves run
-/// parallel.
-pub const BAR_RADIUS: f32 = 13.0;
-/// Space between two Bar groups; spacing alone sets them apart.
-pub const BAR_SEP: f32 = 6.0;
-/// Advance of one character of the Bar's monospace font (Maple Mono 14 px, 0.6 em). Used to size the
-/// Bar before it is drawn.
-pub const BAR_CH: f32 = 8.4;
-
-/// The Bar's groups, in order. Each takes the room of its widest usual text (`template`), so the
-/// Bar keeps one width while the numbers change.
+/// What the stats panel can show: `BarGroup::LIST` for the Card, `design::GROUPS` for the Bar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BarGroup {
     /// The frame generation running ("DLSS"), left of the fps; only while it runs.
@@ -168,14 +113,17 @@ pub enum BarGroup {
     Latency,
     /// The render API as a badge ("DX12", "Vulkan").
     Api,
+    /// The frame graph, on the Card.
+    Graph,
+    /// What limits the frame rate: words on the Card, a light on the GPU's and the CPU's figure in the Bar.
+    Limit,
+    /// The slowest frame of the last 2 seconds, on the Card.
+    Spike,
 }
-
-/// One piece of a Bar group's template: its text and the space before it.
-pub type BarToken = (&'static str, f32);
 
 impl BarGroup {
     /// Every group, in the default order.
-    pub const ALL: [BarGroup; 10] = [
+    pub const ALL: [BarGroup; 13] = [
         BarGroup::Api,
         BarGroup::FrameGen,
         BarGroup::Fps,
@@ -186,6 +134,27 @@ impl BarGroup {
         BarGroup::Vram,
         BarGroup::Ram,
         BarGroup::Latency,
+        BarGroup::Graph,
+        BarGroup::Limit,
+        BarGroup::Spike,
+    ];
+
+    /// Every group in the order the settings window lists them, which is the same for every shape until the user
+    /// rearranges the Bar. The Card can show them all.
+    pub const LIST: [BarGroup; 13] = [
+        BarGroup::Api,
+        BarGroup::FrameGen,
+        BarGroup::Fps,
+        BarGroup::Frame,
+        BarGroup::Lows,
+        BarGroup::Latency,
+        BarGroup::Gpu,
+        BarGroup::Cpu,
+        BarGroup::Vram,
+        BarGroup::Ram,
+        BarGroup::Graph,
+        BarGroup::Spike,
+        BarGroup::Limit,
     ];
 
     /// The name the config file and the settings list use.
@@ -201,49 +170,33 @@ impl BarGroup {
             BarGroup::Vram => "vram",
             BarGroup::Ram => "ram",
             BarGroup::Latency => "latency",
+            BarGroup::Graph => "graph",
+            BarGroup::Limit => "limit",
+            BarGroup::Spike => "spike",
         }
     }
 
-    /// What the settings list calls it.
+    /// What the settings list calls it, the same for the Card and the Bar.
     pub fn name(self) -> &'static str {
         match self {
             BarGroup::Api => "Graphics API",
-            BarGroup::FrameGen => "Frame generation",
+            BarGroup::FrameGen => "Frame gen",
             BarGroup::Fps => "FPS",
             BarGroup::Frame => "Frame time",
-            BarGroup::Lows => "1% and 0.1% lows",
-            BarGroup::Gpu => "GPU load",
-            BarGroup::Cpu => "CPU load",
-            BarGroup::Vram => "Video memory",
-            BarGroup::Ram => "System memory",
+            BarGroup::Lows => "Lows",
+            BarGroup::Gpu => "GPU",
+            BarGroup::Cpu => "CPU",
+            BarGroup::Vram => "VRAM",
+            BarGroup::Ram => "RAM",
             BarGroup::Latency => "Latency",
+            BarGroup::Graph => "Graph",
+            BarGroup::Limit => "Bottleneck",
+            BarGroup::Spike => "Spike",
         }
     }
 
     pub fn from_key(key: &str) -> Option<BarGroup> {
         BarGroup::ALL.into_iter().find(|g| g.key() == key)
-    }
-
-    /// The group's widest usual text, piece by piece.
-    pub fn template(self) -> &'static [BarToken] {
-        // Each chip half takes 12 px of padding, counted as the space before it.
-        match self {
-            BarGroup::FrameGen => &[("DLSS", 12.0), ("000", 12.0)],
-            BarGroup::Fps => &[("FPS", 12.0), ("000", 12.0)],
-            BarGroup::Api => &[("DX12", 12.0)],
-            BarGroup::Frame => &[("FT", 12.0), ("00.0 ms", 12.0)],
-            BarGroup::Lows => &[("LOW", 12.0), ("000 / 000", 12.0)],
-            BarGroup::Gpu => &[("GPU", 12.0), ("00%", 12.0)],
-            BarGroup::Cpu => &[("CPU", 12.0), ("00%", 12.0)],
-            BarGroup::Vram => &[("VRAM", 12.0), ("00.0 GB", 12.0)],
-            BarGroup::Ram => &[("RAM", 12.0), ("00.0 GB", 12.0)],
-            BarGroup::Latency => &[("LAT", 12.0), ("00 ms", 12.0)],
-        }
-    }
-
-    /// Estimated width of the template, from the font advances.
-    pub fn estimate(self) -> f32 {
-        self.template().iter().map(|(t, gap)| gap + t.chars().count() as f32 * BAR_CH).sum()
     }
 }
 
@@ -422,8 +375,6 @@ pub struct Config {
     pub enabled: bool,
     /// Panel background opacity, `TRANSPARENT` .. 1.0.
     pub opacity: f32,
-    /// How often the numbers on screen update. The graphs keep their own, faster clock.
-    pub osd_rate: OsdRate,
     /// Panel position on the game's monitor: 0 = left/top edge, 0.5 = center, 1 = right/bottom edge.
     pub pos_x: f32,
     pub pos_y: f32,
@@ -431,27 +382,30 @@ pub struct Config {
     /// keeps its own. New installs start the Bar at the top centre and the Card at the top left.
     pub bar_x: f32,
     pub bar_y: f32,
-    /// The Bar attached to the top or bottom edge of the screen, centred, with only its other two
-    /// corners rounded (a notch), instead of floating at its spot.
+    /// The Bar attached to the top or bottom edge of the screen (a notch) instead of floating at its spot. Only the
+    /// corners away from the screen's edges are round.
     pub bar_notch: bool,
+    /// Where along its edge the notch is: 0 = in the left corner, 0.5 = centred, 1 = in the right corner.
+    pub notch_x: f32,
     /// The notch on the bottom edge of the screen instead of the top.
     pub notch_bottom: bool,
-    /// The groups the floating Bar shows (keys, see `BarGroup::key`; the fps always shows).
+    /// The groups the Bar shows, floating or as a notch (keys, see `BarGroup::key`; the fps always shows).
     pub bar_shown: Vec<String>,
-    /// The groups the Notch shows: its own set, leaner by default.
-    pub notch_shown: Vec<String>,
-    /// VRAM in the Bar and Notch: what the whole system uses instead of the game alone.
+    /// VRAM in the Bar: what the whole system uses instead of the game alone.
     pub bar_vram_system: bool,
-    /// RAM in the Bar and Notch, the same way.
+    /// RAM in the Bar, the same way.
     pub bar_ram_system: bool,
-    /// Frame time in the Bar and Notch: a recent hitch shows in red (true), or only the current frame time (the default).
+    /// Whether the Bar lights up the GPU or the CPU while it limits the frame rate.
+    pub bar_limit: bool,
+    /// Frame time in the Bar: a recent hitch shows in red (true), or only the current frame time (the default).
     pub bar_frame_hitch: bool,
-    /// The Bar's groups in the order the user arranged them (keys, see `BarGroup::key`). Groups missing
-    /// from the list go at the end in their default order.
+    /// The Bar's groups in the order the user arranged them (keys, see `BarGroup::key`). Groups missing from the list
+    /// go where they usually are.
     pub bar_order: Vec<String>,
-    /// The Notch's own order, the same way.
-    pub notch_order: Vec<String>,
+    /// What the Card shows besides the fps.
+    pub show_api: bool,
     pub show_graph: bool,
+    pub show_frame: bool,
     pub show_lows: bool,
     pub show_framegen: bool,
     pub show_gpu: bool,
@@ -459,6 +413,8 @@ pub struct Config {
     pub show_vram: bool,
     pub show_ram: bool,
     pub show_latency: bool,
+    /// The slowest frame of the last 2 seconds, in the Card's last row.
+    pub show_spike: bool,
     pub show_verdict: bool,
     /// The main stats panel (its spot is pos_x / pos_y).
     pub show_panel: bool,
@@ -492,21 +448,22 @@ impl Default for Config {
         Config {
             enabled: t(),
             opacity: default_opacity(),
-            osd_rate: OsdRate::Fast,
             pos_x: 0.0,
             pos_y: 0.0,
             bar_x: 0.5,
             bar_y: 0.0,
             bar_notch: false,
+            notch_x: 0.5,
             notch_bottom: false,
             bar_shown: keys(&[BarGroup::Api, BarGroup::FrameGen, BarGroup::Frame, BarGroup::Gpu, BarGroup::Cpu, BarGroup::Vram, BarGroup::Ram, BarGroup::Latency]),
-            notch_shown: keys(&[BarGroup::FrameGen, BarGroup::Frame, BarGroup::Gpu, BarGroup::Cpu, BarGroup::Latency]),
             bar_vram_system: false,
             bar_ram_system: false,
+            bar_limit: t(),
             bar_frame_hitch: false,
             bar_order: Vec::new(),
-            notch_order: Vec::new(),
+            show_api: t(),
             show_graph: t(),
+            show_frame: t(),
             show_lows: t(),
             show_framegen: t(),
             show_gpu: t(),
@@ -514,6 +471,7 @@ impl Default for Config {
             show_vram: t(),
             show_ram: t(),
             show_latency: t(),
+            show_spike: t(),
             show_verdict: t(),
             show_panel: t(),
             pacing: Widget { shown: false, pos_x: 1.0, pos_y: 1.0 },
@@ -526,6 +484,33 @@ impl Default for Config {
             start_in_tray: true,
             theme: String::new(),
             pinned_game: String::new(),
+        }
+    }
+}
+
+/// What older files have besides: the Notch as a shape of its own, with its own figures, and orders for each look.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct OldNotch {
+    notch_shown: Option<Vec<String>>,
+    notch_limit: Option<bool>,
+    notch_order: Vec<String>,
+    design_orders: HashMap<String, Vec<String>>,
+}
+
+impl OldNotch {
+    /// Keeps the figures and the order of the one that was in use.
+    fn merge(mut self, c: &mut Config) {
+        if self.notch_shown.is_none() {
+            return;
+        }
+        if c.bar_notch {
+            c.bar_shown = self.notch_shown.unwrap_or_default();
+            c.bar_limit = self.notch_limit.unwrap_or(c.bar_limit);
+            c.bar_order = self.notch_order;
+        }
+        if let Some(order) = self.design_orders.remove(if c.bar_notch { "notch-chips" } else { "bar-chips" }) {
+            c.bar_order = order;
         }
     }
 }
@@ -569,13 +554,12 @@ impl Config {
     pub fn sanitize(&mut self) {
         self.hotkeys.migrate();
         self.opacity = finite(self.opacity, TRANSPARENT).clamp(TRANSPARENT, 1.0);
-        if self.osd_rate == OsdRate::Unknown {
-            self.osd_rate = OsdRate::default();
-        }
         self.pos_x = finite(self.pos_x, 0.0).clamp(0.0, 1.0);
         self.pos_y = finite(self.pos_y, 0.0).clamp(0.0, 1.0);
         self.bar_x = finite(self.bar_x, 0.5).clamp(0.0, 1.0);
         self.bar_y = finite(self.bar_y, 0.0).clamp(0.0, 1.0);
+        // A notch is centred or in a corner, never in between.
+        self.notch_x = (finite(self.notch_x, 0.5).clamp(0.0, 1.0) * 2.0).round() / 2.0;
         self.pacing.sanitize();
         self.latency.sanitize();
         if !crate::theme::exists(&self.theme) {
@@ -588,9 +572,9 @@ impl Config {
     pub fn panel_position(&self, work: (i32, i32, i32, i32), panel_w: i32, panel_h: i32, scale: f32) -> (i32, i32) {
         match self.style {
             PanelStyle::Card => place(self.pos_x, self.pos_y, work, panel_w, panel_h, scale),
-            // Stuck to the top or bottom edge, no margin, centred.
+            // Stuck to the edge, no margin.
             PanelStyle::Bar if self.bar_notch => {
-                let x = work.0 + (((work.2 - work.0) - panel_w).max(0) as f32 / 2.0).round() as i32;
+                let x = work.0 + (((work.2 - work.0) - panel_w).max(0) as f32 * self.notch_x).round() as i32;
                 (x, if self.notch_bottom { work.3 - panel_h } else { work.1 })
             }
             PanelStyle::Bar => place(self.bar_x, self.bar_y, work, panel_w, panel_h, scale),
@@ -602,50 +586,125 @@ impl Config {
         self.close_quits
     }
 
-    /// The Bar's groups for the shown sections, in order. The frame graph does not fit a strip
-    /// and is left out; the verdict tints the GPU or CPU label instead of a group of its own.
+    /// The Bar's groups that show, in order.
     pub fn bar_groups(&self) -> Vec<BarGroup> {
         self.bar_order().into_iter().filter(|&g| self.bar_group_on(g).unwrap_or(true)).collect()
     }
 
-    /// Every Bar group in the order the user chose (shown or not).
+    /// Every group the Bar has, in the order the user chose (shown or not).
     pub fn bar_order(&self) -> Vec<BarGroup> {
+        let own = crate::design::GROUPS;
         let mut order: Vec<BarGroup> = Vec::new();
-        let saved = if self.bar_notch { &self.notch_order } else { &self.bar_order };
-        for key in saved {
-            if let Some(g) = BarGroup::from_key(key).filter(|g| !order.contains(g)) {
+        for key in &self.bar_order {
+            if let Some(g) = BarGroup::from_key(key).filter(|g| own.contains(g) && !order.contains(g)) {
                 order.push(g);
             }
         }
-        for g in BarGroup::ALL {
+        for (i, &g) in own.iter().enumerate() {
             if !order.contains(&g) {
-                order.push(g);
+                // After what comes before it in the usual order.
+                let before = i.checked_sub(1).and_then(|b| order.iter().position(|o| *o == own[b]));
+                order.insert(before.map_or(0, |b| b + 1), g);
             }
         }
         order
     }
 
-    /// The shown groups of the strip in use: the Notch keeps its own set apart from the Bar.
-    fn strip_shown(&self) -> &Vec<String> {
-        if self.bar_notch { &self.notch_shown } else { &self.bar_shown }
-    }
-
-    /// Whether a group is switched on in the strip in use, or None for the fps, which always shows.
+    /// Whether a group is switched on in the Bar, or None for one that has no switch there (the fps always
+    /// shows; the graph and the spike never do).
     pub fn bar_group_on(&self, g: BarGroup) -> Option<bool> {
-        (g != BarGroup::Fps).then(|| self.strip_shown().iter().any(|k| k == g.key()))
+        if g == BarGroup::Limit {
+            // Not a figure of its own there, but the light on the GPU's and the CPU's.
+            return Some(self.marks_limit());
+        }
+        (!matches!(g, BarGroup::Fps | BarGroup::Graph | BarGroup::Spike)).then(|| self.bar_shown.iter().any(|k| k == g.key()))
     }
 
-    /// Switches a group on or off in the strip in use (the fps ignores it).
+    /// Switches a group on or off in the Bar (one that always shows ignores it).
     pub fn toggle_bar_group(&mut self, g: BarGroup) {
-        if g == BarGroup::Fps {
+        if self.bar_group_on(g).is_none() {
             return;
         }
-        let shown = if self.bar_notch { &mut self.notch_shown } else { &mut self.bar_shown };
+        if g == BarGroup::Limit {
+            self.bar_limit = !self.bar_limit;
+            return;
+        }
+        let shown = &mut self.bar_shown;
         match shown.iter().position(|k| k == g.key()) {
             Some(i) => {
                 shown.remove(i);
             }
             None => shown.push(g.key().to_string()),
+        }
+    }
+
+    /// Whether the Card shows a group, or None for one that always shows (the fps).
+    pub fn card_group_on(&self, g: BarGroup) -> Option<bool> {
+        Some(match g {
+            BarGroup::Graph => self.show_graph,
+            BarGroup::FrameGen => self.show_framegen,
+            BarGroup::Frame => self.show_frame,
+            BarGroup::Lows => self.show_lows,
+            BarGroup::Gpu => self.show_gpu,
+            BarGroup::Cpu => self.show_cpu,
+            BarGroup::Vram => self.show_vram,
+            BarGroup::Ram => self.show_ram,
+            BarGroup::Latency => self.show_latency,
+            BarGroup::Spike => self.show_spike,
+            BarGroup::Limit => self.show_verdict,
+            BarGroup::Api => self.show_api,
+            BarGroup::Fps => return None,
+        })
+    }
+
+    /// Switches a group of the Card on or off (one that always shows ignores it).
+    pub fn toggle_card_group(&mut self, g: BarGroup) {
+        let Some(on) = self.card_group_on(g) else { return };
+        let switch = match g {
+            BarGroup::Graph => &mut self.show_graph,
+            BarGroup::FrameGen => &mut self.show_framegen,
+            BarGroup::Frame => &mut self.show_frame,
+            BarGroup::Lows => &mut self.show_lows,
+            BarGroup::Gpu => &mut self.show_gpu,
+            BarGroup::Cpu => &mut self.show_cpu,
+            BarGroup::Vram => &mut self.show_vram,
+            BarGroup::Ram => &mut self.show_ram,
+            BarGroup::Latency => &mut self.show_latency,
+            BarGroup::Spike => &mut self.show_spike,
+            BarGroup::Limit => &mut self.show_verdict,
+            BarGroup::Api => &mut self.show_api,
+            BarGroup::Fps => return,
+        };
+        *switch = !on;
+    }
+
+    /// Whether the stats panel lights up what limits the frame rate, in its shape.
+    pub fn marks_limit(&self) -> bool {
+        match self.style {
+            PanelStyle::Card => self.show_verdict,
+            PanelStyle::Bar => self.bar_limit,
+        }
+    }
+
+    /// Whether the stats panel shows a group in its shape, or None for one that always shows.
+    pub fn group_on(&self, g: BarGroup) -> Option<bool> {
+        if self.style == PanelStyle::Card { self.card_group_on(g) } else { self.bar_group_on(g) }
+    }
+
+    /// Switches a group of the stats panel on or off, for the shape it has (one it can't show ignores it).
+    pub fn toggle_group(&mut self, g: BarGroup) {
+        if !self.group_list().contains(&g) {
+            return;
+        }
+        if self.style == PanelStyle::Card { self.toggle_card_group(g) } else { self.toggle_bar_group(g) }
+    }
+
+    /// The settings window's list, what the stats panel can show in its shape: the Bar's groups in the order they show
+    /// there, then what lights up in them.
+    pub fn group_list(&self) -> Vec<BarGroup> {
+        match self.style {
+            PanelStyle::Card => BarGroup::LIST.to_vec(),
+            PanelStyle::Bar => self.bar_order().into_iter().chain([BarGroup::Limit]).collect(),
         }
     }
 
@@ -655,19 +714,12 @@ impl Config {
         let (Some(a), Some(b)) = (order.iter().position(|&g| g == from), order.iter().position(|&g| g == to)) else { return };
         let g = order.remove(a);
         order.insert(b, g);
-        let keys = order.into_iter().map(|g| g.key().to_string()).collect();
-        if self.bar_notch {
-            self.notch_order = keys;
-        } else {
-            self.bar_order = keys;
-        }
+        self.bar_order = keys(&order);
     }
 
     /// Estimated Bar width for the shown sections (the overlay measures the real one).
     pub fn bar_width(&self) -> f32 {
-        let groups = self.bar_groups();
-        let text: f32 = groups.iter().map(|g| g.estimate()).sum();
-        text + (groups.len() as f32 - 1.0) * BAR_SEP + 2.0 * BAR_PAD
+        crate::design::width(&self.bar_groups(), self.bar_notch, self)
     }
 
     /// Whether the stats panel is the Bar attached to the top or bottom edge.
@@ -675,21 +727,33 @@ impl Config {
         self.style == PanelStyle::Bar && self.bar_notch
     }
 
-    /// The spot of the stats panel in its style (the notch: centred, at the top or bottom).
+    /// Which edge the notch is on, whether the bottom one, or None for another shape.
+    pub fn notch_edge(&self) -> Option<bool> {
+        self.notched().then_some(self.notch_bottom)
+    }
+
+    /// Which edges of the screen the stats panel is attached to: left, top, right, bottom.
+    pub fn attached(&self) -> [bool; 4] {
+        let notch = self.notched();
+        [notch && self.notch_x == 0.0, notch && !self.notch_bottom, notch && self.notch_x == 1.0, notch && self.notch_bottom]
+    }
+
+    /// The spot of the stats panel in its style (the notch: at the top or bottom).
     pub fn panel_spot(&self) -> (f32, f32) {
         match self.style {
             PanelStyle::Card => (self.pos_x, self.pos_y),
-            PanelStyle::Bar if self.bar_notch => (0.5, if self.notch_bottom { 1.0 } else { 0.0 }),
+            PanelStyle::Bar if self.bar_notch => (self.notch_x, if self.notch_bottom { 1.0 } else { 0.0 }),
             PanelStyle::Bar => (self.bar_x, self.bar_y),
         }
     }
 
-    /// Moves the stats panel in its style; the notch only flips between the top and bottom edges
-    /// (a spot in the middle keeps the edge it has).
+    /// Moves the stats panel in its style; the notch stays at the top or bottom edge (a spot half way down keeps the
+    /// edge it has).
     pub fn set_panel_spot(&mut self, (x, y): (f32, f32)) {
         match self.style {
             PanelStyle::Card => (self.pos_x, self.pos_y) = (x, y),
             PanelStyle::Bar if self.bar_notch => {
+                self.notch_x = x;
                 if y != 0.5 {
                     self.notch_bottom = y > 0.5;
                 }
@@ -701,12 +765,12 @@ impl Config {
     /// Size of the stats panel in its style, in 96-dpi units.
     pub fn panel_size(&self) -> (f32, f32) {
         match self.style {
-            PanelStyle::Bar => (self.bar_width(), BAR_HEIGHT),
+            PanelStyle::Bar => (self.bar_width(), crate::design::sizes(self.bar_notch).height),
             PanelStyle::Card => (PANEL_WIDTH, self.panel_height()),
         }
     }
 
-    /// Logical height of the overlay panel for the enabled sections, in 96-dpi units.
+    /// Height of the Card for the enabled sections, in 96-dpi units.
     pub fn panel_height(&self) -> f32 {
         let sec_top = 54.0;
         let sec_h = if self.show_graph { 128.0 } else { 82.0 };
@@ -720,7 +784,7 @@ impl Config {
             // Nothing under the frame section: the panel ends just below it, with no divider.
             sec_top + sec_h + 14.0
         };
-        if self.show_latency || self.show_verdict {
+        if self.footer_shown() {
             let footer_cy = if row_count > 0 {
                 first_cy + (row_count as f32 - 1.0) * 32.0 + 28.0
             } else {
@@ -729,6 +793,11 @@ impl Config {
             panel_h = panel_h.max(footer_cy + 18.0);
         }
         panel_h
+    }
+
+    /// Whether the Card has its last row: latency, spike and bottleneck.
+    pub fn footer_shown(&self) -> bool {
+        self.show_latency || self.show_spike || self.show_verdict
     }
 
     /// Loads the config, or the defaults when there is none or it cannot be parsed.
@@ -760,10 +829,11 @@ impl Config {
     }
 
     pub fn load_from(path: &Path) -> Self {
-        let mut c: Config = std::fs::read_to_string(path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        let mut c: Config = serde_json::from_str(&text).unwrap_or_default();
+        if let Ok(old) = serde_json::from_str::<OldNotch>(&text) {
+            old.merge(&mut c);
+        }
         c.sanitize();
         c
     }
@@ -801,15 +871,15 @@ mod tests {
         c.move_bar_group(BarGroup::Latency, BarGroup::Fps);
         let order = c.bar_order();
         assert_eq!(order.iter().position(|&g| g == BarGroup::Latency), Some(2));
-        assert_eq!(order.len(), BarGroup::ALL.len());
+        assert_eq!(order.len(), crate::design::GROUPS.len());
         c.bar_order.push("nonsense".into());
         c.bar_order.push("fps".into());
-        assert_eq!(c.bar_order().len(), BarGroup::ALL.len(), "unknown and repeated keys are ignored");
+        assert_eq!(c.bar_order(), order, "unknown and repeated keys are ignored");
         assert_eq!(c.bar_groups()[0], BarGroup::Api);
     }
 
     #[test]
-    fn the_notch_flips_between_the_top_and_bottom_edges() {
+    fn the_notch_goes_to_the_corners_and_the_middle_of_the_top_and_bottom_edges() {
         let mut c = Config::default();
         c.style = PanelStyle::Bar;
         c.bar_notch = true;
@@ -820,28 +890,49 @@ mod tests {
         assert_eq!(c.panel_position(work, 800, 40, 1.0), (560, 1040));
         c.set_panel_spot((1.0, 0.5));
         assert!(c.notch_bottom, "a drop in the middle keeps the edge");
+        assert_eq!(c.panel_position(work, 800, 40, 1.0), (1120, 1040));
+        assert_eq!(c.attached(), [false, false, true, true]);
         c.set_panel_spot((0.0, 0.0));
-        assert!(!c.notch_bottom);
+        assert_eq!(c.panel_position(work, 800, 40, 1.0), (0, 0));
+        assert_eq!(c.attached(), [true, true, false, false]);
+        c.bar_notch = false;
+        assert_eq!(c.attached(), [false; 4], "the bar floats");
+        let mut odd: Config = serde_json::from_str(r#"{"notch_x": 0.8}"#).unwrap();
+        odd.sanitize();
+        assert_eq!(odd.notch_x, 1.0);
+        assert_eq!(serde_json::from_str::<Config>("{}").unwrap().notch_x, 0.5, "older files keep it centred");
     }
 
     #[test]
-    fn the_notch_keeps_its_own_leaner_set_of_groups() {
-        let mut c = Config::default();
-        c.style = PanelStyle::Bar;
+    fn the_notch_is_the_bar_with_the_same_figures() {
+        let mut c = Config { style: PanelStyle::Bar, ..Config::default() };
         assert!(!c.bar_groups().contains(&BarGroup::Lows), "lows start off: the Card has them");
-        assert!(c.bar_groups().contains(&BarGroup::Vram));
-        c.bar_notch = true;
-        assert!(!c.bar_groups().contains(&BarGroup::Vram), "the notch starts leaner");
-        c.toggle_bar_group(BarGroup::Lows);
-        assert!(c.bar_groups().contains(&BarGroup::Lows));
-        c.bar_notch = false;
-        assert!(!c.bar_groups().contains(&BarGroup::Lows), "switching in the notch leaves the bar alone");
         assert_eq!(c.bar_group_on(BarGroup::Fps), None, "the fps always shows");
-        c.bar_notch = true;
+        c.toggle_bar_group(BarGroup::Lows);
         c.move_bar_group(BarGroup::Latency, BarGroup::Api);
-        assert_eq!(c.bar_order()[0], BarGroup::Latency);
-        c.bar_notch = false;
-        assert_eq!(c.bar_order()[0], BarGroup::Api, "the notch keeps its own order");
+        let groups = c.bar_groups();
+        assert_eq!(groups[0], BarGroup::Latency);
+        c.bar_notch = true;
+        assert_eq!(c.bar_groups(), groups);
+    }
+
+    #[test]
+    fn older_files_keep_the_figures_of_the_notch_if_that_was_in_use() {
+        let path = std::env::temp_dir().join(format!("kasumi-config-notch-{}.json", std::process::id()));
+        let load = |notch: bool| {
+            let text = format!(
+                r#"{{"style": "bar", "design": "chips", "bar_notch": {notch}, "bar_shown": ["gpu", "cpu"], "notch_shown": ["vram"], "notch_limit": false, "notch_order": ["gpu"], "design_orders": {{"notch-chips": ["vram", "fps"], "notch-small": ["fps"]}}}}"#
+            );
+            std::fs::write(&path, text).unwrap();
+            Config::load_from(&path)
+        };
+        let c = load(true);
+        assert_eq!((c.bar_groups(), c.bar_limit), (vec![BarGroup::Vram, BarGroup::Fps], false));
+        c.save_to(&path).unwrap();
+        assert_eq!(Config::load_from(&path), c, "saved, it is no older file any more");
+        let c = load(false);
+        assert_eq!((c.bar_groups(), c.bar_limit), (vec![BarGroup::Fps, BarGroup::Gpu, BarGroup::Cpu], true));
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -857,7 +948,7 @@ mod tests {
         assert_eq!(c.panel_spot(), (0.0, 0.0), "moving the bar leaves the card alone");
         c.style = PanelStyle::Bar;
         c.bar_notch = true;
-        c.set_panel_spot((1.0, 0.5));
+        c.set_panel_spot((0.5, 0.5));
         assert_eq!(c.panel_position(work, 600, 34, 1.0), (660, 0), "centred and flush with the top edge");
     }
 
@@ -884,22 +975,10 @@ mod tests {
     }
 
     #[test]
-    fn readout_rate_loads_and_unknown_values_keep_the_default() {
-        assert_eq!(Config::default().osd_rate, OsdRate::Fast);
-        assert_eq!(OsdRate::Fast.ms(), 100);
-        let old: Config = serde_json::from_str(r#"{}"#).unwrap();
-        assert_eq!(old.osd_rate, OsdRate::Fast, "files from before the option update ten times a second");
-        let mut unknown: Config = serde_json::from_str(r#"{"osd_rate": "fast"}"#).unwrap();
-        unknown.sanitize();
-        assert_eq!(unknown.osd_rate, OsdRate::Fast, "a rate this build does not know loads as the default");
-        let mut half: Config = serde_json::from_str(r#"{"osd_rate": "500ms"}"#).unwrap();
-        half.sanitize();
-        assert_eq!(half.osd_rate, OsdRate::Half, "a saved rate keeps its pace");
-        let mut slow: Config = serde_json::from_str(r#"{"osd_rate": "2s"}"#).unwrap();
-        slow.sanitize();
-        assert_eq!(slow.osd_rate, OsdRate::Two);
-        assert_eq!(slow.osd_rate.ms(), 2000);
-        assert!(serde_json::to_string(&slow).unwrap().contains(r#""osd_rate":"2s""#));
+    fn a_file_with_the_old_update_rate_still_loads() {
+        let c: Config = serde_json::from_str(r#"{"osd_rate": "2s", "show_ram": false}"#).unwrap();
+        assert_eq!(c, Config { show_ram: false, ..Config::default() });
+        assert!(!serde_json::to_string(&c).unwrap().contains("osd_rate"));
     }
 
     #[test]
@@ -943,13 +1022,13 @@ mod tests {
         c.style = PanelStyle::Bar;
         let all = c.panel_size().0;
         assert!(all > 500.0 && all < PANEL_WINDOW_WIDTH, "every section fits the window: {all}");
-        let gpu = BarGroup::Gpu.estimate() + BAR_SEP;
+        let gpu = crate::design::group_width(BarGroup::Gpu, &c) + crate::design::gap(BarGroup::Gpu, BarGroup::Cpu);
         c.toggle_bar_group(BarGroup::Gpu);
         assert!((c.panel_size().0 - (all - gpu)).abs() < 0.01, "a switched-off section leaves the bar");
         c.bar_shown = keys(&BarGroup::ALL);
         let every = c.panel_size().0;
         assert!(every < PANEL_WINDOW_WIDTH, "every group at once fits the window: {every}");
-        assert_eq!(c.panel_size().1, BAR_HEIGHT);
+        assert_eq!(c.panel_size().1, crate::design::sizes(false).height);
         c.show_graph = false;
         assert!(c.bar_groups().contains(&BarGroup::Fps), "fps always shows");
 
@@ -959,12 +1038,32 @@ mod tests {
     }
 
     #[test]
+    fn the_card_and_the_bar_keep_their_own_ticks() {
+        for style in PanelStyle::ALL {
+            let mut c = Config { style, ..Config::default() };
+            for g in c.group_list() {
+                let before = c.clone();
+                c.toggle_group(g);
+                // A switch that is offered does something, and only in this shape.
+                assert_eq!(c != before, before.group_on(g).is_some(), "{style:?} {g:?}");
+                let style = if style == PanelStyle::Card { PanelStyle::Bar } else { PanelStyle::Card };
+                let other = |c: &Config| Config { style, ..c.clone() }.group_on(g);
+                assert_eq!(other(&c), other(&before), "{g:?}");
+            }
+        }
+        let bar = Config { style: PanelStyle::Bar, ..Config::default() };
+        assert!(BarGroup::LIST.starts_with(&bar.group_list()[..10]), "row by row as the Card's");
+    }
+
+    #[test]
     fn a_card_with_nothing_under_the_frame_section_ends_below_it() {
         let mut c = Config::default();
-        for f in [&mut c.show_gpu, &mut c.show_cpu, &mut c.show_vram, &mut c.show_ram, &mut c.show_latency, &mut c.show_verdict] {
+        for f in [&mut c.show_gpu, &mut c.show_cpu, &mut c.show_vram, &mut c.show_ram, &mut c.show_latency, &mut c.show_spike, &mut c.show_verdict] {
             *f = false;
         }
         assert_eq!(c.panel_height(), 54.0 + 128.0 + 14.0);
+        c.show_spike = true;
+        assert!(c.panel_height() > 54.0 + 128.0 + 14.0, "the spike alone has its row");
     }
 
     #[test]
@@ -976,6 +1075,7 @@ mod tests {
         assert!(c.pacing.shown);
         assert_eq!(c.pacing.pos_x, 1.0, "clamped");
         assert!(!c.latency.shown);
+        assert!(c.show_spike, "files from before the spike show it");
         assert!(c.start_in_tray, "files from before the tray option start in the tray");
         c.save_to(&path).unwrap();
         assert_eq!(Config::load_from(&path), c);

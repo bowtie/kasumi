@@ -36,6 +36,8 @@ pub struct Surface {
 /// refresh. The static layer underneath is left alone while only this is redrawn.
 pub struct Layer {
     pub gfx: Gfx,
+    /// Where it is on the surface: left, top, right, bottom (physical pixels).
+    place: [i32; 4],
     pub w: u32,
     pub h: u32,
     shown: bool,
@@ -81,8 +83,26 @@ impl Surface {
         gfx._visual.SetOffsetY2(r.top * scale)?;
         gfx._visual.SetContent(None::<&windows::core::IUnknown>)?;
         gfx._dcomp.Commit()?;
-        self.graph = Some(Layer { gfx, w: gw, h: gh, shown: false });
+        self.graph = Some(Layer { gfx, place: [0; 4], w: gw, h: gh, shown: false });
         Ok(())
+    }
+
+    /// Puts the graph layer over `r` (96-dpi units inside the surface): each style has its graph elsewhere.
+    pub unsafe fn place_graph(&mut self, r: D2D_RECT_F, scale: f32) -> Result<()> {
+        let Some(layer) = &mut self.graph else { return Ok(()) };
+        let place = [r.left, r.top, r.right, r.bottom].map(|v| (v * scale).round() as i32);
+        if layer.place == place {
+            return Ok(());
+        }
+        layer.place = place;
+        let (w, h) = ((place[2] - place[0]) as u32, (place[3] - place[1]) as u32);
+        if (w, h) != (layer.w, layer.h) {
+            layer.gfx.resize(w, h, scale)?;
+            (layer.w, layer.h) = (w, h);
+        }
+        layer.gfx._visual.SetOffsetX2(place[0] as f32)?;
+        layer.gfx._visual.SetOffsetY2(place[1] as f32)?;
+        layer.gfx._dcomp.Commit()
     }
 
     /// Shows or hides the graph layer without touching the window (the Card's graph can switch off

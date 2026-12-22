@@ -2,28 +2,6 @@
 
 use super::*;
 
-/// The Card / Bar / Notch pill row: full card width, split into three equal pills.
-pub(super) const STYLE_H: f32 = 36.0;
-
-pub(super) const STYLE_PAD: f32 = 4.0;
-pub(super) const STYLE_GAP: f32 = 4.0;
-pub(super) const STYLE_TRACK_W: f32 = INSPECTOR_W - 1.0 - 16.0 - PAGE_PAD_RIGHT - 24.0;
-pub(super) const STYLE_SEG_W: f32 = (STYLE_TRACK_W - 2.0 * STYLE_PAD - 2.0 * STYLE_GAP) / 3.0;
-
-/// Which Card / Bar / Notch pill is chosen: 0 Card, 1 Bar, 2 Notch.
-pub(super) fn style_option(cfg: &Config) -> usize {
-    match cfg.style {
-        PanelStyle::Card => 0,
-        PanelStyle::Bar if cfg.bar_notch => 2,
-        PanelStyle::Bar => 1,
-    }
-}
-
-/// Which readout-rate pill is chosen: 0 is 0.5 s, 1 is 1 s, 2 is 2 s.
-pub(super) fn rate_option(cfg: &Config) -> usize {
-    OsdRate::ALL.iter().position(|r| *r == cfg.osd_rate).unwrap_or(0)
-}
-
 /// What dragging a Bar item in the order list carries.
 #[derive(Clone)]
 pub(super) struct DragGroup(pub(super) BarGroup);
@@ -43,8 +21,8 @@ pub(super) const PAGE_PAD_RIGHT: f32 = 16.0;
 /// How long the page slide between the tabs takes.
 pub(super) const PAGE_SLIDE_MS: u64 = 300;
 
-/// The colour that marks a Bar item in the order list.
-pub(super) fn bar_group_color(g: BarGroup) -> u32 {
+/// The colour that marks a figure of the stats panel, in its list and in the preview.
+pub(super) fn group_color(g: BarGroup) -> u32 {
     match g {
         BarGroup::Api | BarGroup::Vram => th().blue,
         BarGroup::FrameGen | BarGroup::Ram => th().magenta,
@@ -52,229 +30,51 @@ pub(super) fn bar_group_color(g: BarGroup) -> u32 {
         BarGroup::Frame => th().yellow,
         BarGroup::Lows => th().yellow,
         BarGroup::Gpu => th().teal,
-        BarGroup::Cpu => th().orange,
+        BarGroup::Cpu | BarGroup::Limit => th().orange,
         BarGroup::Latency => th().accent,
+        BarGroup::Graph => th().blue,
+        BarGroup::Spike => th().red,
     }
 }
 
-/// The panel's sections as one list of tick rows: the Card's in its fixed order, the Bar's in the
+/// The panel's figures as a list of tick rows, the Card and the Bar each with ticks of their own. The Bar's stand in the
 /// order they show, reordered by dragging.
-pub(super) fn section_toggles(cfg: &Config, switch_moved: [bool; 7], cx: &mut Context<Settings>) -> Div {
-    type Toggle = fn(&mut Config);
-    if cfg.style != PanelStyle::Bar {
-        // The Card's sections, in the order the panel shows them.
-        let sections: [(&str, u32, bool, Toggle); 9] = [
-            ("Graph", th().blue, cfg.show_graph, |c| c.show_graph = !c.show_graph),
-            ("Lows", th().dim, cfg.show_lows, |c| c.show_lows = !c.show_lows),
-            ("Frame gen", th().magenta, cfg.show_framegen, |c| c.show_framegen = !c.show_framegen),
-            ("GPU", th().teal, cfg.show_gpu, |c| c.show_gpu = !c.show_gpu),
-            ("CPU", th().orange, cfg.show_cpu, |c| c.show_cpu = !c.show_cpu),
-            ("VRAM", th().blue, cfg.show_vram, |c| c.show_vram = !c.show_vram),
-            ("RAM", th().magenta, cfg.show_ram, |c| c.show_ram = !c.show_ram),
-            ("Latency", th().comment, cfg.show_latency, |c| c.show_latency = !c.show_latency),
-            ("Bottleneck", th().orange, cfg.show_verdict, |c| c.show_verdict = !c.show_verdict),
-        ];
-        return v_flex().gap(px(4.0)).children(sections.into_iter().enumerate().map(|(i, (name, hex, on, toggle))| {
-            tick_row(("section", i), name, hex, Some(on), false).on_click(cx.listener(move |this: &mut Settings, _: &ClickEvent, _, cx| {
-                toggle(&mut this.cfg);
-                this.save();
-                cx.notify();
-            }))
-        }));
-    }
-
-    // The Bar's items, in the order they show; drag a row onto another to move it.
-    v_flex().gap(px(4.0)).children(cfg.bar_order().into_iter().enumerate().map(|(i, g)| {
-        tick_row(("order", i), g.name(), bar_group_color(g), cfg.bar_group_on(g), true)
-            .cursor_grab()
-            .drag_over::<DragGroup>(|s, _, _, _| s.bg(rgb(th().accent).opacity(0.18)))
-            .on_drag(DragGroup(g), |d, _, _, cx| {
-                let name = d.0.name();
-                cx.new(|_| DragChip(name))
+pub(super) fn section_toggles(cfg: &Config, cx: &mut Context<Settings>) -> Div {
+    let movable = if cfg.style == PanelStyle::Card { Vec::new() } else { cfg.bar_order() };
+    v_flex().gap(px(4.0)).children(cfg.group_list().into_iter().enumerate().map(|(i, g)| {
+        let grip = movable.contains(&g);
+        tick_row(("figure", i), g.name(), group_color(g), cfg.group_on(g), grip)
+            .debug_selector(move || format!("figure-{}", g.key()))
+            .when(grip, |row| {
+                row.cursor_grab()
+                    .drag_over::<DragGroup>(|s, _, _, _| s.bg(rgb(th().accent).opacity(0.18)))
+                    .on_drag(DragGroup(g), |d, _, _, cx| {
+                        let name = d.0.name();
+                        cx.new(|_| DragChip(name))
+                    })
+                    .on_drop(cx.listener(move |this: &mut Settings, d: &DragGroup, _, cx| {
+                        this.cfg.move_bar_group(d.0, g);
+                        this.save();
+                        cx.notify();
+                    }))
             })
-            .on_drop(cx.listener(move |this: &mut Settings, d: &DragGroup, _, cx| {
-                this.cfg.move_bar_group(d.0, g);
-                this.save();
-                cx.notify();
-            }))
             .on_click(cx.listener(move |this: &mut Settings, _: &ClickEvent, _, cx| {
-                this.cfg.toggle_bar_group(g);
+                this.cfg.toggle_group(g);
                 this.save();
                 cx.notify();
             }))
-            // Frame time: whether a recent hitch turns it red, or it only shows the current frame time.
-            .when(g == BarGroup::Frame, |row| {
-                row.child(div().w(px(108.0)).flex_none().child(slide_switch(
-                    5,
-                    ["Live", "Hitch"],
-                    cfg.bar_frame_hitch as usize,
-                    switch_moved[5],
-                    22.0,
-                    rgb(bar_group_color(g)).opacity(0.3),
-                    th().text,
-                    |this, i| this.cfg.bar_frame_hitch = i == 1,
-                    cx,
-                    None,
-                    None,
-                )))
-            })
-            // VRAM and RAM: whose use they count, picked on the row itself.
-            .when(matches!(g, BarGroup::Vram | BarGroup::Ram), |row| {
-                let system = if g == BarGroup::Vram { cfg.bar_vram_system } else { cfg.bar_ram_system };
-                let (k, moved) = if g == BarGroup::Vram { (1, switch_moved[1]) } else { (2, switch_moved[2]) };
-                let pick: fn(&mut Settings, usize) = if g == BarGroup::Vram { |this, i| this.cfg.bar_vram_system = i == 1 } else { |this, i| this.cfg.bar_ram_system = i == 1 };
-                row.child(div().w(px(108.0)).flex_none().child(slide_switch(k, ["Game", "System"], system as usize, moved, 22.0, rgb(bar_group_color(g)).opacity(0.3), th().text, pick, cx, None, None)))
+            // What it counts, picked on the row itself while the figure shows. The Card has room for both.
+            .when(grip && cfg.group_on(g) == Some(true), |row| match g {
+                // Whether a recent hitch turns it red, or it only shows the current frame time.
+                BarGroup::Frame => row.child(value_box("frame-kind", if cfg.bar_frame_hitch { "Hitch" } else { "Live" }, th().yellow, |c| c.bar_frame_hitch = !c.bar_frame_hitch, cx)),
+                BarGroup::Vram => row.child(value_box("vram-kind", if cfg.bar_vram_system { "System" } else { "Game" }, th().blue, |c| c.bar_vram_system = !c.bar_vram_system, cx)),
+                BarGroup::Ram => row.child(value_box("ram-kind", if cfg.bar_ram_system { "System" } else { "Game" }, th().magenta, |c| c.bar_ram_system = !c.bar_ram_system, cx)),
+                _ => row,
             })
     }))
 }
 
-/// The readout rate (0.1 s, 0.5 s, 1 s or 2 s) as four pills in a dark track, the highlight sliding
-/// to the picked one like the Card / Bar / Notch row.
-pub(super) fn rate_switch(cfg: &Config, from: usize, cx: &mut Context<Settings>) -> gpui::AnyElement {
-    let (h, pad, gap, w) = (26.0f32, 2.0f32, 2.0f32, 180.0f32);
-    let seg_w = (w - 2.0 * pad - 3.0 * gap) / 4.0;
-    let target = rate_option(cfg);
-    let seg_x = |i: usize| pad + i as f32 * (seg_w + gap);
-    let (from_x, to_x) = (seg_x(from), seg_x(target));
-    let indicator = div()
-        .absolute()
-        .top(px(pad))
-        .h(px(h - 2.0 * pad))
-        .w(px(seg_w))
-        .rounded(px(5.0))
-        .bg(rgb(th().line))
-        .shadow_sm()
-        .with_animation(
-            ("rate-indicator", target),
-            Animation::new(Duration::from_millis(220)).with_easing(ease_out_quint()),
-            move |d, t| d.left(px(from_x + (to_x - from_x) * t)),
-        );
-    let pill = |i: usize, rate: OsdRate| {
-        let active = rate == cfg.osd_rate;
-        div()
-            .id(("rate", i))
-            .flex_1()
-            .h_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(5.0))
-            .cursor_pointer()
-            .text_size(px(11.5))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(rgb(if active { th().text } else { th().muted }))
-            .when(!active, |d| d.hover(|s| s.text_color(rgb(th().text))))
-            .child(rate.name())
-            .on_click(cx.listener(move |this: &mut Settings, _: &ClickEvent, _, cx| {
-                this.rate_from = rate_option(&this.cfg);
-                this.cfg.osd_rate = rate;
-                this.save();
-                cx.notify();
-            }))
-    };
-    div()
-        .relative()
-        .w(px(w))
-        .h(px(h))
-        .rounded(px(6.0))
-        .bg(rgb(th().bg_deep))
-        .child(indicator)
-        .child(
-            h_flex()
-                .relative()
-                .size_full()
-                .px(px(pad))
-                .gap(px(gap))
-                .child(pill(0, OsdRate::Fast))
-                .child(pill(1, OsdRate::Half))
-                .child(pill(2, OsdRate::One))
-                .child(pill(3, OsdRate::Two)),
-        )
-        .into_any_element()
-}
-
-/// A small drawing of a panel style for the Card/Bar/Notch picker: a card, a wide flat bar, or a
-/// bar hanging from the top edge.
-pub(super) fn style_glyph(kind: &'static str, color: u32) -> Div {
-    let c = rgb(color);
-    let frame = v_flex().flex_none().w(px(16.0)).h(px(12.0)).items_center().justify_center();
-    match kind {
-        "card" => frame.child(div().w(px(12.0)).h(px(10.0)).rounded(px(2.5)).bg(c)),
-        "bar" => frame.child(div().w(px(16.0)).h(px(6.0)).rounded(px(2.0)).bg(c)),
-        _ => frame
-            .justify_start()
-            .child(div().w(px(16.0)).h(px(1.5)).rounded(px(1.0)).bg(c))
-            .child(div().w(px(12.0)).h(px(5.0)).rounded_b(px(2.0)).bg(c)),
-    }
-}
-
 impl Settings {
-    /// Presets: Card, Bar or Notch, in a dark sunken track. A raised accent pill slides to the
-    /// chosen one.
-    pub(super) fn style_presets(&self, cfg: &Config, cx: &mut Context<Self>) -> Div {
-        let target = style_option(cfg);
-        let from = if self.style_slide_from == target { target } else { self.style_slide_from };
-        let seg_x = |i: usize| STYLE_PAD + i as f32 * (STYLE_SEG_W + STYLE_GAP);
-        let (from_x, to_x) = (seg_x(from), seg_x(target));
-        let indicator = div()
-            .absolute()
-            .top(px(STYLE_PAD))
-            .h(px(STYLE_H - 2.0 * STYLE_PAD))
-            .w(px(STYLE_SEG_W))
-            .rounded(px(6.0))
-            .bg(rgb(th().primary))
-            .shadow_sm()
-            .with_animation(
-                ("style-indicator", target),
-                Animation::new(Duration::from_millis(220)).with_easing(ease_out_quint()),
-                move |d, t| d.left(px(from_x + (to_x - from_x) * t)),
-            );
-        let style_pill = |i: usize, label: &'static str, symbol: &'static str, active: bool, style: PanelStyle, notch: bool| {
-            div()
-                .id(("style", i))
-                .flex_1()
-                .h_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .gap(px(6.0))
-                .rounded(px(6.0))
-                .cursor_pointer()
-                .text_size(px(12.0))
-                .font_weight(FontWeight::SEMIBOLD)
-
-                .text_color(rgb(if active { th().on_primary } else { th().text_2 }))
-                .when(!active, |d| d.hover(|s| s.text_color(rgb(th().text))))
-                .child(style_glyph(symbol, if active { th().on_primary } else { th().muted }))
-                .child(label)
-                .on_click(cx.listener(move |this: &mut Settings, _: &ClickEvent, _, cx| {
-                    this.style_slide_from = style_option(&this.cfg);
-                    this.cfg.style = style;
-                    this.cfg.bar_notch = notch;
-                    this.selected = Part::Panel;
-                    this.save();
-                    cx.notify();
-                }))
-        };
-        div()
-            .relative()
-            .w_full()
-            .h(px(STYLE_H))
-            .rounded(px(RADIUS))
-            .bg(rgb(th().bg_deep))
-            .child(indicator)
-            .child(
-                h_flex()
-                    .relative()
-                    .size_full()
-                    .p(px(STYLE_PAD))
-                    .gap(px(STYLE_GAP))
-                    .child(style_pill(0, "Card", "card", target == 0, PanelStyle::Card, cfg.bar_notch))
-                    .child(style_pill(1, "Bar", "bar", target == 1, PanelStyle::Bar, false))
-                    .child(style_pill(2, "Notch", "notch", target == 2, PanelStyle::Bar, true)),
-            )
-    }
-
     /// Hotkeys: click a key, then press the new combination.
     pub(super) fn hotkey_rows(&self, cfg: &Config, cx: &mut Context<Self>) -> Div {
         let recording = self.recording;
@@ -397,7 +197,6 @@ impl Settings {
                         .on_click(cx.listener(move |this: &mut Settings, _: &ClickEvent, _, cx| {
                             this.set_page(p);
                             this.recording = None;
-                            this.style_slide_from = style_option(&this.cfg);
                             cx.notify();
                         }))
                 })))),
@@ -430,11 +229,11 @@ impl Settings {
                         .flex_none()
                         .size(px(if simple { 24.0 } else { 28.0 }))
                         .rounded(px(6.0))
-                        .bg(rgb(th().text_2).opacity(if on { 0.13 } else { 0.06 }))
+                        .bg(rgb(part.color()).opacity(if on { 0.13 } else { 0.06 }))
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(icon(part.icon(), if simple { 14.0 } else { 16.0 }, if on { th().text_2 } else { th().muted })),
+                        .child(icon(part.icon(), if simple { 14.0 } else { 16.0 }, if on { part.color() } else { th().muted })),
                 )
                 .child(
                     v_flex()
@@ -475,7 +274,7 @@ impl Settings {
             if can_open && (open || turns > 0) {
                 let mut body = v_flex().flex_none().px(px(12.0)).pt(px(2.0)).pb(px(12.0)).gap(px(10.0));
                 if part == Part::Panel {
-                    body = body.child(self.style_presets(cfg, cx)).child(section_toggles(cfg, self.switch_moved, cx));
+                    body = body.child(self.shape_picker(cfg, cx)).child(section_toggles(cfg, cx));
                 }
                 let measured = self.body_h[i].clone();
                 let body = body.relative().child(
@@ -595,8 +394,6 @@ impl Settings {
     /// See-through or solid, shared by every widget.
     pub(super) fn general_card(&self, cfg: &Config, cx: &mut Context<Self>) -> Div {
         let solid = cfg.opacity >= (crate::config::TRANSPARENT + crate::config::OPAQUE) / 2.0;
-        // What closing the window does: quit Kasumi, or keep the overlay running from the tray.
-        let quits = cfg.quits_on_close();
         let theme_open = self.theme_open;
         let cur_name = crate::theme::list().iter().find(|t| t.0 == cfg.theme).map_or("Kasumi", |t| t.1);
         let theme_header = v_flex()
@@ -614,7 +411,7 @@ impl Settings {
                 h_flex()
                     .gap(px(10.0))
                     .items_center()
-                    .child(chip("palette", th().text_2))
+                    .child(chip("palette", th().magenta))
                     .child(
                         v_flex()
                             .flex_1()
@@ -622,11 +419,10 @@ impl Settings {
                             .child(div().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(th().text)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(cur_name))
                             .child(div().text_size(px(11.0)).text_color(rgb(th().muted)).child("Theme")),
                     )
-                    .child(h_flex().flex_none().gap(px(2.0)).items_center().text_size(px(11.5)).text_color(rgb(th().muted)).child("Change").child(icon("chevron_right", 13.0, th().muted))),
+                    .child(change_link()),
             )
             .child(h_flex().h(px(6.0)).gap(px(4.0)).children([th().red, th().orange, th().yellow, th().green, th().teal, th().blue, th().magenta].map(|c| div().flex_1().h_full().rounded(px(3.0)).bg(rgb(c)))))
             .on_click(cx.listener(|this: &mut Settings, _: &ClickEvent, window, cx| this.open_themes(window, cx)));
-        let seg = |control: gpui::AnyElement| div().w(px(140.0)).flex_none().child(control);
         v_flex()
             .rounded(px(RADIUS))
             .bg(rgb(th().line_soft))
@@ -638,61 +434,34 @@ impl Settings {
                     .py(px(4.0))
                     .child(setting_row(
                         "opacity",
+                        th().blue,
                         "Transparency",
-                        seg(slide_switch(
+                        div().w(px(140.0)).flex_none().child(slide_switch(
                             0,
                             ["Clear", "Opaque"],
                             solid as usize,
                             self.switch_moved[0],
-                            26.0,
-                            rgb(th().line),
-                            th().text,
                             |this, i| this.cfg.opacity = if i == 1 { crate::config::OPAQUE } else { crate::config::TRANSPARENT },
                             cx,
-                            None,
-                            None,
-                        )),
-                    ))
-                    .child(setting_row(
-                        "timer",
-                        "Update rate",
-                        div().w(px(180.0)).flex_none().child(rate_switch(cfg, self.rate_from, cx)),
-                    ))
-                    .child(setting_row(
-                        "power",
-                        "On close",
-                        seg(slide_switch(
-                            3,
-                            ["Quit", "Tray"],
-                            (!quits) as usize,
-                            self.switch_moved[3],
-                            26.0,
-                            rgb(th().line),
-                            th().text,
-                            |this, i| this.cfg.close_quits = i == 0,
-                            cx,
-                            None,
-                            None,
-                        )),
-                    ))
-                    .child(setting_row(
-                        "power",
-                        "On launch",
-                        seg(slide_switch(
-                            6,
-                            ["Window", "Tray"],
-                            cfg.start_in_tray as usize,
-                            self.switch_moved[6],
-                            26.0,
-                            rgb(th().line),
-                            th().text,
-                            |this, i| this.cfg.start_in_tray = i == 1,
-                            cx,
-                            None,
-                            None,
                         )),
                     )),
             )
+    }
+
+    /// Whether starting Kasumi opens its window, and whether closing the window quits it: both can leave it in
+    /// the tray.
+    pub(super) fn start_rows(&self, cfg: &Config, cx: &mut Context<Self>) -> Div {
+        let row = |name: &'static str, control: gpui::AnyElement| {
+            h_flex()
+                .h(px(34.0))
+                .gap(px(10.0))
+                .items_center()
+                .child(div().flex_1().min_w(px(0.0)).text_color(rgb(th().text_2)).child(name))
+                .child(div().w(px(140.0)).flex_none().child(control))
+        };
+        v_flex()
+            .child(row("On launch", slide_switch(1, ["Window", "Tray"], cfg.start_in_tray as usize, self.switch_moved[1], |this, i| this.cfg.start_in_tray = i == 1, cx)))
+            .child(row("On close", slide_switch(2, ["Quit", "Tray"], (!cfg.quits_on_close()) as usize, self.switch_moved[2], |this, i| this.cfg.close_quits = i == 0, cx)))
     }
 
     /// The settings column: the tabs and the page under them, sliding between pages.
@@ -708,7 +477,8 @@ impl Settings {
             v_flex()
                 .gap(px(10.0))
                 .child(self.general_card(cfg, cx))
-                .child(group("Hotkeys", self.hotkey_rows(cfg, cx)))
+                .child(group("keyboard", th().teal, "Hotkeys", self.hotkey_rows(cfg, cx)))
+                .child(group("power", th().orange, "Start and close", self.start_rows(cfg, cx)))
                 .child(self.update_card(cx))
                 .child(self.reset_row(cx)),
         );

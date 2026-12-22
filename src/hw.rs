@@ -60,20 +60,31 @@ pub fn slowdown_name(reasons: u64) -> Option<&'static str> {
     }
 }
 
-/// The reasons seen in at least half of the last four readings (two seconds): the driver reports some for a
-/// moment whenever the clocks change.
+/// The reasons that last. The driver reports some for a moment whenever the clocks change, and trades one for
+/// another several times a second at full load: a reason counts once half of the last ten readings (five
+/// seconds) had it, and until at most one of them has.
 #[derive(Default)]
 pub struct Slowdowns {
     last: std::collections::VecDeque<u64>,
+    held: u64,
 }
+
+const SLOWDOWN_READINGS: usize = 10;
 
 impl Slowdowns {
     pub fn add(&mut self, reasons: u64) -> u64 {
         self.last.push_back(reasons);
-        if self.last.len() > 4 {
+        if self.last.len() > SLOWDOWN_READINGS {
             self.last.pop_front();
         }
-        (0..64).map(|b| 1u64 << b).filter(|bit| self.last.iter().filter(|r| *r & bit != 0).count() >= 2).sum()
+        self.held = (0..64)
+            .map(|b| 1u64 << b)
+            .filter(|bit| {
+                let seen = self.last.iter().filter(|r| *r & bit != 0).count();
+                seen >= if self.held & bit != 0 { 2 } else { SLOWDOWN_READINGS / 2 }
+            })
+            .sum();
+        self.held
     }
 }
 
@@ -714,10 +725,14 @@ mod tests {
         assert_eq!(slowdown_name(0x400), Some("voltage limit"));
         let mut s = Slowdowns::default();
         assert_eq!(s.add(0x8), 0, "seen once: a clock change");
-        assert_eq!(s.add(0x4), 0);
-        assert_eq!(s.add(0x4), 0x4);
-        assert_eq!(s.add(0x5), 0x4);
-        assert_eq!([s.add(0), s.add(0), s.add(0)], [0x4, 0x4, 0], "gone once it is in one of the four");
+        assert_eq!([0x4; 4].map(|r| s.add(r)), [0; 4]);
+        assert_eq!(s.add(0x5), 0x4, "in half of ten readings");
+        // The driver trades it for another and back: it stays, and neither comes and goes.
+        for i in 0..40 {
+            let named = slowdown_name(s.add(if i % 3 == 0 { 0x4 } else { 0x400 }));
+            assert_eq!(named, Some("power limit"), "reading {i}");
+        }
+        assert_eq!([0; 20].map(|r| s.add(r))[10..], [0; 10], "gone once it has not been seen for a while");
     }
 
     #[test]

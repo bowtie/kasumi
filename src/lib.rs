@@ -1,5 +1,6 @@
 //! Overlay library: frame data collection and hardware readouts, shared by the overlay programs.
 
+pub mod design;
 pub mod collector;
 pub mod collector_loop;
 pub mod config;

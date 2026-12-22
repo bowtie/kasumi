@@ -1594,7 +1594,29 @@ impl State {
     }
 }
 
-/// The gaps between consecutive (sorted) times, each as (the later time, ms).
+/// How many presents tell whether frame generation runs, and how old (100 ns units) the last of them must be, so
+/// that the markers of its frame are in.
+const GENERATING_RUN: usize = 12;
+const GENERATING_AGE: i64 = TICKS_PER_SEC / 10;
+
+/// Whether frame generation made some of the last `presents` (sorted), by how many simulation starts (one per real
+/// frame) came with them, and since when at the latest. By frames rather than by time, so a hitch changes nothing;
+/// None while there are too few, or the count is in between.
+fn generating(presents: &[i64], sims: &VecDeque<i64>, now: i64) -> Option<(bool, i64)> {
+    let known = &presents[..presents.partition_point(|&t| t <= now - GENERATING_AGE)];
+    let run = known.last_chunk::<{ GENERATING_RUN + 1 }>()?;
+    let real = sims.iter().filter(|&&t| t > run[0] && t <= run[GENERATING_RUN]).count();
+    let on = match real {
+        // Queued frames still come out while the game itself hangs. Without any marker for a second there is no
+        // telling real frames from others: none are generated, as far as is known.
+        0 if sims.iter().any(|&t| t > run[0] - TICKS_PER_SEC) => return None,
+        0 | 10.. => false,
+        1..=7 => true,
+        _ => return None,
+    };
+    Some((on, run[GENERATING_RUN / 2]))
+}
+
 /// Where the stats window starts: a second ago, or earlier while frames are few (see `SLOW_WINDOW`), right
 /// after a present, so that whole frames are counted.
 fn window_start(presents: &VecDeque<i64>, now: i64) -> i64 {
@@ -1606,6 +1628,7 @@ fn window_start(presents: &VecDeque<i64>, now: i64) -> i64 {
     start.clamp(now - SLOW_WINDOW, recent)
 }
 
+/// The gaps between consecutive (sorted) times, each as (the later time, ms).
 fn timed_gaps(times: &[i64]) -> Vec<(i64, f64)> {
     times.windows(2).map(|w| (w[1], (w[1] - w[0]) as f64 / TICKS_PER_MS)).collect()
 }
@@ -1759,6 +1782,8 @@ pub struct Stats {
     pub present_p99_ms: f64,
     /// Real (rendered) frames from Reflex markers; None if this process sends none.
     pub real_fps: Option<usize>,
+    /// Whether frame generation runs right now, and since when at the latest (see `generating`).
+    pub generating: Option<(bool, i64)>,
     /// Whether any process has sent Reflex markers since the start.
     pub reflex_seen: bool,
     pub displayed_fps: usize,
@@ -1816,6 +1841,15 @@ impl Stats {
     /// their cap before calling present, so the CPU busy time then fills the whole frame.) Else "GPU
     /// bound" if GPU ms > CPU ms x 1.15, "CPU bound" for the reverse, else "balanced".
     pub fn verdict(&self) -> Option<&'static str> {
+        self.verdict_after(None)
+    }
+
+    /// The same for a reader who sees `shown` now. An answer is left later than it is reached, or a game
+    /// that runs on the line between two would go back and forth: "CPU bound" holds until the GPU takes as
+    /// long as the CPU, and a cap until the GPU is busy for 85% of a frame.
+    pub fn verdict_after(&self, shown: Option<&str>) -> Option<&'static str> {
+        let idle = if matches!(shown, Some("vsync" | "frame cap")) { 0.85 } else { 0.75 };
+        let over = |bound: &str| if shown == Some(bound) { 1.0 } else { 1.15 };
         let cpu = self.cpu.as_ref()?.ms;
         if self.gpu_ms <= 0.0 {
             return None;
@@ -1825,7 +1859,7 @@ impl Stats {
             _ => self.present_avg_ms,
         };
         // Nothing holds a game under 15 fps on purpose: then it is loading or compiling shaders.
-        let gpu_idle = frame_ms > 0.0 && frame_ms < 1000.0 / 15.0 && self.gpu_ms < frame_ms * 0.75;
+        let gpu_idle = frame_ms > 0.0 && frame_ms < 1000.0 / 15.0 && self.gpu_ms < frame_ms * idle;
         // With vsync on (a sync interval of 1 or more) an idle GPU is the display's pacing: say so.
         let vsync = self.sync_interval.is_some_and(|i| i > 0) && !self.allow_tearing;
         // With frame generation the rate a limiter holds is the presented one (an external limiter such as
@@ -1834,11 +1868,11 @@ impl Stats {
         let pace_ms = if framegen && self.present_avg_ms > 0.0 { self.present_avg_ms } else { frame_ms };
         Some(if gpu_idle && vsync {
             "vsync"
-        } else if gpu_idle && ((cpu < frame_ms * 0.75 && !self.cpu_waits()) || (on_common_cap(1000.0 / pace_ms) && self.held())) {
+        } else if gpu_idle && ((cpu < frame_ms * idle && !self.cpu_waits()) || (on_common_cap(1000.0 / pace_ms) && self.held())) {
             "frame cap"
-        } else if self.gpu_ms > cpu * 1.15 {
+        } else if self.gpu_ms > cpu * over("GPU bound") {
             "GPU bound"
-        } else if cpu > self.gpu_ms * 1.15 {
+        } else if cpu > self.gpu_ms * over("CPU bound") {
             "CPU bound"
         } else {
             "balanced"
@@ -1889,9 +1923,9 @@ impl Stats {
 
     /// The frame rate the game is held to, when the verdict is "frame cap" and the rate sits on a
     /// common cap (a refresh rate or a usual limiter setting).
-    pub fn cap_fps(&self) -> Option<f64> {
+    pub fn cap_fps(&self, verdict: Option<&str>) -> Option<f64> {
         // Vsync is told by the sync interval; a limiter must also look held (see `held`).
-        match self.verdict() {
+        match verdict {
             Some("vsync") => {}
             Some("frame cap") if self.held() => {}
             _ => return None,
@@ -2269,6 +2303,7 @@ impl State {
         // missing. A longer halt is no frame.
         let mut ends: Vec<i64> = c.presents.iter().copied().filter(|&t| t >= from - SLOW_WINDOW).collect();
         ends.sort_unstable();
+        let generating = generating(&ends, &p.sim_starts, now);
         let mut present_gaps = timed_gaps(&ends);
         present_gaps.retain(|&(end, ms)| end >= from && ms < SLOW_WINDOW as f64 / TICKS_PER_MS);
         let real = p.sim_starts.iter().filter(|&&t| t >= from).count();
@@ -2399,6 +2434,7 @@ impl State {
             present_avg_ms: avg(&gaps),
             present_p99_ms: p99(gaps),
             real_fps: (real > 0).then(|| per_sec(real)),
+            generating,
             reflex_seen: self.pcl_events > 0,
             displayed_fps: per_sec(shown.len()),
             display_avg_ms: avg(&dgaps),
@@ -2860,12 +2896,55 @@ mod tests {
         assert_eq!(s.procs[&42].chains[&0].displayed.len(), 1);
     }
 
+    #[test]
+    fn frame_generation_is_seen_within_a_few_frames() {
+        // Real frames every 10 ms, with one generated after each while `on`; the markers come 25 ms before.
+        let (mut presents, mut sims) = (Vec::new(), VecDeque::new());
+        let mut t = TICKS_PER_SEC;
+        let mut run = |n: usize, on: bool, presents: &mut Vec<i64>, sims: &mut VecDeque<i64>| {
+            for _ in 0..n {
+                t += 10 * MS;
+                sims.push_back(t - 25 * MS);
+                presents.push(t);
+                if on {
+                    presents.push(t + 2 * MS);
+                }
+            }
+            t
+        };
+        let seen = |now: i64, presents: &[i64], sims: &VecDeque<i64>| generating(presents, sims, now + GENERATING_AGE + 5 * MS);
+        assert_eq!(seen(TICKS_PER_SEC, &presents, &sims), None, "no frames");
+        let now = run(100, true, &mut presents, &mut sims);
+        assert_eq!(seen(now, &presents, &sims).map(|g| g.0), Some(true));
+        // Off: known within 15 frames, and since when to within a few.
+        let off = now;
+        let now = run(15, false, &mut presents, &mut sims);
+        let (on, since) = seen(now, &presents, &sims).unwrap();
+        assert!(!on && (since - off).abs() <= 100 * MS, "{}", (since - off) / MS);
+        // On again, with a hitch of 300 ms among the frames: nothing but on.
+        let now = run(30, true, &mut presents, &mut sims);
+        assert_eq!(seen(now, &presents, &sims).map(|g| g.0), Some(true));
+        presents.iter_mut().for_each(|p| *p -= 300 * MS);
+        sims.iter_mut().for_each(|s| *s -= 300 * MS);
+        for n in 1..20 {
+            let now = run(1, true, &mut presents, &mut sims);
+            assert_ne!(seen(now, &presents, &sims).map(|g| g.0), Some(false), "{n} frames after a hitch");
+        }
+        // The game hangs while its queued frames still come out: no telling. Without markers at all, nothing is
+        // known to be generated.
+        let now = run(20, true, &mut presents, &mut sims);
+        let hung: VecDeque<i64> = sims.iter().copied().filter(|&s| s < now - 200 * MS).collect();
+        assert_eq!(seen(now, &presents, &hung), None);
+        assert_eq!(seen(now, &presents, &VecDeque::new()).map(|g| g.0), Some(false));
+    }
+
     fn stats(present_avg_ms: f64, gpu_ms: f64, cpu_ms: f64) -> Stats {
         Stats {
             presented_fps: (1000.0 / present_avg_ms) as usize,
             present_avg_ms,
             present_p99_ms: present_avg_ms,
             real_fps: None,
+            generating: None,
             reflex_seen: false,
             displayed_fps: 0,
             display_avg_ms: 0.0,
@@ -3054,7 +3133,7 @@ mod tests {
         let mut st = stats(6.99, 2.2, 6.89);
         st.present_gaps = (0..140).map(|i| (i, 6.99 + if i % 2 == 0 { 0.05 } else { -0.05 })).collect();
         assert_eq!(st.verdict(), Some("frame cap"));
-        assert_eq!(st.cap_fps(), Some(144.0));
+        assert_eq!(st.cap_fps(st.verdict()), Some(144.0));
     }
 
     #[test]
@@ -3066,7 +3145,7 @@ mod tests {
         assert_eq!(st.verdict(), Some("CPU bound"));
         st.apply_thread_load(0.786);
         assert_eq!(st.verdict(), Some("frame cap"));
-        assert_eq!(st.cap_fps(), Some(60.0));
+        assert_eq!(st.cap_fps(st.verdict()), Some(60.0));
         assert!((st.cpu.as_ref().unwrap().ms - 13.1).abs() < 0.05);
         assert!((st.frame_pts.cpu[0].1 - 13.1).abs() < 0.05);
     }
@@ -3089,7 +3168,7 @@ mod tests {
         let mut st = stats(6.99, 2.2, 6.89);
         st.present_gaps = (0..140).map(|i| (i, if i % 2 == 0 { 4.5 } else { 9.5 })).collect();
         assert_eq!(st.verdict(), Some("CPU bound"));
-        assert_eq!(st.cap_fps(), None);
+        assert_eq!(st.cap_fps(st.verdict()), None);
         // No gaps to judge by: the same.
         assert_eq!(stats(6.99, 2.2, 6.89).verdict(), Some("CPU bound"));
     }
@@ -3100,7 +3179,7 @@ mod tests {
         let mut st = stats(6.94, 3.0, 13.0);
         st.real_fps = Some(72);
         assert_eq!(st.verdict(), Some("CPU bound"));
-        assert_eq!(st.cap_fps(), None);
+        assert_eq!(st.cap_fps(st.verdict()), None);
     }
 
     #[test]
@@ -3110,7 +3189,7 @@ mod tests {
         st.real_fps = Some(30);
         st.present_gaps = (0..60).map(|i| (i, 16.67 + if i % 2 == 0 { 0.1 } else { -0.1 })).collect();
         assert_eq!(st.verdict(), Some("frame cap"));
-        assert_eq!(st.cap_fps(), Some(60.0));
+        assert_eq!(st.cap_fps(st.verdict()), Some(60.0));
     }
 
     #[test]
@@ -3118,9 +3197,24 @@ mod tests {
         let mut st = stats(6.99, 2.2, 3.0);
         st.sync_interval = Some(1);
         assert_eq!(st.verdict(), Some("vsync"));
-        assert_eq!(st.cap_fps(), Some(144.0));
+        assert_eq!(st.cap_fps(st.verdict()), Some(144.0));
         st.allow_tearing = true;
         assert_eq!(st.verdict(), Some("frame cap"));
+    }
+
+    #[test]
+    fn a_limit_is_left_later_than_it_is_reached() {
+        // GPU 6.2 ms and CPU 6.8 ms of 7.1: near enough to be balanced, but no reason to leave "CPU bound".
+        let even = stats(7.1, 6.2, 6.8);
+        assert_eq!(even.verdict(), Some("balanced"));
+        assert_eq!(even.verdict_after(Some("CPU bound")), Some("CPU bound"));
+        assert_eq!(even.verdict_after(Some("GPU bound")), Some("balanced"));
+        assert_eq!(stats(7.1, 6.9, 6.8).verdict_after(Some("CPU bound")), Some("balanced"));
+        assert_eq!(stats(7.1, 6.9, 5.0).verdict_after(Some("CPU bound")), Some("GPU bound"));
+        // A cap holds while the GPU gets a little busier.
+        assert_eq!(stats(10.3, 8.2, 4.0).verdict(), Some("GPU bound"));
+        assert_eq!(stats(10.3, 8.2, 4.0).verdict_after(Some("frame cap")), Some("frame cap"));
+        assert_eq!(stats(10.3, 9.2, 4.0).verdict_after(Some("frame cap")), Some("GPU bound"));
     }
 
     #[test]
@@ -3133,7 +3227,7 @@ mod tests {
         // Neither side busy: a limiter.
         assert_eq!(stats(10.3, 3.0, 4.0).verdict(), Some("frame cap"));
         // ...but 97 fps is no known cap, so there is no target to show.
-        assert_eq!(stats(10.3, 3.0, 4.0).cap_fps(), None);
-        assert_eq!(stats(10.3, 4.0, 10.1).cap_fps(), None);
+        assert_eq!(stats(10.3, 3.0, 4.0).cap_fps(Some("frame cap")), None);
+        assert_eq!(stats(10.3, 4.0, 10.1).cap_fps(Some("frame cap")), None);
     }
 }

@@ -1,9 +1,10 @@
 //! Pieces more than one widget draws: the frame, the frame-time graph, labelled figures.
 
 use std::collections::VecDeque;
-use crate::overlay::history::{GRAPH_HOLD, GRAPH_SPAN, History, now_ticks, Record, slice_maxima, TICKS_PER_MS};
+use crate::overlay::history::{GRAPH_HOLD, GRAPH_SPAN, History, late, now_ticks, Record, slice_maxima, TICKS_PER_MS};
 use crate::overlay::painter::Painter;
 use crate::overlay::style::{cpu_color, gpu_color, pt, rect, th};
+use kasumi::design::{bright, soft};
 use kasumi::config::{Config, PANEL_RADIUS};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::DirectWrite::IDWriteTextFormat;
@@ -41,7 +42,8 @@ pub fn frame_gen_color(rec: &Record) -> u32 {
 /// frame stays in its slice from one redraw to the next and the line moves left at constant speed instead
 /// of being re-cut each update. Each slice plots its longest frame, so slow frames stay visible and frame
 /// generation's alternating short/long gaps read as one line. The view trails the clock by the data lag.
-pub unsafe fn frame_graph(p: &Painter, r: D2D_RECT_F, hist: &mut History) -> Result<()> {
+/// The scale goes up to at least `room` times the usual frame.
+pub unsafe fn frame_graph(p: &Painter, r: D2D_RECT_F, hist: &mut History, room: f32, fill: f32) -> Result<()> {
     let width = (r.right - r.left) as f64;
     let slices = (width / 4.0).max(8.0);
     let slice = GRAPH_SPAN / slices;
@@ -67,14 +69,11 @@ pub unsafe fn frame_graph(p: &Painter, r: D2D_RECT_F, hist: &mut History) -> Res
             s.visible.push(v);
         }
     }
-    let avg = if s.visible.is_empty() { 0.0 } else { s.visible.iter().sum::<f32>() / s.visible.len() as f32 };
-    // Scale from the typical (median) frame time only, so a spike does not squash the rest of the graph;
-    // spikes taller than the scale run into the top edge, as in RTSS. The lows show how bad they were.
     s.sorted.clear();
     s.sorted.extend_from_slice(&s.visible);
-    s.sorted.sort_by(|a, b| a.total_cmp(b));
-    let median = s.sorted.get(s.sorted.len() / 2).copied().unwrap_or(avg);
-    let top = hist.ease_top((median * 2.2).max(4.0));
+    s.sorted.sort_by(f32::total_cmp);
+    let usual = s.sorted.get(s.sorted.len() / 2).copied().unwrap_or(0.0);
+    let top = hist.graph_scale.ease((usual * room).max(tallest(&s.sorted)).max(4.0));
     let y = |v: f32| r.bottom - (v / top).clamp(0.0, 1.0) * (r.bottom - r.top);
     s.points.clear();
     for idx in 0..s.slice_max.len() {
@@ -86,31 +85,27 @@ pub unsafe fn frame_graph(p: &Painter, r: D2D_RECT_F, hist: &mut History) -> Res
         s.points.push(pt(r.right, last.Y));
     }
     let pts = std::mem::take(&mut s.points);
-    let marks = std::mem::take(&mut s.slice_max);
     drop(scratch);
     // Points just outside the view keep the curve continuous at the edges; the caller's clip hides them.
-    let mut result = p.curve(r, &pts, th().blue, 0.5);
-    // Hitches: a frame over twice the typical time gets a red mark where it peaks (at the top edge
-    // when it runs past the scale).
-    if result.is_ok() {
-        for (pt, (_, v)) in pts.iter().zip(&marks) {
-            if *v > median * 2.0 {
-                let cy = pt.Y.max(r.top + 3.0);
-                result = p.rounded(rect(pt.X - 2.5, cy - 2.5, pt.X + 2.5, cy + 2.5), 2.5, th().red, 1.0);
-                if result.is_err() {
-                    break;
-                }
-            }
-        }
-    }
-    if result.is_ok() {
-        let spikes: Vec<(f32, f32)> = pts.iter().zip(&marks).filter(|(pt, m)| pt.X >= r.left && m.1 > median * 2.0).map(|(pt, m)| (pt.X, m.1)).collect();
-        result = spike_label(p, r, &spikes, th().fg);
-    }
-    let mut scratch = p.gfx.scratch.borrow_mut();
-    scratch.points = pts;
-    scratch.slice_max = marks;
+    let result = p.curve(r, &pts, th().blue, fill);
+    p.gfx.scratch.borrow_mut().points = pts;
     result
+}
+
+/// The longest frame in the stats graph's view, and whether it is a hitch: over twice what the graph usually reaches,
+/// with `ratio` frames on screen for each real one (see `late`).
+pub fn spike(frames: &VecDeque<(i64, f32)>, ratio: f32) -> Option<(f32, bool)> {
+    let start = frames.back()?.0 - GRAPH_SPAN as i64;
+    let mut slices = Vec::new();
+    slice_maxima(frames.range(frames.partition_point(|f| f.0 <= start)..).copied(), SLICE * TICKS_PER_PX, &mut slices);
+    slices.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let longest = slices.last()?.1;
+    Some((longest, longest > late(slices[slices.len() / 2].1, ratio, 2.0)))
+}
+
+/// What a scale needs to show the longest of `sorted` frames whole, with some room above it.
+pub fn tallest(sorted: &[f32]) -> f32 {
+    sorted.last().map_or(0.0, |ms| ms * 1.12)
 }
 
 /// What holds the GPU's clocks back, when it is worth saying. Any card at full boost sits at its voltage
@@ -127,27 +122,30 @@ pub unsafe fn pill(p: &Painter, right: f32, cy: f32, text: &str, format: &IDWrit
     Ok(left)
 }
 
+/// What sets the frame rate, in words and in its colour.
+pub fn verdict_text(rec: &Record) -> Option<(String, u32)> {
+    let verdict = rec.s("verdict")?;
+    Some(match verdict {
+        "frame cap" => (rec.s("cap").map_or("Frame cap".into(), |c| format!("{c} fps cap")), soft()),
+        "vsync" => ("VSync".into(), soft()),
+        "GPU bound" => (verdict.into(), gpu_color()),
+        "CPU bound" => (verdict.into(), cpu_color()),
+        _ => ("Balanced".into(), soft()),
+    })
+}
+
 /// What sets the frame rate and, before the right edge, what holds the GPU back: a pill each, the same in every
-/// widget, the GPU's and the CPU's in their own colours and a limit in the warning's.
-pub unsafe fn bottleneck(p: &Painter, rec: &Record, mut right: f32, cy: f32) -> Result<()> {
-    let Some(verdict) = rec.s("verdict") else { return Ok(()) };
-    let format = &p.gfx.f_small;
+/// widget, the GPU's and the CPU's in their own colours and a limit in the warning's. Returns the left edge.
+pub unsafe fn bottleneck(p: &Painter, rec: &Record, mut right: f32, cy: f32) -> Result<f32> {
+    let Some((label, color)) = verdict_text(rec) else { return Ok(right) };
+    let format = &p.gfx.f_note;
     if let Some(limit) = gpu_limit(rec) {
         right = pill(p, right, cy, &capitalised(limit), format, th().yellow)? - 6.0;
     }
-    let cap = rec.s("cap").map(|c| format!("{c} fps cap"));
-    let (label, color) = match verdict {
-        "frame cap" => (cap.as_deref().unwrap_or("Frame cap"), th().dim),
-        "vsync" => ("VSync", th().dim),
-        "GPU bound" => (verdict, gpu_color()),
-        "CPU bound" => (verdict, cpu_color()),
-        _ => ("Balanced", th().dim),
-    };
-    pill(p, right, cy, label, format, color)?;
-    Ok(())
+    pill(p, right, cy, &label, format, color)
 }
 
-fn capitalised(text: &str) -> String {
+pub fn capitalised(text: &str) -> String {
     let mut chars = text.chars();
     chars.next().map_or(String::new(), |c| c.to_uppercase().chain(chars).collect())
 }
@@ -177,13 +175,13 @@ pub unsafe fn widget_frame(p: &Painter, rec: &Record, title: &str, right: Option
     let g = p.gfx;
     p.rounded(rect(0.0, 0.0, w, h), PANEL_RADIUS, th().panel, cfg.opacity)?;
     if !title.is_empty() {
-        p.text(title, &g.f_head, PAD, HEAD_CY, th().fg)?;
+        p.text(title, &g.f_head, PAD, HEAD_CY, bright())?;
     }
     if let Some((s, color)) = right {
-        p.text_right(s, &g.f_unit, w - PAD, HEAD_CY, color)?;
+        p.text_right(s, &g.f_text, w - PAD, HEAD_CY, color)?;
     }
     if let Some(status) = rec.s("status") {
-        p.text(status, &g.f_small, PAD, 40.0 + (h - 40.0) / 2.0, th().dim)?;
+        p.text(status, &g.f_text, PAD, 40.0 + (h - 40.0) / 2.0, soft())?;
         return Ok(false);
     }
     Ok(true)
@@ -192,26 +190,21 @@ pub unsafe fn widget_frame(p: &Painter, rec: &Record, title: &str, right: Option
 /// The corners of a graph's box.
 pub const PLOT_RADIUS: f32 = 10.0;
 
-/// A round distance (ms) between gridlines of a graph `height` px tall that goes up to `top`: the smallest
-/// that leaves room for their names.
-fn grid_step(top: f32, height: f32) -> f32 {
-    let unit = 10.0f32.powf(top.log10().floor() - 1.0);
-    [1.0, 2.0, 3.0, 5.0, 10.0, 20.0, 30.0, 50.0].into_iter().map(|m| m * unit).find(|s| s / top * height >= 22.0).unwrap_or(top)
+/// How many gridlines a graph `height` px tall has, and half of one's distance as room for the topmost name.
+fn grid_lines(height: f32) -> f32 {
+    if height < 150.0 { 5.5 } else { 6.5 }
 }
 
-/// Writes the time of the tallest of `spikes` (x, ms) beside where it runs out of the top of the graph, on the
-/// side where no other one is in the way.
-pub unsafe fn spike_label(p: &Painter, plot: D2D_RECT_F, spikes: &[(f32, f32)], color: u32) -> Result<()> {
-    let Some(&(x, ms)) = spikes.iter().max_by(|a, b| a.1.total_cmp(&b.1)) else { return Ok(()) };
-    let text = if ms < 100.0 { format!("{ms:.1} ms") } else { format!("{ms:.0} ms") };
-    let g = p.gfx;
-    let reach = p.width(&text, &g.f_unit)? + 12.0;
-    let taken = |from: f32, to: f32| from < plot.left || to > plot.right || spikes.iter().any(|s| s.0 != x && s.0 > from && s.0 < to);
-    let left = if taken(x, x + reach) && !taken(x - reach, x) { x - reach + 4.0 } else { (x + 8.0).min(plot.right - reach) };
-    // On a backing of its own, so no gridline runs through it.
-    p.rounded(rect(left - 4.0, plot.top + 2.0, left + reach - 8.0, plot.top + 18.0), 5.0, th().section, 0.9)?;
-    p.text(&text, &g.f_unit, left, plot.top + 10.0, color)?;
-    Ok(())
+/// A round distance (ms) between the gridlines of a graph `height` px tall that goes up to about `top`.
+fn grid_step(top: f32, height: f32) -> f32 {
+    let least = top * 0.97 / grid_lines(height);
+    let unit = 10.0f32.powf(least.log10().floor());
+    [1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0].into_iter().map(|m| m * unit).find(|s| *s >= least).unwrap_or(10.0 * unit)
+}
+
+/// The top of the scale (ms) that shows `need` ms and always has the same number of gridlines, all at round times.
+pub fn fit_scale(need: f32, height: f32) -> f32 {
+    grid_step(need.clamp(0.1, 1e6), height) * grid_lines(height)
 }
 
 /// Where a graph with a scale fades in, from its left edge: its oldest frames make room for the names of the
@@ -232,8 +225,8 @@ pub unsafe fn time_scale(p: &Painter, plot: D2D_RECT_F, top: f32) -> Result<()> 
             break;
         }
         p.gfx.dc.DrawLine(pt(plot.left + 60.0, y), pt(plot.right, y), &p.brush(th().divider, 0.6)?, 1.0, None);
-        let name = if step < 1.0 { format!("{v:.1} ms") } else { format!("{v:.0} ms") };
-        p.text(&name, &p.gfx.f_unit, plot.left + 12.0, y, th().dim)?;
+        let name = if (step - step.round()).abs() > 0.01 { format!("{v:.1} ms") } else { format!("{v:.0} ms") };
+        p.text(&name, &p.gfx.f_note, plot.left + 12.0, y, soft())?;
     }
     Ok(())
 }
@@ -241,27 +234,27 @@ pub unsafe fn time_scale(p: &Painter, plot: D2D_RECT_F, top: f32) -> Result<()> 
 /// A name and its value on one line, `value` in `color`, with a unit after it. Returns the right edge.
 pub unsafe fn labelled(p: &Painter, x: f32, cy: f32, label: &str, value: &str, unit: &str, color: u32) -> Result<f32> {
     let g = p.gfx;
-    let x = p.text(label, &g.f_small, x, cy, th().dim)?;
+    let x = p.text(label, &g.f_text, x, cy, soft())?;
     let x = p.text(value, &g.f_text, x + 8.0, cy, color)?;
-    p.text(unit, &g.f_unit, x + 4.0, cy + 0.5, th().comment)
+    p.text(unit, &g.f_text, x + 4.0, cy, soft())
 }
 
 /// Like `labelled`, but ending at `right`. Returns the left edge.
 pub unsafe fn labelled_right(p: &Painter, right: f32, cy: f32, label: &str, value: &str, unit: &str, color: u32) -> Result<f32> {
     let g = p.gfx;
-    let x = p.text_right(unit, &g.f_unit, right, cy + 0.5, th().comment)? - 4.0;
+    let x = p.text_right(unit, &g.f_text, right, cy, soft())? - 4.0;
     let x = p.text_right(value, &g.f_text, x, cy, color)?;
-    p.text_right(label, &g.f_small, x - 8.0, cy, th().dim)
+    p.text_right(label, &g.f_text, x - 8.0, cy, soft())
 }
 
 /// A figure under its name, for a row of them: the name small, the value larger below.
 pub unsafe fn stat(p: &Painter, x: f32, top_cy: f32, name: &str, value: Option<String>, unit: &str, color: u32) -> Result<()> {
     let g = p.gfx;
-    p.text(name, &g.f_small, x, top_cy, th().dim)?;
+    p.text(name, &g.f_text, x, top_cy, soft())?;
     match value {
         Some(v) => {
             let x = p.text(&v, &g.f_head, x, top_cy + 20.0, color)?;
-            p.text(unit, &g.f_unit, x + 4.0, top_cy + 21.0, th().comment)?;
+            p.text(unit, &g.f_text, x + 4.0, top_cy + 20.7, soft())?;
         }
         None => {
             p.text("–", &g.f_head, x, top_cy + 20.0, th().comment)?;
@@ -280,12 +273,12 @@ pub unsafe fn swatch(p: &Painter, x: f32, cy: f32, color: u32) -> Result<f32> {
 pub unsafe fn cell(p: &Painter, x0: f32, cw: f32, cy: f32, name: &str, color: u32, value: Option<f32>) -> Result<()> {
     let g = p.gfx;
     let x = swatch(p, x0, cy, color)?;
-    p.text(name, &g.f_text, x, cy, th().dim)?;
+    p.text(name, &g.f_text, x, cy, soft())?;
     let right = x0 + cw;
     match value {
         Some(v) => {
-            let x = p.text_right("ms", &g.f_unit, right, cy + 0.5, th().comment)?;
-            p.text_right(&format!("{v:.2}"), &g.f_text, x - 4.0, cy, th().fg)?;
+            let x = p.text_right("ms", &g.f_text, right, cy, soft())?;
+            p.text_right(&format!("{v:.2}"), &g.f_text, x - 4.0, cy, bright())?;
         }
         None => {
             p.text_right("–", &g.f_text, right, cy, th().comment)?;
@@ -299,6 +292,9 @@ const SCROLL: f64 = 196.0;
 
 /// The width of a graph's time slices (px).
 const SLICE: f64 = 4.0;
+
+/// The time a pixel of a graph covers (100 ns units).
+const TICKS_PER_PX: f64 = 1000.0 * TICKS_PER_MS / SCROLL;
 
 /// The right edge of a graph's view (100 ns units), kept in `end`. It trails the clock by the data's `lag` and
 /// never moves backwards: if the lag estimate rises (data arrived later than expected), the view pauses instead
@@ -314,7 +310,7 @@ pub fn view_end(end: &mut f64, newest: Option<i64>, lag: f64) -> f64 {
 /// X is in pixels, Y is still the value.
 pub fn scroll_points(frames: &VecDeque<(i64, f32)>, end: f64, plot: D2D_RECT_F, slices: &mut Vec<(i64, f32)>, out: &mut Vec<Vector2>) {
     out.clear();
-    let per_px = 1000.0 * TICKS_PER_MS / SCROLL;
+    let per_px = TICKS_PER_PX;
     let slice = SLICE * per_px;
     let start = end - (plot.right - plot.left) as f64 * per_px;
     let first = frames.partition_point(|f| (f.0 as f64) <= start - 2.0 * slice).saturating_sub(1);
@@ -331,10 +327,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn gridlines_fall_on_round_times() {
-        for (top, height, step) in [(1.0, 192.0, 0.2), (13.9, 114.0, 3.0), (13.9, 192.0, 2.0), (33.3, 114.0, 10.0), (444.0, 114.0, 100.0)] {
-            assert!((grid_step(top, height) - step).abs() < 1e-3 * step, "{top}: {}", grid_step(top, height));
+    fn a_scale_shows_the_tallest_frame_and_always_as_many_times() {
+        for (height, lines) in [(114.0, 5), (192.0, 6)] {
+            for need in (0..700).map(|i| 1.5 * 1.01f32.powi(i)) {
+                let top = fit_scale(need, height);
+                assert!(top >= need * 0.969 && top < need * 1.6, "{need}: {top}");
+                let step = grid_step(top, height);
+                let shown = (1..40).filter(|k| height - *k as f32 * step / top * height > 10.0).count();
+                assert_eq!(shown, lines, "{need}: {top}, {step}");
+            }
         }
+        for (need, step) in [(13.9, 3.0), (15.9, 3.0), (33.3, 6.0), (8.0, 1.5), (112.0, 20.0)] {
+            assert!((grid_step(need, 114.0) - step).abs() < 1e-3 * step, "{need}: {}", grid_step(need, 114.0));
+        }
+    }
+
+    #[test]
+    fn a_spike_is_the_longest_frame_in_view() {
+        let mut frames: VecDeque<(i64, f32)> = (1..=600).map(|i| (i * 50_000, 5.0)).collect();
+        assert_eq!(spike(&frames, 1.0), Some((5.0, false)));
+        frames[100].1 = 80.0; // half a second in: scrolled away
+        frames[500].1 = 9.0;
+        assert_eq!(spike(&frames, 1.0), Some((9.0, false)));
+        frames[550].1 = 14.0;
+        assert_eq!(spike(&frames, 1.0), Some((14.0, true)));
+        assert_eq!(spike(&frames, 2.0), Some((14.0, false)), "with frame generation a real frame that came a little late");
+        assert_eq!(spike(&VecDeque::new(), 1.0), None);
     }
 
     #[test]

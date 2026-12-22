@@ -6,17 +6,34 @@ use super::*;
 /// widgets keep their real size relative to the screen.
 pub(super) const SCREEN: (f32, f32) = (1600.0, 900.0);
 
-/// A widget being dragged on the stage: which, and where the pointer holds it (window pixels from
-/// the widget's top-left).
+/// How long a widget takes to glide to another spot.
+const GLIDE_MS: u64 = 260;
+
+/// How near the screen's top or bottom edge a dragged Bar jumps onto it and becomes a Notch, and how far a Notch is
+/// pulled away before it comes off (96-dpi units).
+const MAGNET: (f32, f32) = (10.0, 26.0);
+
+/// A widget being dragged on the stage.
 pub(super) struct Drag {
     pub(super) part: Part,
-    pub(super) grab: (f32, f32),
-    /// The pointer now, in window pixels.
-    pub(super) at: (f32, f32),
+    /// Where the pointer holds it, as parts of its width and height: a Bar changes size as it becomes a Notch.
+    hold: (f32, f32),
+    /// The pointer now, in 96-dpi units on the mock screen.
+    at: (f32, f32),
+    /// Whether the stats panel, as a Bar, is attached to an edge: a Notch.
+    attached: bool,
 }
 
-/// Where the mock game screen sits in the window, its scale (window pixels per 96-dpi unit), and
-/// its size in those units.
+impl Drag {
+    /// The widget's top-left under the pointer, in units.
+    fn origin(&self, cfg: &Config) -> (f32, f32) {
+        let (w, h) = self.part.size(cfg);
+        (self.at.0 - self.hold.0 * w, self.at.1 - self.hold.1 * h)
+    }
+}
+
+/// Where the mock game screen sits, its left from the stage's and its top from the window's, its scale (window pixels
+/// per 96-dpi unit), and its size in those units.
 #[derive(Clone, Copy, Default)]
 pub(super) struct ScreenRect {
     pub(super) left: f32,
@@ -27,8 +44,13 @@ pub(super) struct ScreenRect {
 }
 
 impl ScreenRect {
-    /// Top-left of `part` on the screen, in window pixels.
-    pub(super) fn part_origin(self, part: Part, cfg: &Config) -> (f32, f32) {
+    /// A point of the window in units on the screen. The stage is beside the settings column.
+    fn units(self, at: gpui::Point<gpui::Pixels>) -> (f32, f32) {
+        ((at.x.as_f32() - COMPACT_W - self.left) / self.k, (at.y.as_f32() - self.top) / self.k)
+    }
+
+    /// Top-left of `part` on the screen, in units.
+    pub(super) fn origin(self, part: Part, cfg: &Config) -> (f32, f32) {
         let (w, h) = part.size(cfg);
         let (fx, fy) = part.spot(cfg);
         let work = (0, 0, self.w as i32, self.h as i32);
@@ -37,19 +59,137 @@ impl ScreenRect {
         } else {
             crate::config::place(fx, fy, work, w as i32, h as i32, 1.0)
         };
-        (self.left + x as f32 * self.k, self.top + y as f32 * self.k)
+        (x as f32, y as f32)
     }
 
-    /// The spot nearest to a widget whose top-left is at `origin` (window pixels).
-    pub(super) fn nearest_spot(self, part: Part, cfg: &Config, origin: (f32, f32)) -> (f32, f32) {
+    /// The middle of `part` on the screen, in units.
+    fn middle(self, part: Part, cfg: &Config) -> (f32, f32) {
+        let ((x, y), (w, h)) = (self.origin(part, cfg), part.size(cfg));
+        (x + w / 2.0, y + h / 2.0)
+    }
+
+    /// The spot nearest to a widget whose top-left is at `origin` (units).
+    fn nearest_spot(self, part: Part, cfg: &Config, origin: (f32, f32)) -> (f32, f32) {
         let (w, h) = part.size(cfg);
         let m = crate::config::PANEL_MARGIN;
         let travel = |screen: f32, size: f32| (screen - size - 2.0 * m).max(1.0);
-        let fx = ((origin.0 - self.left) / self.k - m) / travel(self.w, w);
-        let fy = ((origin.1 - self.top) / self.k - m) / travel(self.h, h);
         let snap = |f: f32| (f.clamp(0.0, 1.0) * 2.0).round() / 2.0;
-        (snap(fx), snap(fy))
+        (snap((origin.0 - m) / travel(self.w, w)), snap((origin.1 - m) / travel(self.h, h)))
     }
+
+    /// Whether two widgets cover each other.
+    pub(super) fn overlap(self, a: Part, b: Part, cfg: &Config) -> bool {
+        let ((ax, ay), (aw, ah)) = (self.origin(a, cfg), a.size(cfg));
+        let ((bx, by), (bw, bh)) = (self.origin(b, cfg), b.size(cfg));
+        ax < bx + bw && bx < ax + aw && ay < by + bh && by < ay + ah
+    }
+
+    /// Moves the widgets that show and that `moved` now covers out of its way: to the spot it came from (`old`) if they
+    /// fit there, else to the nearest free one. Without a free one they stay.
+    fn make_room(self, moved: Part, old: (f32, f32), cfg: &mut Config) {
+        if !moved.shown(cfg) {
+            return;
+        }
+        for other in Part::ALL {
+            if other == moved || !other.shown(cfg) || !self.overlap(moved, other, cfg) {
+                continue;
+            }
+            let from = self.middle(other, cfg);
+            let mut spots: Vec<(f32, Config)> = SPOTS
+                .iter()
+                .map(|&spot| {
+                    let mut there = cfg.clone();
+                    other.set_spot(&mut there, spot);
+                    let to = self.middle(other, &there);
+                    (if spot == old { -1.0 } else { (to.0 - from.0).hypot(to.1 - from.1) }, there)
+                })
+                .collect();
+            spots.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let free = |c: &Config| Part::ALL.into_iter().all(|p| p == other || !p.shown(c) || !self.overlap(p, other, c));
+            if let Some((_, there)) = spots.into_iter().find(|(_, c)| free(c)) {
+                *cfg = there;
+            }
+        }
+    }
+}
+
+/// The nine spots a widget can be at.
+const SPOTS: [(f32, f32); 9] = [(0.0, 0.0), (0.5, 0.0), (1.0, 0.0), (0.0, 0.5), (0.5, 0.5), (1.0, 0.5), (0.0, 1.0), (0.5, 1.0), (1.0, 1.0)];
+
+/// Where a widget heads for: when this changes, it glides there; when only the place does (a figure less makes the Bar
+/// narrower), it is simply there.
+#[derive(Clone, Copy, PartialEq)]
+struct Heading {
+    style: PanelStyle,
+    attached: bool,
+    /// None while it follows the pointer.
+    spot: Option<(f32, f32)>,
+}
+
+/// A widget's way from one place to the next, by its middle (units).
+#[derive(Clone, Copy)]
+pub(super) struct Glide {
+    heading: Heading,
+    /// How far from where it belongs it was when it set off, and when that was.
+    off: (f32, f32),
+    since: std::time::Instant,
+    shown: (f32, f32),
+}
+
+impl Glide {
+    /// Where the widget is now on its way to `to`. One seen for the first time, or in another shape, is there at once.
+    fn step(slot: &mut Option<Glide>, heading: Heading, to: (f32, f32)) -> (f32, f32) {
+        let now = std::time::Instant::now();
+        let mut g = slot.filter(|g| g.heading.style == heading.style).unwrap_or(Glide { heading, off: (0.0, 0.0), since: now, shown: to });
+        if g.heading != heading {
+            g = Glide { heading, off: (g.shown.0 - to.0, g.shown.1 - to.1), since: now, ..g };
+        }
+        let left = 1.0 - smooth(now.duration_since(g.since).as_secs_f32() * 1000.0 / GLIDE_MS as f32);
+        g.shown = (to.0 + g.off.0 * left, to.1 + g.off.1 * left);
+        *slot = Some(g);
+        g.shown
+    }
+
+    /// Whether it needs another draw: one past its end, so it settles in its place.
+    pub(super) fn moving(&self) -> bool {
+        self.off != (0.0, 0.0) && self.since.elapsed() < Duration::from_millis(GLIDE_MS + 40)
+    }
+}
+
+/// The marks of the nine spots, a corner, a short line or a dot, with the one it will land on lit up.
+fn spot_marks(screen: ScreenRect, landing: Option<(f32, f32)>) -> Vec<Div> {
+    let m = crate::config::PANEL_MARGIN;
+    SPOTS
+        .iter()
+        .map(|&(fx, fy)| {
+            let (x, y) = (screen.left + (m + fx * (screen.w - 2.0 * m)) * screen.k, screen.top - TITLEBAR_H + (m + fy * (screen.h - 2.0 * m)) * screen.k);
+            let color: gpui::Hsla = if landing == Some((fx, fy)) { rgb(th().accent).into() } else { rgb(th().muted).opacity(0.55).into() };
+            let (across, down) = (fx == 0.5, fy == 0.5);
+            let (w, h) = match (across, down) {
+                (true, true) => (6.0, 6.0),
+                (true, false) => (28.0, 3.0),
+                (false, true) => (3.0, 28.0),
+                (false, false) => (16.0, 16.0),
+            };
+            let mark = div().absolute().left(px(x - fx * w)).top(px(y - fy * h)).w(px(w)).h(px(h));
+            if across || down {
+                return mark.rounded(px(3.0)).bg(color);
+            }
+            let mark = mark.border_color(color);
+            let mark = if fx == 0.0 { mark.border_l(px(3.0)) } else { mark.border_r(px(3.0)) };
+            if fy == 0.0 { mark.border_t(px(3.0)) } else { mark.border_b(px(3.0)) }
+        })
+        .collect()
+}
+
+/// The screen's top and bottom edges, which a Bar can be attached to: `on` is the one it is on.
+fn magnet_edges(screen: ScreenRect, on: Option<bool>) -> [Div; 2] {
+    [false, true].map(|bottom| {
+        let y = screen.top - TITLEBAR_H + if bottom { screen.h * screen.k - 3.0 } else { 0.0 };
+        // Inside the screen's round corners.
+        let edge = div().absolute().left(px(screen.left + 10.0)).w(px(screen.w * screen.k - 20.0)).top(px(y)).h(px(3.0)).rounded(px(1.5));
+        edge.bg(rgb(th().accent).opacity(if on == Some(bottom) { 0.9 } else { 0.35 }))
+    })
 }
 
 /// A faint dot grid for the stage background.
@@ -82,9 +222,9 @@ pub(super) fn dot_grid() -> gpui::AnyElement {
 
 impl Settings {
     /// The stage: a mock game screen with every shown part at its spot, drawn with sample data. Drag a
-    /// part to move it; it snaps to the nearest of the nine spots when dropped.
+    /// part to move it; it snaps to the nearest of the nine spots when dropped. A Bar dragged onto the top or bottom edge
+    /// is a Notch there, and a Notch pulled off it a Bar.
     pub(super) fn stage(&mut self, stage_w: f32, stage_h: f32, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
-        let cfg = self.cfg.clone();
         // A 16:9 screen as large as fits under the top bar, centred in the rest.
         let avail_w = (stage_w - 2.0 * STAGE_MARGIN).max(100.0);
         let avail_h = (stage_h - STAGE_BAR_H - STAGE_MARGIN).max(100.0);
@@ -94,6 +234,8 @@ impl Settings {
         let (sl, st) = ((stage_w - sw) / 2.0, STAGE_BAR_H + (avail_h - sh) / 2.0);
         self.screen = ScreenRect { left: sl, top: TITLEBAR_H + st, k, w: SCREEN.0, h: SCREEN.1 };
         let screen = self.screen;
+        // While a part is dragged, everything shows as it will be once it is dropped.
+        let cfg = self.drag.as_ref().map_or_else(|| self.cfg.clone(), |d| self.landing(d));
 
         // The selected part last, so it is drawn on top.
         let mut order: Vec<Part> = Part::ALL.into_iter().filter(|&p| p != self.selected).collect();
@@ -103,49 +245,61 @@ impl Settings {
             with_preview_scale(k, || match part {
                 Part::Panel => match cfg.style {
                     PanelStyle::Card => preview_panel(&cfg),
-                    PanelStyle::Bar => preview_bar(&cfg, cfg.notched().then_some(cfg.notch_bottom)),
-                },
+                    PanelStyle::Bar => preview_bar(&cfg),
+                }
+                .debug_selector(|| "preview-panel".to_string()),
                 Part::Pacing => preview_pacing(&cfg),
                 Part::Latency => preview_latency(&cfg),
             })
         };
-        // The frame that follows a widget's shape: a notch is flush with its edge of the screen, so
-        // its frame has no edge there and only the other two corners are round.
+        // The frame that follows a widget's shape: a notch is flush with its edges of the screen, so its frame has no line
+        // there.
         let frame_for = |part: Part, color: gpui::Hsla| {
-            let notch = part == Part::Panel && cfg.notched();
-            let frame = div().absolute().left(px(-3.0)).right(px(-3.0)).border_color(color);
-            if notch && cfg.notch_bottom {
-                frame.top(px(-3.0)).bottom_0().rounded_t(px(BAR_RADIUS * k + 3.0)).border_l_2().border_r_2().border_t_2()
-            } else if notch {
-                frame.top_0().bottom(px(-3.0)).rounded_b(px(BAR_RADIUS * k + 3.0)).border_l_2().border_r_2().border_b_2()
-            } else {
-                frame.top(px(-3.0)).bottom(px(-3.0)).rounded(px(BAR_RADIUS * k + 3.0)).border_2()
-            }
+            let panel = part == Part::Panel;
+            let attached = if panel { cfg.attached() } else { [false; 4] };
+            let radius = if panel && cfg.style == PanelStyle::Bar { crate::design::sizes(cfg.bar_notch).radius } else { PANEL_RADIUS };
+            let [left, top, right, bottom] = attached.map(|on| px(if on { 0.0 } else { -3.0 }));
+            let line = attached.map(|on| px(if on { 0.0 } else { 2.0 }));
+            let frame = div().absolute().left(left).top(top).right(right).bottom(bottom).border_color(color);
+            round_free_corners(frame, attached, px(radius * k + 3.0)).border_l(line[0]).border_t(line[1]).border_r(line[2]).border_b(line[3])
         };
+        // From a widget's middle to its top-left on the stage.
+        let place = |part: Part, (x, y): (f32, f32)| {
+            let (w, h) = part.size(&cfg);
+            (px(screen.left + (x - w / 2.0) * k), px(screen.top - TITLEBAR_H + (y - h / 2.0) * k))
+        };
+        let heading = |part: Part, held: bool| Heading { style: if part == Part::Panel { cfg.style } else { PanelStyle::Card }, attached: part == Part::Panel && cfg.notched(), spot: (!held).then(|| part.spot(&cfg)) };
+        // The part that follows the pointer: not one held by an edge.
+        let held = self.drag.as_ref().filter(|d| !d.attached).map(|d| (d.part, d.origin(&cfg)));
+        if let Some(d) = &self.drag {
+            if d.part == Part::Panel && cfg.style == PanelStyle::Bar {
+                parts.extend(magnet_edges(screen, cfg.notch_edge()).map(|e| e.into_any_element()));
+            }
+            parts.extend(spot_marks(screen, held.map(|_| d.part.spot(&cfg))).into_iter().map(|m| m.into_any_element()));
+        }
+        if held.is_none() {
+            self.landing_glide = None;
+        }
         // Switched-off widgets stay on the stage, faded, so they can still be clicked and placed.
         for part in order {
-            let dragged = self.drag.as_ref().filter(|d| d.part == part);
-            if let Some(d) = dragged {
-                // Where it will land.
-                let origin = (d.at.0 - d.grab.0, d.at.1 - d.grab.1);
-                let mut landing = cfg.clone();
-                part.set_spot(&mut landing, screen.nearest_spot(part, &cfg, origin));
-                let (lx, ly) = screen.part_origin(part, &landing);
-                // The widget itself, drawn again, so the outline is exactly as big as it is.
+            let held = held.filter(|h| h.0 == part);
+            let mut middle = screen.middle(part, &cfg);
+            if let Some((_, (x, y))) = held {
+                // Where it will land: the widget itself, drawn again, so the outline is exactly as big as it is.
+                let (lx, ly) = place(part, Glide::step(&mut self.landing_glide, heading(part, false), middle));
                 parts.push(
                     div()
                         .absolute()
-                        .left(px(lx))
-                        .top(px(ly - TITLEBAR_H))
+                        .left(lx)
+                        .top(ly)
                         .child(div().opacity(0.3).child(make_preview(part)))
                         .child(frame_for(part, rgb(th().accent).opacity(0.7).into()))
                         .into_any_element(),
                 );
+                let (w, h) = part.size(&cfg);
+                middle = (x + w / 2.0, y + h / 2.0);
             }
-            let (ox, oy) = match dragged {
-                Some(d) => (d.at.0 - d.grab.0, d.at.1 - d.grab.1),
-                None => screen.part_origin(part, &cfg),
-            };
+            let (ox, oy) = place(part, Glide::step(&mut self.glides[part as usize], heading(part, held.is_some()), middle));
             let preview = make_preview(part);
             let selected = self.page == Page::Widgets && self.selected == part;
             let frame = frame_for(part, if selected { rgb(th().accent).into() } else { rgb(th().accent).opacity(0.0).into() });
@@ -153,8 +307,8 @@ impl Settings {
                 div()
                     .id(("part", part as usize))
                     .absolute()
-                    .left(px(ox))
-                    .top(px(oy - TITLEBAR_H))
+                    .left(ox)
+                    .top(oy)
                     .cursor_grab()
                     // Off (the overlay or this widget): it stays where it would be, faded.
                     .opacity(if cfg.enabled && part.shown(&cfg) { 1.0 } else { 0.3 })
@@ -163,14 +317,12 @@ impl Settings {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this: &mut Settings, ev: &MouseDownEvent, _, cx| {
-                            let o = this.screen.part_origin(part, &this.cfg);
-                            let at = (ev.position.x.as_f32(), ev.position.y.as_f32());
                             this.selected = part;
                             this.set_page(Page::Widgets);
                             if part == Part::Panel && this.open != Some(part) {
                                 this.toggle_card(part);
                             }
-                            this.drag = Some(Drag { part, grab: (at.0 - o.0, at.1 - o.1), at });
+                            this.pick_up(part, this.screen.units(ev.position));
                             cx.stop_propagation();
                             cx.notify();
                         }),
@@ -204,8 +356,8 @@ impl Settings {
             .child(backdrop)
             .children(parts)
             .on_mouse_move(cx.listener(|this: &mut Settings, ev: &MouseMoveEvent, _, cx| {
-                if let Some(d) = &mut this.drag {
-                    d.at = (ev.position.x.as_f32(), ev.position.y.as_f32());
+                if this.drag.is_some() {
+                    this.drag_to(this.screen.units(ev.position));
                     cx.notify();
                 }
             }))
@@ -286,17 +438,51 @@ impl Settings {
             }
         }
         self.open = next;
-        // The style pill sits on the current style when the card reopens, rather than replaying its last slide.
-        self.style_slide_from = style_option(&self.cfg);
     }
 
-    /// Drops the dragged part on the spot nearest to where it was let go.
+    /// Starts dragging `part` with the pointer at `at` (units on the screen).
+    fn pick_up(&mut self, part: Part, at: (f32, f32)) {
+        // Where it shows, which is not yet its place while it glides there.
+        let (x, y) = self.glides[part as usize].map_or_else(|| self.screen.middle(part, &self.cfg), |g| g.shown);
+        let (w, h) = part.size(&self.cfg);
+        let attached = part == Part::Panel && self.cfg.notched();
+        self.drag = Some(Drag { part, hold: ((at.0 - x) / w + 0.5, (at.1 - y) / h + 0.5), at, attached });
+    }
+
+    /// Moves the dragged part with the pointer. The screen's top and bottom edges hold on to a Bar.
+    fn drag_to(&mut self, at: (f32, f32)) {
+        let Some(d) = &mut self.drag else { return };
+        d.at = at;
+        if d.part == Part::Panel && self.cfg.style == PanelStyle::Bar {
+            let cfg = Config { bar_notch: d.attached, ..self.cfg.clone() };
+            let (top, h) = (d.origin(&cfg).1, d.part.size(&cfg).1);
+            d.attached = top.min(self.screen.h - top - h) < if d.attached { MAGNET.1 } else { MAGNET.0 };
+        }
+    }
+
+    /// The settings once the dragged part is dropped where it is: on the nearest spot, with whatever is there out of its
+    /// way.
+    fn landing(&self, d: &Drag) -> Config {
+        let mut cfg = self.cfg.clone();
+        if d.part == Part::Panel && cfg.style == PanelStyle::Bar {
+            cfg.bar_notch = d.attached;
+        }
+        let spot = self.screen.nearest_spot(d.part, &cfg, d.origin(&cfg));
+        d.part.set_spot(&mut cfg, spot);
+        let old = d.part.spot(&self.cfg);
+        // Back where it was, nothing has to move.
+        if cfg != self.cfg {
+            self.screen.make_room(d.part, old, &mut cfg);
+        }
+        cfg
+    }
+
+    /// Drops the dragged part.
     pub(super) fn drop_drag(&mut self, cx: &mut Context<Self>) {
         if let Some(d) = self.drag.take() {
-            let origin = (d.at.0 - d.grab.0, d.at.1 - d.grab.1);
-            let spot = self.screen.nearest_spot(d.part, &self.cfg, origin);
-            if spot != d.part.spot(&self.cfg) {
-                d.part.set_spot(&mut self.cfg, spot);
+            let landed = self.landing(&d);
+            if landed != self.cfg {
+                self.cfg = landed;
                 self.save();
             }
             cx.notify();

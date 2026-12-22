@@ -36,6 +36,7 @@ pub struct Frames {
     pub ft: Vec<(i64, f32)>,        // displayed (or present) frame end time, frame time ms
     pub fp: Vec<(i64, f32)>,        // frame end time, ms since the one before (see `Source`)
     pub source: Source,             // what the times in `fp` are
+    pub since: Option<i64>,         // when frame generation last went on or off, as far as noticed
     pub fl: [Vec<(i64, f32)>; 5],   // latency series: sim, submit, scan, cpu, gpu (absolute time, ms)
     pub reset: bool,                // game changed or status line: drop history
 }
@@ -54,6 +55,7 @@ impl Frames {
             self.fp.clear();
             self.source = other.source;
         }
+        self.since = other.since;
         self.ft.extend(other.ft);
         self.fp.extend(other.fp);
         for (a, b) in self.fl.iter_mut().zip(other.fl) {
@@ -98,10 +100,13 @@ fn source_of(frame_gen: bool, shown: bool, focused: bool, settled: bool, lost: b
 /// The newest timestamp sent of each frame series; only samples newer than these go out.
 struct FrameCursors {
     game: String,
+    /// What sets the frame rate, and the cap that goes with it, held steady for the reader.
+    verdict: Steady<Option<&'static str>>,
+    cap: Steady<Option<f64>>,
     /// When the game last lacked focus or events were lost.
     unsteady: Option<Instant>,
-    /// Whether frame generation runs, and since when the ratio says otherwise.
-    frame_gen: (bool, Option<Instant>),
+    /// Whether frame generation runs, and since when.
+    frame_gen: (bool, Option<i64>),
     /// The last record with frames, its process and when it was made, to hold on to while the game halts.
     last: Option<(u32, String, Instant)>,
     ft: i64,
@@ -111,30 +116,86 @@ struct FrameCursors {
 
 impl Default for FrameCursors {
     fn default() -> Self {
-        FrameCursors { game: String::new(), unsteady: None, frame_gen: (false, None), last: None, ft: i64::MIN, fp: i64::MIN, fl: [i64::MIN; 5] }
+        FrameCursors { game: String::new(), verdict: Steady::default(), cap: Steady::default(), unsteady: None, frame_gen: (false, None), last: None, ft: i64::MIN, fp: i64::MIN, fl: [i64::MIN; 5] }
     }
 }
 
 impl FrameCursors {
-    /// Whether frame generation runs, by the ratio of presented to real frames. A change counts once it has
-    /// lasted a second: the ratio wavers when the frame rate jumps. Games switch it off in the background and
-    /// take a moment to start it again, which is no change: it only goes off while `settled`, after 3 seconds.
-    fn frame_gen(&mut self, now_on: bool, settled: bool) -> bool {
-        let (on, since) = &mut self.frame_gen;
-        if now_on == *on || (*on && !settled) {
-            *since = None;
-        } else if since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(if *on { 3 } else { 1 }) {
-            (*on, *since) = (now_on, None);
+    /// Whether frame generation runs, from what the newest frames say (`seen`, see `Stats::generating`). Games switch
+    /// it off in the background and take a moment to start it again, which is no change: it only goes off while
+    /// `settled`. With events `lost`, markers may be missing.
+    fn frame_gen(&mut self, seen: Option<(bool, i64)>, settled: bool, lost: bool) -> bool {
+        if let Some((on, since)) = seen
+            && on != self.frame_gen.0
+            && if on { !lost } else { settled }
+        {
+            self.frame_gen = (on, Some(since));
         }
-        *on
+        self.frame_gen.0
+    }
+
+    /// What sets the frame rate as shown, and the cap, from what the last second says. The cap follows only while
+    /// that second agrees with what is shown.
+    fn verdict(&mut self, verdict: Option<&'static str>, cap: Option<f64>, now: Instant) -> (Option<&'static str>, Option<f64>) {
+        let before = self.verdict.shown;
+        let shown = self.verdict.see(verdict, now);
+        // Another limit has its own cap, and a cap shows as soon as its rate is known.
+        if before != Some(shown) || self.cap.shown == Some(None) {
+            self.cap = Steady::default();
+        }
+        if verdict == shown {
+            self.cap.see(cap, now);
+        }
+        (shown, self.cap.shown.flatten())
     }
 
     fn reset(&mut self) {
+        self.verdict = Steady::default();
+        self.cap = Steady::default();
         self.frame_gen = (false, None);
         self.last = None;
         self.ft = i64::MIN;
         self.fp = i64::MIN;
         self.fl = [i64::MIN; 5];
+    }
+}
+
+/// How far back `Steady` looks, and the share of that time another answer needs to take over.
+const STEADY_SPAN: Duration = Duration::from_secs(5);
+const STEADY_SHARE: f32 = 0.8;
+
+/// An answer that is worked out afresh every tick, held steady. A game near the line between two answers gives now
+/// one, now the other, which on screen only flickers: another answer shows once it was the one most of the time.
+struct Steady<T> {
+    shown: Option<T>,
+    recent: std::collections::VecDeque<(Instant, T)>,
+}
+
+impl<T> Default for Steady<T> {
+    fn default() -> Self {
+        Steady { shown: None, recent: Default::default() }
+    }
+}
+
+impl<T: Copy + PartialEq> Steady<T> {
+    /// Takes in the answer of this tick and returns the one to show. The first one shows at once.
+    fn see(&mut self, answer: T, now: Instant) -> T {
+        while self.recent.front().is_some_and(|r| now.duration_since(r.0) > STEADY_SPAN) {
+            self.recent.pop_front();
+        }
+        self.recent.push_back((now, answer));
+        let shown = *self.shown.get_or_insert(answer);
+        if answer == shown {
+            return shown;
+        }
+        // After a pause there is little to go by yet.
+        let known = self.recent.front().is_some_and(|r| now.duration_since(r.0) >= STEADY_SPAN.mul_f32(STEADY_SHARE));
+        let share = self.recent.iter().filter(|r| r.1 == answer).count() as f32 / self.recent.len() as f32;
+        if known && share >= STEADY_SHARE {
+            self.shown = Some(answer);
+            return answer;
+        }
+        shown
     }
 }
 
@@ -522,10 +583,12 @@ fn record(pid: u32, focused: bool, stats: Option<Stats>, apis: &mut crate::hw::A
     if let Some(c) = &st.cpu {
         field("cpu_ms", format!("{:.2}", c.ms));
     }
-    if let Some(v) = st.verdict() {
+    let verdict = st.verdict_after(cursors.verdict.shown.flatten());
+    let (verdict, cap) = cursors.verdict(verdict, st.cap_fps(verdict), Instant::now());
+    if let Some(v) = verdict {
         field("verdict", v.into());
     }
-    if let Some(cap) = st.cap_fps() {
+    if let Some(cap) = cap {
         field("cap", format!("{cap:.0}"));
     }
     if st.present_avg_ms > 0.0 {
@@ -568,11 +631,9 @@ fn record(pid: u32, focused: bool, stats: Option<Stats>, apis: &mut crate::hw::A
         cursors.unsteady = Some(Instant::now());
     }
     let settled = cursors.unsteady.is_none_or(|t| t.elapsed() >= SETTLE);
-    let frame_gen = match st.frame_gen_ratio() {
-        // Too slow to tell: as it was.
-        None if st.presented_fps < 10 => cursors.frame_gen.0,
-        ratio => cursors.frame_gen(ratio.is_some_and(|r| r > 1.05), focused && settled),
-    };
+    // Too slow to tell: as it was.
+    let frame_gen = cursors.frame_gen(st.generating.filter(|_| st.presented_fps >= 10), focused && settled, st.lost);
+    frames.since = cursors.frame_gen.1;
     frames.source = source_of(frame_gen, st.displayed_fps * 2 > st.presented_fps, focused, settled, st.lost);
     if st.present_gaps.is_empty() {
         send_new(&st.frame_times, &mut cursors.ft, &mut frames.ft);
@@ -670,6 +731,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn what_limits_holds_steady() {
+        let mut c = FrameCursors::default();
+        let start = Instant::now();
+        let mut tick = 0;
+        // Ten answers a second: how often what is shown changes, and what it is in the end.
+        let mut run = |c: &mut FrameCursors, n: u32, answer: &dyn Fn(u32) -> (&'static str, Option<f64>)| {
+            let (mut changes, mut last) = (0, c.verdict.shown.flatten());
+            for i in 0..n {
+                let (verdict, cap) = answer(i);
+                let shown = c.verdict(Some(verdict), cap, start + Duration::from_millis(100 * tick)).0;
+                changes += (last.is_some() && shown != last) as u32;
+                last = shown;
+                tick += 1;
+            }
+            (changes, last, c.cap.shown.flatten())
+        };
+        assert_eq!(run(&mut c, 1, &|_| ("GPU bound", None)), (0, Some("GPU bound"), None), "the first shows at once");
+        // On the line between two answers, whichever way it leans a little: nothing moves.
+        assert_eq!(run(&mut c, 600, &|i| (if i % 2 == 0 { "GPU bound" } else { "balanced" }, None)), (0, Some("GPU bound"), None));
+        assert_eq!(run(&mut c, 600, &|i| (if i % 4 == 0 { "GPU bound" } else { "CPU bound" }, None)), (0, Some("GPU bound"), None));
+        // A real change shows within the span, once.
+        assert_eq!(run(&mut c, 50, &|_| ("CPU bound", None)), (1, Some("CPU bound"), None));
+        // A cap comes with its rate, which stays while single ticks miss it.
+        assert_eq!(run(&mut c, 60, &|i| ("frame cap", (i % 5 != 0).then_some(60.0))), (1, Some("frame cap"), Some(60.0)));
+        assert_eq!(run(&mut c, 1, &|_| ("CPU bound", None)), (0, Some("frame cap"), Some(60.0)));
+        // The rate goes with it.
+        assert_eq!(run(&mut c, 60, &|_| ("GPU bound", None)), (1, Some("GPU bound"), None));
+        // Another game starts over.
+        c.reset();
+        assert_eq!(run(&mut c, 1, &|_| ("vsync", Some(144.0))), (0, Some("vsync"), Some(144.0)));
+    }
+
+    #[test]
     fn frame_generation_is_judged_by_its_screen_times() {
         // (frame generation, shown, focused, settled, lost)
         assert_eq!(source_of(false, false, false, false, false), Source::Present);
@@ -679,21 +773,15 @@ mod tests {
         assert_eq!(source_of(true, true, true, false, false), Source::Away, "just focused");
         assert_eq!(source_of(true, false, true, true, false), Source::Unsteady, "composed: few screen times");
         assert_eq!(source_of(false, true, true, true, true), Source::Unsteady, "events lost");
-        // A ratio that wavers for a moment changes nothing.
+        // It goes on at once, unless markers may be missing, and off only in front of the player.
         let mut c = FrameCursors::default();
-        let ago = |secs| Instant::now().checked_sub(Duration::from_secs(secs));
-        assert!(!c.frame_gen(true, true));
-        assert!(!c.frame_gen(false, true));
-        assert!(!c.frame_gen(true, true));
-        c.frame_gen.1 = ago(2);
-        assert!(c.frame_gen(true, true));
-        assert!(c.frame_gen(false, true));
-        // Off in the background for however long: still on, and coming back starts the count anew.
-        c.frame_gen.1 = ago(60);
-        assert!(c.frame_gen(false, false));
-        assert!(c.frame_gen(false, true));
-        c.frame_gen.1 = ago(4);
-        assert!(!c.frame_gen(false, true), "switched off in the game");
+        assert!(!c.frame_gen(Some((true, 5)), true, true));
+        assert!(c.frame_gen(Some((true, 5)), true, false));
+        assert!(c.frame_gen(None, true, false), "no telling: as it was");
+        assert!(c.frame_gen(Some((false, 7)), false, false));
+        assert_eq!(c.frame_gen.1, Some(5));
+        assert!(!c.frame_gen(Some((false, 9)), true, false), "switched off in the game");
+        assert_eq!(c.frame_gen.1, Some(9));
     }
 
     #[test]

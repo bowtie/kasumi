@@ -8,10 +8,10 @@ pub fn th() -> &'static kasumi::theme::Colors {
     kasumi::theme::colors()
 }
 
-/// Strength of the text shadow: the more see-through the panel, the more the text needs it to stay readable.
-/// On a solid panel it is faint, so small text stays crisp.
+/// Strength of the shadow under text: the more see-through the panel, the more the text needs it to stand out. On a
+/// solid panel there is hardly any.
 pub fn shadow_alpha(opacity: f32) -> f32 {
-    (0.15 + (1.0 - opacity.clamp(0.0, 1.0)) * 1.5).min(0.85)
+    (0.15 + (1.0 - opacity.clamp(0.0, 1.0)) * 1.5).min(0.7)
 }
 
 pub fn rgb(hex: u32, a: f32) -> D2D1_COLOR_F {
@@ -34,7 +34,7 @@ pub fn load_color(pct: f32) -> u32 {
     } else if pct >= 80.0 {
         th().yellow
     } else {
-        th().fg
+        kasumi::design::bright()
     }
 }
 
@@ -45,7 +45,7 @@ pub fn temp_color(c: f32) -> u32 {
     } else if c >= 75.0 {
         th().yellow
     } else {
-        th().fg
+        kasumi::design::bright()
     }
 }
 
@@ -55,7 +55,7 @@ pub fn lows_color(low: f32, avg: f32, strict: bool) -> u32 {
     let frac = if avg > 0.0 { low / avg } else { 1.0 };
     let (ok, warn) = if strict { (0.75, 0.5) } else { (0.5, 0.3) };
     if frac >= ok {
-        th().fg
+        kasumi::design::bright()
     } else if frac >= warn {
         th().yellow
     } else {

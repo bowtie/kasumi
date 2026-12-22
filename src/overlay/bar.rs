@@ -2,18 +2,18 @@
 
 use std::time::{Duration, Instant};
 use crate::overlay::WIDTH;
+use crate::overlay::bar_parts::{badge, BarKind, BarPiece, chip, Parts, plain};
+use crate::overlay::figures::{Figures, lost_short};
 use crate::overlay::gfx::Gfx;
-use crate::overlay::history::{History, LOW_CUTOFFS, Record};
+use crate::overlay::history::{History, Record};
 use crate::overlay::painter::Painter;
-use crate::overlay::style::{lows_color, mix_rgb, rect, rgb, th};
-use crate::overlay::widget::{frame_gen_color, frame_gen_label, lost_notice};
-use kasumi::config::{BAR_HEIGHT, BAR_PAD, BAR_RADIUS, BAR_SEP, BarGroup, Config};
+use crate::overlay::style::{mix_rgb, rect, rgb, th};
+use crate::overlay::widget::{frame_gen_color, frame_gen_label};
+use kasumi::design::{bright, gap, label, lift, sizes};
+use kasumi::config::{BarGroup, Config};
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::Dxgi::DXGI_PRESENT;
 use windows::core::Result;
-
-/// Room on each side of the text inside a Bar badge.
-pub const BADGE_PAD: f32 = 6.0;
 
 /// The Bar's badge for the render API: Direct3D as DX and its version, the others by name.
 pub fn api_short(api: &str) -> &str {
@@ -25,40 +25,6 @@ pub fn api_short(api: &str) -> &str {
         "Vulkan" => "Vulkan",
         "OpenGL" => "OpenGL",
         other => other,
-    }
-}
-
-/// How a piece of a Bar group is drawn.
-#[derive(Clone)]
-pub enum BarKind {
-    Text,
-    /// Text in a tinted pill whose padding counts in its width: the API and frame generation.
-    Badge,
-    /// A label|value chip: the label (the piece's text) on a tinted half, the value on a quieter
-    /// half, centred in at least `tail_min` px. `strength` (0 to 1) deepens both, for a limit or
-    /// a hitch, so the chip says it without changing shape.
-    Split { tail: String, tail_color: u32, strength: f32, tail_min: f32 },
-}
-
-#[derive(Clone)]
-pub struct BarPiece {
-    text: String,
-    kind: BarKind,
-    color: u32,
-}
-
-/// Height of a Bar chip.
-pub const CHIP_H: f32 = 22.0;
-
-/// A chip value split into its number and its unit ("6.4 ms" → "6.4", "ms"; "62%" → "62", "%"),
-/// and the room between them: the unit is drawn dimmer, a little apart, rather than a full space.
-pub fn split_unit(value: &str) -> (&str, &str, f32) {
-    if let Some(n) = value.strip_suffix('%') {
-        return (n, "%", 1.0);
-    }
-    match value.rsplit_once(' ') {
-        Some((n, u)) if !u.is_empty() && u.chars().all(|c| c.is_ascii_alphabetic()) => (n, u, 3.0),
-        _ => (value, "", 0.0),
     }
 }
 
@@ -82,87 +48,8 @@ pub fn bar_view_width(work: (i32, i32, i32, i32), scale: f32) -> f32 {
     WIDTH.min(room).max(200.0)
 }
 
-/// A label|value chip (see `BarKind::Split`). `strength`: how far a limit has lit it up.
-fn chip(label: &str, value: String, color: u32, value_color: u32, strength: f32) -> BarPiece {
-    BarPiece { text: label.into(), kind: BarKind::Split { tail: value, tail_color: value_color, strength, tail_min: 0.0 }, color }
-}
-
-fn badge(text: &str, color: u32) -> BarPiece {
-    BarPiece { text: text.into(), kind: BarKind::Badge, color }
-}
-
-/// A number, or a dash while it is not known.
-fn num(v: Option<f32>, digits: usize) -> String {
-    v.map_or(String::from("–"), |v| format!("{v:.digits$}"))
-}
-
-/// Frame times of 100 ms and more lose their decimal, so they fit the frame time's room.
-fn ms_text(ms: f32) -> String {
-    if ms >= 99.95 { format!("{ms:.0}") } else { format!("{ms:.1}") }
-}
-
-/// Hardware values are muted unless they need attention.
-fn load(pct: f32) -> u32 {
-    if pct >= 95.0 { th().red } else { th().dim }
-}
-
 fn smoothstep(t: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
-}
-
-/// Width of a chip's value, its unit set a little apart (see `split_unit`).
-unsafe fn value_width(p: &Painter, value: &str) -> Result<f32> {
-    let font = &p.gfx.f_bar;
-    let (n, u, gap) = split_unit(value);
-    Ok(p.width(n, font)? + if u.is_empty() { 0.0 } else { gap + p.width(u, font)? })
-}
-
-impl BarPiece {
-    unsafe fn width(&self, p: &Painter) -> Result<f32> {
-        let text = p.width(&self.text, &p.gfx.f_bar)?;
-        Ok(match &self.kind {
-            BarKind::Text => text,
-            BarKind::Badge => text + 2.0 * BADGE_PAD,
-            BarKind::Split { tail, tail_min, .. } => text + value_width(p, tail)?.max(*tail_min) + 4.0 * BADGE_PAD,
-        })
-    }
-
-    /// Draws the piece with its left edge at `x`, centred on `cy`. Returns its right edge.
-    unsafe fn draw(&self, p: &Painter, x: f32, cy: f32) -> Result<f32> {
-        let font = &p.gfx.f_bar;
-        let (top, bottom) = (cy - CHIP_H / 2.0, cy + CHIP_H / 2.0);
-        match &self.kind {
-            BarKind::Text => p.text(&self.text, font, x, cy, self.color),
-            BarKind::Badge => {
-                let lw = p.width(&self.text, font)?;
-                p.rounded(rect(x, top, x + lw + 2.0 * BADGE_PAD, bottom), 4.0, self.color, 0.22)?;
-                Ok(p.text(&self.text, font, x + BADGE_PAD, cy, self.color)? + BADGE_PAD)
-            }
-            &BarKind::Split { ref tail, tail_color, strength, tail_min } => {
-                let lw = p.width(&self.text, font)? + 2.0 * BADGE_PAD;
-                let text_w = value_width(p, tail)?;
-                let tw = text_w.max(tail_min) + 2.0 * BADGE_PAD;
-                let pill = rect(x, top, x + lw + tw, bottom);
-                // The value half, then the label half on top of it to its stronger tint.
-                // A limit fills the value half to the label half's tint: one block, nothing else changes.
-                let (label_a, value_a) = (0.32, 0.16 + 0.16 * strength);
-                p.rounded(pill, 4.0, self.color, value_a)?;
-                p.gfx.dc.PushAxisAlignedClip(&rect(x, top, x + lw, bottom), D2D1_ANTIALIAS_MODE_ALIASED);
-                p.rounded(pill, 4.0, self.color, 1.0 - (1.0 - label_a) / (1.0 - value_a))?;
-                p.gfx.dc.PopAxisAlignedClip();
-                p.text(&self.text, font, x + BADGE_PAD, cy, self.color)?;
-                // Centred in its half, which can be wider than it (the frame time keeps room for "00.0 ms").
-                let (n, u, gap) = split_unit(tail);
-                let vx = x + lw + (tw - text_w) / 2.0;
-                p.text(n, font, vx, cy, tail_color)?;
-                if !u.is_empty() {
-                    // The unit a step quieter than its number, in the number's colour.
-                    p.text(u, font, vx + p.width(n, font)? + gap, cy, mix_rgb(tail_color, th().panel, 0.25))?;
-                }
-                Ok(x + lw + tw)
-            }
-        }
-    }
 }
 
 /// The room a group has: the width it heads for, the width drawn, and since when its text has been
@@ -191,6 +78,7 @@ struct Growing {
 
 /// A group as drawn this time.
 struct Shown {
+    group: BarGroup,
     progress: f32,
     pieces: Vec<BarPiece>,
     width: f32,
@@ -212,6 +100,20 @@ pub struct BarState {
 }
 
 impl BarState {
+    /// The seconds since the panel was last drawn, at most a frame or two: at rest it is drawn twice a second, and a
+    /// change that starts then would be over in one step.
+    fn tick(&mut self, now: Instant) -> f32 {
+        self.drawn_at.replace(now).map_or(1.0, |t| now.duration_since(t).as_secs_f32().min(0.034))
+    }
+
+    /// Fades the limit highlights towards `verdict`, for the Card. Returns how far the GPU's and the CPU's are lit,
+    /// and whether they still fade.
+    pub fn light(&mut self, verdict: Option<&str>) -> ([f32; 2], bool) {
+        let dt = self.tick(Instant::now());
+        let fading = self.step_limits(verdict, dt);
+        (self.limit.map(smoothstep), fading)
+    }
+
     pub fn clear_warnings(&mut self) {
         self.warnings.clear();
     }
@@ -228,10 +130,10 @@ impl BarState {
         fading
     }
 
-    /// Values are white. A warning (a hitch, 95% load, memory nearly full, lows far under the average)
+    /// Values are in the plain colour `base`. A warning (a hitch, 95% load, memory nearly full, lows far under the average)
     /// is the value colour the group asked for: the number fades to it and back. The chip keeps its
     /// colours, which only a limit lights up. Returns whether any still fades.
-    fn fade_warnings(&mut self, groups: &mut [(BarGroup, Vec<BarPiece>)], dt: f32) -> bool {
+    fn fade_warnings(&mut self, groups: &mut [(BarGroup, Vec<BarPiece>)], base: u32, dt: f32) -> bool {
         let step = dt / BAR_WARN_FADE.as_secs_f32();
         let mut fading = false;
         for (group, pieces) in groups {
@@ -251,14 +153,14 @@ impl BarState {
                     w.faded = (w.faded - step).max(0.0);
                     fading |= w.faded != 0.0;
                 }
-                *tail_color = mix_rgb(th().fg, w.color, smoothstep(w.faded));
+                *tail_color = mix_rgb(base, w.color, smoothstep(w.faded));
             }
         }
         fading
     }
 
-    /// Starts over for another game, whose groups are simply there. Returns whether the settings that
-    /// shape the text changed.
+    /// Starts over for another game, whose groups are simply there. Returns whether the
+    /// settings that shape the text changed.
     fn follow(&mut self, game: &str, cfg: &Config) -> bool {
         if self.game != game {
             self.game = game.to_string();
@@ -314,115 +216,92 @@ impl BarState {
     }
 }
 
-/// The groups to show and what each says. `limit`: how far the GPU and CPU highlights are lit;
-/// `frame_min`: the room the frame time's value keeps.
-fn game_groups(rec: &Record, hist: &History, cfg: &Config, limit: [f32; 2], frame_min: f32) -> Vec<(BarGroup, Vec<BarPiece>)> {
-    // Memory: what the game uses, or the whole system by choice; red when the whole system is
-    // nearly full.
-    let mem = |label: &str, color: u32, used_key: &str, total_key: &str, game_key: &str, system: bool| {
-        let (used, total) = (rec.f(used_key), rec.f(total_key));
-        let game = rec.f(game_key).or(used);
-        let pct = used.zip(total).filter(|&(_, t)| t > 0.0).map(|(u, t)| u / t * 100.0);
-        let shown = if system { used } else { game };
-        chip(label, format!("{} GB", num(shown, 1)), color, pct.map_or(th().dim, load), 0.0)
-    };
-    let usage = |label: &str, color: u32, key: &str, limit: f32, warn: fn(f32) -> u32| {
-        let u = rec.f(key);
-        chip(label, format!("{}%", num(u, 0)), color, u.map_or(th().comment, warn), limit)
-    };
-    let ring = hist.lows(LOW_CUTOFFS);
+/// The groups to show and what each says. `limit`: how far the GPU and CPU highlights are lit.
+fn game_groups(rec: &Record, hist: &History, cfg: &Config, limit: [f32; 2]) -> Vec<(BarGroup, Vec<BarPiece>)> {
     let frame_gen = frame_gen_label(rec);
-    let fps_avg = ring.avg_fps.or(rec.f("fps")).unwrap_or(0.0);
     let groups = cfg.bar_groups();
+    let says = Figures { rec, hist, system: [cfg.bar_vram_system, cfg.bar_ram_system], hitch: cfg.bar_frame_hitch, limit };
+    let lost = lost_short(rec);
     let mut out = Vec::new();
     for &group in &groups {
         let piece = match group {
-            BarGroup::FrameGen => match &frame_gen {
-                Some(label) => match rec.f("real") {
-                    Some(_) => chip(label, rec.s("fps").unwrap_or("0").into(), frame_gen_color(rec), th().dim, 0.0),
-                    None => badge(label, frame_gen_color(rec)),
-                },
-                None => continue,
+            BarGroup::FrameGen => match (&frame_gen, rec.s("real")) {
+                (Some(label), Some(_)) => chip(label, rec.s("fps").unwrap_or("0").into(), frame_gen_color(rec), th().dim, 0.0),
+                (Some(label), None) => badge(label, frame_gen_color(rec)),
+                (None, _) => continue,
             },
             BarGroup::Fps => {
+                let color = if lost.is_some() { th().yellow } else { th().fg };
+                let with_real = groups.contains(&BarGroup::FrameGen) && frame_gen.is_some();
+                let shown = rec.s("fps").unwrap_or("0");
                 // With the frame generation chip showing, the FPS is the frames the game renders (the
                 // real ones) and the chip has the displayed rate. Without it, the FPS is what is on screen.
-                let real = rec.f("real").filter(|_| groups.contains(&BarGroup::FrameGen));
-                let fps = match (&frame_gen, real) {
-                    (Some(_), Some(real)) => format!("{real:.0}"),
-                    _ => rec.s("fps").unwrap_or("0").into(),
+                let fps = match rec.f("real").filter(|_| with_real) {
+                    Some(real) => format!("{real:.0}"),
+                    None => shown.into(),
                 };
-                chip("FPS", fps, th().green, if lost_notice(rec).is_some() { th().yellow } else { th().fg }, 0.0)
+                chip("FPS", fps, th().green, color, 0.0)
             }
-            BarGroup::Api if lost_notice(rec).is_some() => badge(if rec.s("halt").is_some() { "NO FRAMES" } else { "DATA LOST" }, th().orange),
-            BarGroup::Api => match rec.s("api") {
-                Some(api) => badge(api_short(api), th().blue),
-                None => continue,
+            BarGroup::Api => match (lost, rec.s("api")) {
+                (Some(notice), _) => badge(notice, th().orange),
+                (None, Some(api)) => badge(api_short(api), th().blue),
+                (None, None) => continue,
             },
-            BarGroup::Frame => {
-                let (text, color) = match hist.fresh_hitch().filter(|_| cfg.bar_frame_hitch) {
-                    Some(ms) => (ms_text(ms), th().red),
-                    None => (rec.f("pms").or(rec.f("ms")).map_or("–".into(), ms_text), th().fg),
-                };
-                let mut c = chip("FT", format!("{text} ms"), th().yellow, color, 0.0);
-                if let BarKind::Split { tail_min, .. } = &mut c.kind {
-                    *tail_min = frame_min;
-                }
-                c
-            }
-            BarGroup::Lows => {
-                let [one, tenth] = ring.lows;
-                // Tinted by the slower of the two, which says more about stutter.
-                let color = tenth.map_or(th().fg, |l| lows_color(l, fps_avg, false));
-                chip("LOW", format!("{} / {}", num(one, 0), num(tenth, 0)), th().yellow, color, 0.0)
-            }
-            // The part that limits the frame rate: its chip deepens.
-            BarGroup::Gpu => usage("GPU", th().teal, "gpu_util", limit[0], |_| th().dim),
-            BarGroup::Cpu => usage("CPU", th().orange, "cpu_pct", limit[1], load),
-            BarGroup::Vram => mem("VRAM", th().blue, "vram_used", "vram_total", "vram_game", cfg.bar_vram_system),
-            BarGroup::Ram => mem("RAM", th().magenta, "ram_used", "ram_total", "ram_game", cfg.bar_ram_system),
-            BarGroup::Latency => {
-                let total = match (rec.f("lat"), rec.f("to_screen")) {
-                    (Some(l), ts) => Some(l + ts.unwrap_or(0.0)),
-                    (None, ts) => ts,
-                };
-                chip("LAT", format!("{} ms", num(total, 0)), th().accent, th().dim, 0.0)
-            }
+            BarGroup::Frame => says.frame(),
+            BarGroup::Lows => says.lows(),
+            // The part that limits the frame rate lights up.
+            BarGroup::Gpu | BarGroup::Cpu | BarGroup::Vram | BarGroup::Ram => says.load(group),
+            BarGroup::Latency => says.latency(),
+            // Only on the Card.
+            BarGroup::Spike | BarGroup::Graph | BarGroup::Limit => continue,
         };
         out.push((group, vec![piece]));
     }
     out
 }
 
-/// The Bar style: one slim strip of label|value chips set apart by spacing. Values are white and the
-/// hardware's muted, so a warning colour stands out. Frame generation has its own chip only while it
-/// runs. A hitch shows its frame time in red for a few seconds, and the chip of the part that limits
-/// the frame rate deepens.
+fn ease(t: f32) -> f32 {
+    1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
+}
+
+/// The space before the group at `i`: the one to the group before it, or while that comes or goes, part way to the
+/// one before that.
+fn gap_before(shown: &[Shown], i: usize) -> f32 {
+    let (mut space, mut open) = (0.0, 1.0);
+    for before in shown[..i].iter().rev() {
+        let k = ease(before.progress);
+        space += open * k * gap(before.group, shown[i].group);
+        open *= 1.0 - k;
+    }
+    space
+}
+
+/// The Bar, floating or as a notch: one slim strip of figures (see `Parts`). Frame
+/// generation shows only while it runs. A warning turns its value yellow or red, and what limits the frame rate
+/// lights up.
 /// Draws the Bar into the panel's surface, `anchor` (0 left, 1 right) of the way along its first `view_w` (96-dpi units).
 /// Returns whether it is still animating.
 pub unsafe fn draw_bar(gfx: &Gfx, rec: &Record, hist: &mut History, cfg: &Config, anchor: f32, view_w: f32) -> Result<bool> {
     let p = Painter::new(gfx, cfg.opacity);
+    let sizes = sizes(cfg.bar_notch);
+    let parts = Parts { p: &p };
     hist.note_hitches();
     let now = Instant::now();
-    let dt = hist.bar.drawn_at.replace(now).map_or(1.0, |t| now.duration_since(t).as_secs_f32());
-    let mut animating = hist.bar.step_limits(rec.s("verdict").filter(|_| cfg.show_verdict), dt);
+    let dt = hist.bar.tick(now);
+    let mut animating = hist.bar.step_limits(rec.s("verdict").filter(|_| cfg.marks_limit()), dt);
 
     let mut shown: Vec<Shown> = Vec::new();
-    if let Some(status) = rec.s("status") {
+    let status = rec.s("status");
+    if let Some(status) = status {
         hist.bar.follow("", cfg);
-        for piece in [
-            chip("FPS", "–".into(), th().comment, th().comment, 0.0),
-            BarPiece { text: status.into(), kind: BarKind::Text, color: th().comment },
-        ] {
-            shown.push(Shown { progress: 1.0, width: piece.width(&p)?, pieces: vec![piece] });
+        let fps = chip("FPS", "–".into(), th().comment, th().comment, 0.0);
+        for (group, piece) in [(BarGroup::Fps, fps), (BarGroup::Api, plain(status, label()))] {
+            shown.push(Shown { group, progress: 1.0, width: parts.width(&piece)?, pieces: vec![piece] });
         }
     } else {
-        // The frame time's value is as wide as "00.0 ms", so a hitch shows in it without the chip
-        // changing size.
-        let frame_min = p.width("00.0 ms", &gfx.f_bar)?;
-        let mut groups = game_groups(rec, hist, cfg, hist.bar.limit.map(smoothstep), frame_min);
+        let mut groups = game_groups(rec, hist, cfg, hist.bar.limit.map(smoothstep));
         let bar = &mut hist.bar;
-        animating |= bar.fade_warnings(&mut groups, dt);
+        animating |= bar.fade_warnings(&mut groups, bright(), dt);
         let resettled = bar.follow(rec.s("name").unwrap_or(""), cfg);
         bar.step_groups(groups, cfg, dt);
         for i in 0..bar.groups.len() {
@@ -430,39 +309,39 @@ pub unsafe fn draw_bar(gfx: &Gfx, rec: &Record, hist: &mut History, cfg: &Config
             let pieces = pieces.clone();
             let mut text_w = 0.0;
             for piece in &pieces {
-                text_w += piece.width(&p)?;
+                text_w += parts.width(piece)?;
             }
             let (width, easing) = bar.fit(group, text_w, resettled, now, dt);
             animating |= easing || progress < 1.0;
-            shown.push(Shown { progress, pieces, width });
+            shown.push(Shown { group, progress, pieces, width });
         }
     }
 
-    let ease = |t: f32| 1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3);
+    let gaps: Vec<f32> = (0..shown.len()).map(|i| gap_before(&shown, i)).collect();
     // Whole pixels, so the right edge and its rounded corners are as crisp as the left ones.
-    let inner: f32 = shown.iter().map(|s| ease(s.progress) * (s.width + BAR_SEP)).sum::<f32>() - BAR_SEP;
-    let w = (inner.max(0.0) + 2.0 * BAR_PAD).round();
+    let inner: f32 = shown.iter().zip(&gaps).map(|(s, gap)| ease(s.progress) * (gap + s.width)).sum();
+    let w = (inner + 2.0 * sizes.pad).round();
     // The surface is the widest Bar's width and never moves: the Bar sits in it where its spot puts
     // it, so its width can change every frame without moving the window.
     let left = (anchor.clamp(0.0, 1.0) * (view_w - w).max(0.0)).round();
-    // A notch is stuck to its edge: the corners there are pushed off the surface, so only the other two
-    // show as round. It has no visible edge against the screen, so its content sits a pixel away from it
-    // to look centred.
-    let h = BAR_HEIGHT;
-    let (top, bottom, nudge) = match (cfg.notched(), cfg.notch_bottom) {
-        (true, false) => (-BAR_RADIUS, h, -1.0),
-        (true, true) => (0.0, h + BAR_RADIUS, 1.0),
-        _ => (0.0, h, 0.0),
-    };
-    let cy = h / 2.0 + nudge;
+    let h = sizes.height;
+    let cy = h / 2.0 + lift(cfg.notch_edge());
+    // Where a notch is stuck to an edge of the screen, its corners are pushed past the edge, so only the others show as
+    // round.
+    let past = cfg.attached().map(|on| if on { sizes.radius } else { 0.0 });
+    let shape = rect(left - past[0], -past[1], left + w + past[2], h + past[3]);
 
     gfx.dc.BeginDraw();
     gfx.dc.Clear(Some(&rgb(0, 0.0)));
-    // Corners that run parallel to the chips inside.
-    p.rounded(rect(left, top, left + w, bottom), BAR_RADIUS, th().panel, cfg.opacity)?;
-    let mut x = left + BAR_PAD;
-    for s in &shown {
+    // The surface goes on a little past the screen's right and bottom edge, onto a monitor beside this one.
+    gfx.dc.PushAxisAlignedClip(&rect(0.0, 0.0, view_w, h), D2D1_ANTIALIAS_MODE_ALIASED);
+    let filled = p.rounded(shape, sizes.radius, th().panel, cfg.opacity);
+    gfx.dc.PopAxisAlignedClip();
+    filled?;
+    let mut x = left + sizes.pad;
+    for (s, gap) in shown.iter().zip(&gaps) {
         let k = ease(s.progress);
+        x += k * gap;
         // Growing in: the group fades and scales up from the middle of the room it has so far.
         let growing = k < 0.999;
         let middle = x + k * s.width / 2.0;
@@ -472,13 +351,14 @@ pub unsafe fn draw_bar(gfx: &Gfx, rec: &Record, hist: &mut History, cfg: &Config
         // Whole pixels: text that slides by fractions of a pixel shimmers as it moves.
         let mut px = (if growing { middle - s.width / 2.0 } else { x }).round();
         for piece in &s.pieces {
-            px = piece.draw(&p, px, cy)?;
+            parts.draw(piece, px, cy)?;
+            px += parts.width(piece)?;
         }
         if growing {
             gfx.dc.PopLayer();
             gfx.dc.SetTransform(&windows_numerics::Matrix3x2::identity());
         }
-        x += k * (s.width + BAR_SEP);
+        x += k * s.width;
     }
     gfx.dc.EndDraw(None, None)?;
     gfx.swapchain.Present(0, DXGI_PRESENT(0)).ok()?;
@@ -539,7 +419,7 @@ mod tests {
         let mut bar = BarState::default();
         let mut step = |color, dt| {
             let mut groups = vec![(BarGroup::Gpu, vec![chip("GPU", "96%".into(), 0, color, 0.0)])];
-            let fading = bar.fade_warnings(&mut groups, dt);
+            let fading = bar.fade_warnings(&mut groups, th().fg, dt);
             let BarKind::Split { tail_color, .. } = groups[0].1[0].kind else { unreachable!() };
             (tail_color, fading)
         };
@@ -547,5 +427,54 @@ mod tests {
         assert!(step(th().red, 0.1).1);
         assert_eq!(step(th().red, 1.0), (th().red, false));
         assert_eq!(step(th().dim, 1.0), (th().fg, false));
+    }
+
+    /// What the groups say for a record.
+    fn said(line: &str) -> Vec<(BarGroup, String, String)> {
+        game_groups(&Record::parse(&line.replace('|', "\u{1f}")), &History::default(), &Config::default(), [0.0; 2])
+            .into_iter()
+            .map(|(g, pieces)| {
+                let tail = if let BarKind::Split { tail, .. } = &pieces[0].kind { tail.clone() } else { String::new() };
+                (g, pieces[0].text.clone(), tail)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_fps_is_the_real_one_only_beside_the_one_on_screen() {
+        let game = "name=x|fps=142|real=71|ratio=2.0|fg_kind=DLSS|verdict=GPU bound";
+        let find = |line: &str, g| said(line).into_iter().find(|s| s.0 == g).map(|s| (s.1, s.2));
+        let pair = |a: &str, b: &str| Some((a.to_string(), b.to_string()));
+        assert_eq!(find(game, BarGroup::Fps), pair("FPS", "71"));
+        assert_eq!(find(game, BarGroup::FrameGen), pair("DLSS", "142"));
+        assert_eq!(find("name=x|fps=60|ratio=1.0", BarGroup::Fps), pair("FPS", "60"));
+        assert_eq!(find(&format!("{game}|lost=1"), BarGroup::Api), pair("DATA LOST", ""));
+    }
+
+    #[test]
+    fn the_frame_time_is_four_characters_long() {
+        for (ms, text) in [(7.04, "7.04 ms"), (9.994, "9.99 ms"), (9.996, "10.0 ms"), (48.2, "48.2 ms")] {
+            let shown = said(&format!("name=x|fps=60|ms={ms}")).into_iter().find(|s| s.0 == BarGroup::Frame);
+            assert_eq!(shown.unwrap().2, text);
+        }
+    }
+
+    #[test]
+    fn the_space_between_groups_closes_smoothly_when_one_goes() {
+        let shown = |progress: f32| -> Vec<Shown> {
+            [(BarGroup::Api, 1.0), (BarGroup::FrameGen, progress), (BarGroup::Fps, 1.0), (BarGroup::Gpu, 1.0)].into_iter().map(|(group, progress)| Shown { group, progress, pieces: Vec::new(), width: 0.0 }).collect()
+        };
+        let widths = |progress| -> f32 {
+            let s = shown(progress);
+            (0..s.len()).map(|i| ease(s[i].progress) * gap_before(&s, i)).sum()
+        };
+        assert_eq!(widths(1.0), 28.0);
+        let mut last = widths(0.0);
+        assert_eq!(last, 24.0, "as if it had never been there");
+        for step in 1..=50 {
+            let now = widths(step as f32 / 50.0);
+            assert!((now - last).abs() < 1.0, "jumps from {last} to {now}");
+            last = now;
+        }
     }
 }

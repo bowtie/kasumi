@@ -1,6 +1,6 @@
 //! Text and shapes, drawn the way every widget needs them.
 
-use crate::overlay::gfx::Gfx;
+use crate::overlay::gfx::{Gfx, Shaped};
 use crate::overlay::style::{pt, rect, rgb, shadow_alpha, th};
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
@@ -23,9 +23,9 @@ impl<'a> Painter<'a> {
         self.gfx.brush.SetColor(&rgb(hex, a));
         Ok(self.gfx.brush.clone())
     }
-    /// The shaped text and its width, from the cache when this string was drawn before. The layout is
+    /// The shaped text, from the cache when this string was drawn before. The layout is
     /// 40 px high so the text centres on the same line as drawing into a 40 px rectangle did.
-    unsafe fn layout(&self, s: &str, format: &IDWriteTextFormat) -> Result<(IDWriteTextLayout, f32)> {
+    unsafe fn layout(&self, s: &str, format: &IDWriteTextFormat) -> Result<Shaped> {
         let g = self.gfx;
         let key = format.as_raw() as usize;
         if let Some(hit) = g.layouts.borrow().get(&key).and_then(|m| m.get(s)) {
@@ -35,7 +35,9 @@ impl<'a> Painter<'a> {
         let layout = g.dw.CreateTextLayout(&s16, format, 2000.0, 40.0)?;
         let mut m = DWRITE_TEXT_METRICS::default();
         layout.GetMetrics(&mut m)?;
-        let made = (layout, m.widthIncludingTrailingWhitespace);
+        let (mut line, mut lines) = ([DWRITE_LINE_METRICS::default()], 0);
+        layout.GetLineMetrics(Some(&mut line), &mut lines)?;
+        let made = Shaped { layout, width: m.widthIncludingTrailingWhitespace, base: m.top + line[0].baseline };
         // Numbers change all the time: start over rather than grow without end.
         if g.layout_count.get() >= 1500 {
             g.layouts.borrow_mut().clear();
@@ -45,24 +47,39 @@ impl<'a> Painter<'a> {
         g.layout_count.set(g.layout_count.get() + 1);
         Ok(made)
     }
-    /// Text with a dark outline, left edge at `x`, vertically centred on `cy`. Returns the right edge.
+    /// Text with a shadow a pixel below it, left edge at `x`, vertically centred on `cy`. Returns the right edge. An
+    /// outline all round would fill the gaps in small letters.
     pub unsafe fn text(&self, s: &str, format: &IDWriteTextFormat, x: f32, cy: f32, hex: u32) -> Result<f32> {
-        let (layout, w) = self.layout(s, format)?;
+        let Shaped { layout, width, .. } = self.layout(s, format)?;
         let dc = &self.gfx.dc;
-        for (dx, dy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0), (0.0, 1.5)] {
-            dc.DrawTextLayout(pt(x + dx, cy - 20.0 + dy), &layout, &self.shadow, D2D1_DRAW_TEXT_OPTIONS_NONE);
-        }
+        dc.DrawTextLayout(pt(x, cy - 19.0), &layout, &self.shadow, D2D1_DRAW_TEXT_OPTIONS_NONE);
         dc.DrawTextLayout(pt(x, cy - 20.0), &layout, &self.brush(hex, 1.0)?, D2D1_DRAW_TEXT_OPTIONS_NONE);
-        Ok(x + w)
+        Ok(x + width)
     }
     pub unsafe fn width(&self, s: &str, format: &IDWriteTextFormat) -> Result<f32> {
-        Ok(self.layout(s, format)?.1)
+        Ok(self.layout(s, format)?.width)
+    }
+    /// The baseline of text in `format` that is centred on `cy`.
+    pub unsafe fn baseline(&self, format: &IDWriteTextFormat, cy: f32) -> Result<f32> {
+        Ok(cy - 20.0 + self.layout("0", format)?.base)
+    }
+    /// Text without an outline, its left edge at `x` and its baseline at `base`. Returns the right edge.
+    pub unsafe fn crisp(&self, s: &str, format: &IDWriteTextFormat, x: f32, base: f32, hex: u32) -> Result<f32> {
+        let text = self.layout(s, format)?;
+        self.gfx.dc.DrawTextLayout(pt(x, base - text.base), &text.layout, &self.brush(hex, 1.0)?, D2D1_DRAW_TEXT_OPTIONS_NONE);
+        Ok(x + text.width)
+    }
+    /// A thin line just inside the edge of a rounded rectangle.
+    pub unsafe fn edge(&self, r: D2D_RECT_F, radius: f32, hex: u32, a: f32) -> Result<()> {
+        let inside = rect(r.left + 0.5, r.top + 0.5, r.right - 0.5, r.bottom - 0.5);
+        self.gfx.dc.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: inside, radiusX: radius - 0.5, radiusY: radius - 0.5 }, &self.brush(hex, a)?, 1.0, None);
+        Ok(())
     }
     /// A value in the value font followed by a smaller unit, ending at `right`.
     pub unsafe fn value_unit(&self, value: &str, unit: &str, right: f32, cy: f32, hex: u32) -> Result<()> {
         let g = self.gfx;
         // The unit is small and quiet beside its number, on the same baseline.
-        let x = self.text_right(unit, &g.f_unit, right, cy + 2.0, th().comment)?;
+        let x = self.text_right(unit, &g.f_text, right, cy + 1.4, kasumi::design::soft())?;
         self.text_right(value, &g.f_val, x - if unit.starts_with('%') { 2.0 } else { 4.0 }, cy, hex)?;
         Ok(())
     }
@@ -171,7 +188,7 @@ impl<'a> Painter<'a> {
         let cached = self.gfx.fades.borrow().get(&key).cloned();
         let mask = match cached {
             Some(brush) => brush,
-            None => self.gradient(key, [rgb(0, 0.0), rgb(0, 1.0)], pt(from, 0.0), pt(to, 0.0))?,
+            None => self.gradient(key, &[(0.0, rgb(0, 0.0)), (1.0, rgb(0, 1.0))], pt(from, 0.0), pt(to, 0.0))?,
         };
         self.masked(r, radius, Some(mask), draw)
     }
@@ -201,14 +218,11 @@ impl<'a> Painter<'a> {
         if let Some(b) = self.gfx.fades.borrow().get(&key) {
             return Ok(b.clone());
         }
-        self.gradient(key, [rgb(hex, alpha), rgb(hex, alpha * 0.06)], pt(0.0, top), pt(0.0, bottom))
+        self.gradient(key, &[(0.0, rgb(hex, alpha)), (1.0, rgb(hex, alpha * 0.06))], pt(0.0, top), pt(0.0, bottom))
     }
-    /// Makes the gradient between two colours and keeps it under `key`.
-    unsafe fn gradient(&self, key: (u32, u32, u32, u32), colors: [D2D1_COLOR_F; 2], start: Vector2, end: Vector2) -> Result<ID2D1Brush> {
-        let stops = [
-            D2D1_GRADIENT_STOP { position: 0.0, color: colors[0] },
-            D2D1_GRADIENT_STOP { position: 1.0, color: colors[1] },
-        ];
+    /// Makes the gradient through `stops` (position, colour) and keeps it under `key`.
+    unsafe fn gradient(&self, key: (u32, u32, u32, u32), stops: &[(f32, D2D1_COLOR_F)], start: Vector2, end: Vector2) -> Result<ID2D1Brush> {
+        let stops: Vec<_> = stops.iter().map(|&(position, color)| D2D1_GRADIENT_STOP { position, color }).collect();
         let coll = self.gfx.dc.CreateGradientStopCollection(
             &stops,
             D2D1_COLOR_SPACE_SRGB,

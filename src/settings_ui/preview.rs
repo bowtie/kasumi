@@ -2,6 +2,7 @@
 //! from the overlay's own drawing (`src/overlay`), so a change to how a widget looks goes in both.
 
 use super::*;
+use crate::design::{bright, soft};
 
 thread_local! {
     /// How much the previews are scaled down to fit the mock screen. Set by the stage while it builds
@@ -33,7 +34,7 @@ pub(super) fn load_color(pct: f32) -> u32 {
     } else if pct >= 80.0 {
         th().yellow
     } else {
-        th().fg
+        bright()
     }
 }
 
@@ -131,9 +132,9 @@ pub(super) fn value_unit(right_edge: f32, cy: f32, value: impl Into<SharedString
         )
         .child(
             div()
-                .text_size(sp(12.0))
+                .text_size(sp(14.0))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(th().comment))
+                .text_color(rgb(soft()))
                 .mt(sp(2.0))
                 .child(unit),
         )
@@ -307,13 +308,13 @@ fn preview_pill(cy: f32, text: &'static str, color: u32) -> Div {
         .items_center()
         .rounded(sp(6.0))
         .bg(rgb(color).opacity(0.16))
-        .text_size(sp(12.0))
+        .text_size(sp(13.0))
         .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(color))
         .child(text)
 }
 
-/// The overlay panel as it is drawn in game, with fake data and the current config.
+/// The Card as it is drawn in game, with fake data and the current config.
 pub(super) fn preview_panel(cfg: &Config) -> Div {
     let opacity = cfg.opacity.clamp(OPACITY_RANGE.0, OPACITY_RANGE.1);
     let sec_top = 54.0;
@@ -322,7 +323,7 @@ pub(super) fn preview_panel(cfg: &Config) -> Div {
     let first_cy = divider_y + 20.0;
     let rows = [cfg.show_gpu, cfg.show_cpu, cfg.show_vram, cfg.show_ram];
     let row_count = rows.iter().filter(|&&b| b).count();
-    let footer_shown = cfg.show_latency || cfg.show_verdict;
+    let footer_shown = cfg.footer_shown();
     let panel_h = cfg.panel_height();
     let footer_cy = if row_count > 0 {
         first_cy + (row_count as f32 - 1.0) * 32.0 + 28.0
@@ -335,11 +336,11 @@ pub(super) fn preview_panel(cfg: &Config) -> Div {
     let medium = FontWeight::MEDIUM;
 
     // Header: render API and display mode.
+    if cfg.show_api {
+        el.push(abs_text(14.0, 27.0, "Direct3D 12", 15.0, semibold, rgb(bright()), 24.0).into_any_element());
+    }
     el.push(
-        abs_text(14.0, 27.0, "Direct3D 12", 15.0, semibold, rgb(th().fg), 24.0).into_any_element(),
-    );
-    el.push(
-        abs_right_text(PREVIEW_W - 14.0, 27.5, "Independent flip (VRR)", 12.0, medium, rgb(th().dim), 24.0)
+        abs_right_text(PREVIEW_W - 14.0, 27.5, "Independent flip (VRR)", 14.0, medium, rgb(soft()), 24.0)
             .into_any_element(),
     );
 
@@ -357,12 +358,14 @@ pub(super) fn preview_panel(cfg: &Config) -> Div {
     );
     // The numbers sit centred in the part above the graph (see `draw` in src/main.rs).
     let mid = sec_top + if cfg.show_graph { 33.0 } else { sec_h / 2.0 };
-    let ms_row = h_flex()
+    let ms_row = || {
+        h_flex()
         .h(sp(20.0))
         .items_center()
         .gap(sp(4.0))
-        .child(div().text_size(sp(17.0)).font_weight(semibold).text_color(rgb(th().fg)).child("7.0"))
-        .child(div().text_size(sp(12.0)).font_weight(medium).text_color(rgb(th().comment)).mt(sp(2.0)).child("ms"));
+        .child(div().text_size(sp(17.0)).font_weight(semibold).text_color(rgb(bright())).child("7.0"))
+        .child(div().text_size(sp(14.0)).font_weight(medium).text_color(rgb(soft())).mt(sp(2.0)).child("ms"))
+    };
     el.push(
         h_flex()
             .absolute()
@@ -371,24 +374,24 @@ pub(super) fn preview_panel(cfg: &Config) -> Div {
             .h(sp(58.0))
             .items_center()
             .gap(sp(16.0))
-            .child(div().text_size(sp(46.0)).font_weight(FontWeight::BOLD).text_color(rgb(th().fg)).child("142"))
+            .child(div().text_size(sp(46.0)).font_weight(FontWeight::BOLD).text_color(rgb(bright())).child("142"))
             // The real frame rate only shows while frame generation is on.
             .child(
                 v_flex()
                     .gap(sp(2.0))
-                    .child(ms_row)
+                    .when(cfg.show_frame, |d| d.child(ms_row()))
                     .when(cfg.show_framegen, |d| {
                         d.child(
                             div()
                                 .h(sp(20.0))
                                 .flex()
                                 .items_center()
-                                .text_size(sp(12.0))
+                                .text_size(sp(14.0))
                                 .font_weight(medium)
                                 .text_color(rgb(th().green))
                                 .gap(sp(10.0))
                                 .child("DLSS")
-                                .child(h_flex().gap(sp(4.0)).child(div().text_color(rgb(th().fg)).child("71")).child(div().text_color(rgb(th().dim)).child("real fps"))),
+                                .child(h_flex().gap(sp(4.0)).child(div().text_color(rgb(bright())).child("71")).child(div().text_color(rgb(soft())).child("real fps"))),
                         )
                     }),
             )
@@ -408,9 +411,9 @@ pub(super) fn preview_panel(cfg: &Config) -> Div {
                     .child(
                         div()
                             .w(sp(30.0))
-                            .text_size(sp(12.0))
+                            .text_size(sp(14.0))
                             .font_weight(medium)
-                            .text_color(rgb(th().dim))
+                            .text_color(rgb(soft()))
                             .mt(sp(2.0))
                             .child(label),
                     )
@@ -421,7 +424,7 @@ pub(super) fn preview_panel(cfg: &Config) -> Div {
                             .justify_end()
                             .text_size(sp(17.0))
                             .font_weight(semibold)
-                            .text_color(rgb(th().fg))
+                            .text_color(rgb(bright()))
                             .child(value),
                     )
                     .into_any_element(),
@@ -429,7 +432,7 @@ pub(super) fn preview_panel(cfg: &Config) -> Div {
         }
     }
     if cfg.show_graph {
-        el.push(lines_canvas(14.0, 122.0, 392.0, 60.0, vec![(fake_frame_times(), th().blue, 0.5)], 15.4, 10.0, false));
+        el.push(lines_canvas(14.0, 122.0, 392.0, 60.0, vec![(fake_frame_times(), th().blue, 0.5)], 20.2, 10.0, false));
     }
 
     // Hardware rows.
@@ -437,10 +440,10 @@ pub(super) fn preview_panel(cfg: &Config) -> Div {
     let mut cy = first_cy;
     if cfg.show_gpu {
         el.push(row_label("GPU", th().teal, cy, false).into_any_element());
-        el.push(value_unit(118.0, cy, "87", "%", rgb(th().fg)).into_any_element());
-        el.push(value_unit(202.0, cy, "5.8", "ms", rgb(th().fg)).into_any_element());
-        el.push(value_unit(266.0, cy, "67", "°C", rgb(th().fg)).into_any_element());
-        el.push(value_unit(330.0, cy, "248", "W", rgb(th().fg)).into_any_element());
+        el.push(value_unit(118.0, cy, "87", "%", rgb(bright())).into_any_element());
+        el.push(value_unit(202.0, cy, "5.8", "ms", rgb(bright())).into_any_element());
+        el.push(value_unit(266.0, cy, "67", "°C", rgb(bright())).into_any_element());
+        el.push(value_unit(330.0, cy, "248", "W", rgb(bright())).into_any_element());
         el.push(area_canvas(
             342.0,
             cy - 11.0,
@@ -455,10 +458,10 @@ pub(super) fn preview_panel(cfg: &Config) -> Div {
     if cfg.show_cpu {
         el.push(row_label("CPU", th().orange, cy, verdict == "CPU bound").into_any_element());
         el.push(value_unit(118.0, cy, "64", "%", rgb(load_color(64.0))).into_any_element());
-        el.push(value_unit(202.0, cy, "6.1", "ms", rgb(th().fg)).into_any_element());
-        for (value, name, dy, color) in [("31%", "game", -7.0, th().dim), ("86%", "top core", 7.0, load_color(86.0))] {
-            el.push(abs_right_text(266.0, cy + dy, value, 12.0, medium, rgb(color), 20.0).into_any_element());
-            el.push(abs_text(272.0, cy + dy, name, 12.0, medium, rgb(th().comment), 20.0).into_any_element());
+        el.push(value_unit(202.0, cy, "6.1", "ms", rgb(bright())).into_any_element());
+        for (value, name, dy, color) in [("31%", "game", -7.0, bright()), ("86%", "top core", 7.0, load_color(86.0))] {
+            el.push(abs_right_text(266.0, cy + dy, value, 13.0, medium, rgb(color), 20.0).into_any_element());
+            el.push(abs_text(272.0, cy + dy, name, 13.0, medium, rgb(soft()), 20.0).into_any_element());
         }
         el.push(area_canvas(
             342.0,
@@ -479,20 +482,36 @@ pub(super) fn preview_panel(cfg: &Config) -> Div {
             continue;
         }
         el.push(row_label(label, hex, cy, false).into_any_element());
-        el.push(abs_right_text(118.0, cy, value, 17.0, semibold, rgb(th().fg), 24.0).into_any_element());
-        el.push(abs_text(124.0, cy + 2.0, total, 12.0, medium, rgb(th().comment), 20.0).into_any_element());
-        el.push(abs_right_text(266.0, cy, game, 12.0, medium, rgb(th().dim), 20.0).into_any_element());
-        el.push(abs_text(272.0, cy, "game", 12.0, medium, rgb(th().comment), 20.0).into_any_element());
+        el.push(abs_right_text(118.0, cy, value, 17.0, semibold, rgb(bright()), 24.0).into_any_element());
+        el.push(abs_text(124.0, cy + 1.4, total, 14.0, medium, rgb(soft()), 20.0).into_any_element());
+        el.push(abs_right_text(266.0, cy, game, 14.0, medium, rgb(bright()), 20.0).into_any_element());
+        el.push(abs_text(272.0, cy, "game", 14.0, medium, rgb(soft()), 20.0).into_any_element());
         el.push(slim_bar(342.0, cy, 64.0, 4.0, frac, hex).into_any_element());
         cy += 32.0;
     }
 
     // Footer.
     if footer_shown {
-        if cfg.show_latency {
-            el.push(text_run(14.0, footer_cy, 8.0, vec![("Latency".into(), 12.0, th().dim), ("12.3".into(), 13.0, th().fg)]));
-            el.push(abs_text(108.0, footer_cy, "ms", 12.0, medium, rgb(th().comment), 20.0).into_any_element());
-        }
+        let figure = |label: &'static str, value: &'static str, color: u32| {
+            let text = |t: &'static str, size: f32, color: u32| div().text_size(sp(size)).font_weight(medium).text_color(rgb(color)).child(t);
+            h_flex()
+                .items_center()
+                .gap(sp(8.0))
+                .child(text(label, 14.0, soft()))
+                .child(h_flex().items_center().gap(sp(4.0)).child(text(value, 14.0, color)).child(text("ms", 14.0, soft())))
+        };
+        el.push(
+            h_flex()
+                .absolute()
+                .left(sp(14.0))
+                .top(sp(footer_cy - 12.0))
+                .h(sp(24.0))
+                .items_center()
+                .gap(sp(12.0))
+                .when(cfg.show_latency, |d| d.child(figure("Latency", "12.3", bright())))
+                .when(cfg.show_spike, |d| d.child(figure("Spike", "18.0", th().red)))
+                .into_any_element(),
+        );
         if cfg.show_verdict {
             el.push(
                 preview_pill(footer_cy, verdict, th().orange).into_any_element(),
@@ -507,7 +526,7 @@ pub(super) fn preview_panel(cfg: &Config) -> Div {
         .rounded(sp(PANEL_RADIUS))
         .bg(rgb(th().panel).opacity(opacity))
         .shadow_lg()
-        .text_color(rgb(th().fg))
+        .text_color(rgb(bright()))
         .font_family("Maple Mono NF")
         .children(el)
 }
@@ -555,10 +574,10 @@ pub(super) fn widget_shell(cfg: &Config, (w, h): (f32, f32), title: &'static str
         .rounded(sp(PANEL_RADIUS))
         .bg(rgb(th().panel).opacity(opacity))
         .shadow_lg()
-        .text_color(rgb(th().fg))
+        .text_color(rgb(bright()))
         .font_family("Maple Mono NF")
-        .when(!title.is_empty(), |d| d.child(abs_text(14.0, 24.0, title, 15.0, FontWeight::SEMIBOLD, rgb(th().fg), 24.0)))
-        .when_some(right, |d, (s, c)| d.child(abs_right(14.0, 24.0, s, 12.0, medium, rgb(c), 20.0)))
+        .when(!title.is_empty(), |d| d.child(abs_text(14.0, 24.0, title, 15.0, FontWeight::SEMIBOLD, rgb(bright()), 24.0)))
+        .when_some(right, |d, (s, c)| d.child(abs_right(14.0, 24.0, s, 14.0, medium, rgb(c), 20.0)))
         .children(el)
 }
 
@@ -588,40 +607,41 @@ pub(super) fn preview_pacing(cfg: &Config) -> Div {
     let s = |t: &str, size: f32, c: u32| (t.to_string(), size, c);
     let mut el: Vec<gpui::AnyElement> = Vec::new();
     // The average and how long it covers, the lows beside it, then the row of figures.
-    el.push(text_run(14.0, 68.0, 8.0, vec![s("141.8", 26.0, th().fg)]));
-    el.push(abs_text(100.0, 72.0, "avg fps", 12.0, medium, rgb(th().dim), 20.0).into_any_element());
-    el.push(abs_text(14.0, 93.0, "last 47 seconds", 12.0, medium, rgb(th().comment), 20.0).into_any_element());
+    el.push(text_run(14.0, 68.0, 8.0, vec![s("141.8", 26.0, bright())]));
+    el.push(abs_text(100.0, 72.0, "avg fps", 14.0, medium, rgb(soft()), 20.0).into_any_element());
+    el.push(abs_text(14.0, 93.0, "last 47 seconds", 14.0, medium, rgb(soft()), 20.0).into_any_element());
     for (label, value, ratio, cy) in [("1% low", "128.4", 0.905f32, 66.0f32), ("0.1% low", "97.1", 0.685, 92.0)] {
-        el.push(abs_text(204.0, cy, label, 12.0, medium, rgb(th().dim), 20.0).into_any_element());
-        el.push(slim_bar(274.0, cy, w - 14.0 - 64.0 - 274.0, 5.0, ratio, th().blue).into_any_element());
-        el.push(abs_right(14.0, cy, value, 15.0, FontWeight::SEMIBOLD, rgb(th().fg), 20.0).into_any_element());
+        el.push(abs_text(204.0, cy, label, 14.0, medium, rgb(soft()), 20.0).into_any_element());
+        el.push(slim_bar(282.0, cy, w - 14.0 - 64.0 - 282.0, 5.0, ratio, th().blue).into_any_element());
+        el.push(abs_right(14.0, cy, value, 15.0, FontWeight::SEMIBOLD, rgb(bright()), 20.0).into_any_element());
     }
     let stats = [("Frame time", "7.05", "ms"), ("Latency", "13.5", "ms"), ("Stutter", "0.2", "%"), ("Anim error", "0.3", "ms"), ("Dropped", "0", "/s")];
     for (i, (name, value, unit)) in stats.into_iter().enumerate() {
         let x = 14.0 + i as f32 * (w - 28.0) / 5.0;
-        el.push(abs_text(x, 124.0, name, 12.0, medium, rgb(th().dim), 20.0).into_any_element());
-        el.push(text_run(x, 144.0, 4.0, vec![s(value, 15.0, th().fg), s(unit, 12.0, th().comment)]));
+        el.push(abs_text(x, 124.0, name, 14.0, medium, rgb(soft()), 20.0).into_any_element());
+        el.push(text_run(x, 144.0, 4.0, vec![s(value, 15.0, bright()), s(unit, 14.0, soft())]));
     }
-    // The last 2 seconds against twice the target, filling their box, with
-    // the scale at round times inside it.
+    // The last 2 seconds on a scale of at least twice the target, filling
+    // their box, with round times inside it.
     let panel = (14.0, 168.0, w - 14.0 - 88.0 - 8.0 - 14.0, 114.0); // left, top, width, height
     el.push(abs_box(panel.0, panel.1, panel.2, panel.3, 10.0, rgb(th().section).opacity(0.6 * cfg.opacity)).into_any_element());
-    for v in [3.0f32, 6.0, 9.0, 12.0] {
-        let cy = panel.1 + panel.3 * (1.0 - v / (2.0 * 6.944));
+    let top = 16.5;
+    for v in [3.0f32, 6.0, 9.0, 12.0, 15.0] {
+        let cy = panel.1 + panel.3 * (1.0 - v / top);
         el.push(abs_box(panel.0 + 60.0, cy, panel.2 - 60.0, 1.0, 0.0, rgb(th().divider).opacity(0.6)).into_any_element());
-        el.push(abs_text(panel.0 + 12.0, cy, format!("{v:.0} ms"), 12.0, medium, rgb(th().dim), 18.0).into_any_element());
+        el.push(abs_text(panel.0 + 12.0, cy, format!("{v:.0} ms"), 13.0, medium, rgb(soft()), 18.0).into_any_element());
     }
     let mut frames = vec![7.05f32; 120];
     frames[40] = 7.3;
     frames[92] = 6.8;
-    el.push(lines_canvas(panel.0, panel.1, panel.2, panel.3, vec![(frames, th().blue, 0.5)], 2.0 * 6.944, 10.0, true));
+    el.push(lines_canvas(panel.0, panel.1, panel.2, panel.3, vec![(frames, th().blue, 0.5)], top, 10.0, true));
     for (i, (label, load, hex)) in [("GPU", 41.0f32, th().teal), ("CPU", 16.0, th().orange)].into_iter().enumerate() {
         let cx = panel.0 + panel.2 + 8.0 + 22.0 + i as f32 * 44.0;
         let (top_y, bar_h) = (panel.1 + 24.0, panel.3 - 48.0);
         el.push(abs_box(cx - 4.0, top_y, 8.0, bar_h, 4.0, rgb(th().divider).opacity(0.7)).into_any_element());
         let fill = bar_h * load / 100.0;
         el.push(abs_box(cx - 4.0, top_y + bar_h - fill, 8.0, fill, 4.0, rgb(hex)).into_any_element());
-        for (text, cy, size, c) in [(format!("{load:.0}%"), panel.1 + 9.0, 13.0, th().fg), (label.to_string(), panel.1 + panel.3 - 9.0, 12.0, th().dim)] {
+        for (text, cy, size, c) in [(format!("{load:.0}%"), panel.1 + 9.0, 14.0, bright()), (label.to_string(), panel.1 + panel.3 - 9.0, 14.0, soft())] {
             el.push(
                 div()
                     .absolute()
@@ -640,8 +660,8 @@ pub(super) fn preview_pacing(cfg: &Config) -> Div {
             );
         }
     }
-    el.push(text_run(14.0, 304.0, 6.0, vec![s("Variation", 12.0, th().dim), s("0.2", 13.0, th().fg), s("ms", 12.0, th().comment), s("± 0.0 frames", 12.0, th().comment)]));
-    el.push(text_run_right(14.0, 304.0, vec![s("Last 2 seconds", 12.0, th().dim), s("141.8", 13.0, th().fg), s("fps", 12.0, th().comment)]));
+    el.push(text_run(14.0, 304.0, 6.0, vec![s("Variation", 14.0, soft()), s("0.2", 14.0, bright()), s("ms", 14.0, soft()), s("± 0.0 frames", 14.0, soft())]));
+    el.push(text_run_right(14.0, 304.0, vec![s("Last 2 seconds", 14.0, soft()), s("141.8", 14.0, bright()), s("fps", 14.0, soft())]));
     // Title row: the API, how frames reach the screen and the present latency, spaced apart.
     el.push(
         h_flex()
@@ -651,9 +671,9 @@ pub(super) fn preview_pacing(cfg: &Config) -> Div {
             .h(sp(24.0))
             .items_center()
             .gap(sp(16.0))
-            .text_size(sp(12.0))
+            .text_size(sp(14.0))
             .font_weight(medium)
-            .text_color(rgb(th().dim))
+            .text_color(rgb(soft()))
             .children(["Direct3D 12", "Independent flip (VRR)"])
             .into_any_element(),
     );
@@ -667,9 +687,9 @@ pub(super) fn preview_part(name: &'static str, fps: &'static str, color: u32) ->
         .items_center()
         .font_weight(FontWeight::MEDIUM)
         .child(div().size(sp(8.0)).rounded(sp(2.5)).bg(rgb(color)))
-        .child(div().ml(sp(8.0)).text_size(sp(13.0)).text_color(rgb(th().dim)).child(name))
+        .child(div().ml(sp(8.0)).text_size(sp(14.0)).text_color(rgb(soft())).child(name))
         .child(div().ml(sp(10.0)).text_size(sp(15.0)).font_weight(FontWeight::SEMIBOLD).child(fps))
-        .child(div().ml(sp(4.0)).mt(sp(1.0)).text_size(sp(12.0)).text_color(rgb(th().comment)).child("fps"))
+        .child(div().ml(sp(4.0)).mt(sp(1.0)).text_size(sp(14.0)).text_color(rgb(soft())).child("fps"))
 }
 
 /// The latency widget as drawn in game (see `draw_latency` in src/main.rs), with sample data.
@@ -688,10 +708,10 @@ pub(super) fn preview_latency(cfg: &Config) -> Div {
             .into_any_element(),
     );
     let plot = (14.0, 46.0, w - 14.0, 238.0); // left, top, right, bottom
-    let (pw, ph, top) = (plot.2 - plot.0, plot.3 - plot.1, 2.8);
+    let (pw, ph, top) = (plot.2 - plot.0, plot.3 - plot.1, 3.25);
     el.push(abs_box(plot.0, plot.1, pw, ph, 10.0, rgb(th().section).opacity(0.6 * cfg.opacity)).into_any_element());
     let y = |v: f32| plot.3 - v / top * ph;
-    for v in [0.5f32, 1.0, 1.5, 2.0, 2.5] {
+    for v in [0.5f32, 1.0, 1.5, 2.0, 2.5, 3.0] {
         el.push(abs_box(plot.0 + 60.0, y(v), pw - 60.0, 1.0, 0.0, rgb(th().divider).opacity(0.6)).into_any_element());
     }
     // Where the time goes: to the screen, the CPU and the GPU, in their colours from the figures.
@@ -701,8 +721,8 @@ pub(super) fn preview_latency(cfg: &Config) -> Div {
         (wave(188, 1.86, 0.08, 4.0), th().teal, 0.3),
     ];
     el.push(lines_canvas(plot.0, plot.1, pw, ph, series, top, 10.0, true));
-    for v in [0.5f32, 1.0, 1.5, 2.0, 2.5] {
-        el.push(abs_text(plot.0 + 12.0, y(v), format!("{v:.1} ms"), 12.0, medium, rgb(th().dim), 18.0).into_any_element());
+    for v in [0.5f32, 1.0, 1.5, 2.0, 2.5, 3.0] {
+        el.push(abs_text(plot.0 + 12.0, y(v), format!("{v:.1} ms"), 13.0, medium, rgb(soft()), 18.0).into_any_element());
     }
     // The verdict on the right of the header row.
     el.push(
@@ -719,24 +739,27 @@ pub(super) fn preview_latency(cfg: &Config) -> Div {
         ("GPU busy", th().teal, "1.86"),
         ("CPU busy", th().orange, "0.60"),
         ("GPU latency", crate::theme::mix(th().teal, th().blue, 0.5), "0.62"),
-        ("Total latency", th().fg, "1.91"),
+        ("Total latency", bright(), "1.91"),
         ("PC latency", th().comment, "24.70"),
     ];
     for (i, (name, color, v)) in cells.into_iter().enumerate() {
         let (x0, cy) = (14.0 + (i % 3) as f32 * (cw + gutter), 268.0 + (i / 3) as f32 * 24.0);
         el.push(swatch(x0, cy, color).into_any_element());
-        el.push(abs_text(x0 + 16.0, cy, name, 13.0, medium, rgb(th().dim), 20.0).into_any_element());
-        el.push(text_run_right(w - (x0 + cw), cy, vec![(v.to_string(), 13.0, th().fg), ("ms".to_string(), 12.0, th().comment)]));
+        el.push(abs_text(x0 + 16.0, cy, name, 14.0, medium, rgb(soft()), 20.0).into_any_element());
+        el.push(text_run_right(w - (x0 + cw), cy, vec![(v.to_string(), 14.0, bright()), ("ms".to_string(), 14.0, soft())]));
     }
-    // The latency's parts as plain segments, as in game.
+    // The latency's parts as one bar, as in game: its ends round, no gaps.
     let parts = [("Simulation", th().blue, 0.25f32), ("Render submit", th().yellow, 0.24), ("Present", th().green, 0.11), ("To screen", th().magenta, 1.39)];
     let sum: f32 = parts.iter().map(|p| p.2).sum();
-    let room = w - 28.0 - 3.0 * (parts.len() as f32 - 1.0);
+    let last = parts.len() - 1;
     let mut bx = 14.0;
-    for (_, color, v) in parts {
-        let bw = v / sum * room;
-        el.push(abs_box(bx, 340.0, bw, 8.0, 4.0, rgb(color)).into_any_element());
-        bx += bw + 3.0;
+    for (i, (_, color, v)) in parts.into_iter().enumerate() {
+        let bw = v / sum * (w - 28.0);
+        let segment = abs_box(bx, 340.0, bw, 8.0, 0.0, rgb(color))
+            .when(i == 0, |d| d.rounded_l(sp(4.0)))
+            .when(i == last, |d| d.rounded_r(sp(4.0)));
+        el.push(segment.into_any_element());
+        bx += bw;
     }
     widget_shell(cfg, (w, h), "", None, el)
 }
@@ -754,62 +777,4 @@ pub(super) fn text_run_right(right: f32, cy: f32, pieces: Vec<(String, f32, u32)
             div().text_size(sp(size)).font_weight(FontWeight::MEDIUM).text_color(rgb(c)).child(s)
         }))
         .into_any_element()
-}
-
-/// The Bar style as drawn in game (see `draw_bar` in src/main.rs), with sample data.
-/// `notch`: None for the floating Bar, else whether the notch is on the bottom edge.
-pub(super) fn preview_bar(cfg: &Config, notch: Option<bool>) -> Div {
-    let opacity = cfg.opacity.clamp(OPACITY_RANGE.0, OPACITY_RANGE.1);
-    // A label|value chip as the Bar draws it (`BarKind::Split` in src/main.rs): the label on a
-    // tinted half, the value on a quieter one; `strength` deepens both (a limit).
-    let chip = |label: &'static str, value: &'static str, c: u32, vc: u32, strength: f32| {
-        let half = |t: &'static str, color: u32, size: f32, a: f32| {
-            div().h_full().flex().items_center().px(sp(6.0)).text_size(sp(size)).font_weight(FontWeight::MEDIUM).text_color(rgb(color)).bg(rgb(c).opacity(a)).child(t)
-        };
-        h_flex()
-            .flex_none()
-            .h(sp(22.0))
-            .rounded(sp(4.0))
-            .overflow_hidden()
-            .whitespace_nowrap()
-            // A limit fills the value half to the label half's tint: one block, nothing else changes.
-            .child(half(label, c, 14.0, 0.32))
-            .child({
-                // The unit a step quieter than its number, a little apart (as `split_unit` in main.rs).
-                let (n, u, gap) = match value.strip_suffix('%') {
-                    Some(n) => (n, "%", 1.0),
-                    None => value.rsplit_once(' ').map_or((value, "", 0.0), |(n, u)| (n, u, 3.0)),
-                };
-                half(n, vc, 14.0, 0.16 + 0.16 * strength).child(div().ml(sp(gap)).text_color(rgb(vc).opacity(0.75)).child(u))
-            })
-            .into_any_element()
-    };
-    let badge = |t: &'static str, c: u32| {
-        div().flex_none().h(sp(22.0)).flex().items_center().px(sp(6.0)).rounded(sp(4.0)).text_size(sp(14.0)).font_weight(FontWeight::MEDIUM).text_color(rgb(c)).bg(rgb(c).opacity(0.22)).child(t).into_any_element()
-    };
-    let limit = if cfg.show_verdict { 1.0 } else { 0.0 };
-    let mut row = h_flex().h(sp(BAR_HEIGHT)).px(sp(BAR_PAD)).gap(sp(BAR_SEP)).items_center();
-    for group in cfg.bar_groups() {
-        row = match group {
-            BarGroup::Api => row.child(badge("DX12", th().blue)),
-            BarGroup::FrameGen => row.child(chip("DLSS", "142", th().green, th().fg, 0.0)),
-            BarGroup::Fps => row.child(chip("FPS", "71", th().green, th().fg, 0.0)),
-            BarGroup::Frame => row.child(chip("FT", "7.0 ms", th().yellow, th().fg, 0.0)),
-            BarGroup::Lows => row.child(chip("LOW", "98 / 61", th().yellow, th().fg, 0.0)),
-            BarGroup::Gpu => row.child(chip("GPU", "87%", th().teal, th().fg, 0.0)),
-            BarGroup::Cpu => row.child(chip("CPU", "64%", th().orange, th().fg, limit)),
-            BarGroup::Vram => row.child(chip("VRAM", if cfg.bar_vram_system { "7.9 GB" } else { "4.1 GB" }, th().blue, th().fg, 0.0)),
-            BarGroup::Ram => row.child(chip("RAM", if cfg.bar_ram_system { "14.2 GB" } else { "9.8 GB" }, th().magenta, th().fg, 0.0)),
-            BarGroup::Latency => row.child(chip("LAT", "12 ms", th().accent, th().fg, 0.0)),
-        };
-    }
-    // A notch is stuck to its edge: only the other two corners are round.
-    let row = match notch {
-        Some(false) => row.rounded_b(sp(BAR_RADIUS)).pb(sp(2.0)),
-        Some(true) => row.rounded_t(sp(BAR_RADIUS)).pt(sp(2.0)),
-        None => row.rounded(sp(BAR_RADIUS)),
-    };
-    row.bg(rgb(th().panel).opacity(opacity))
-        .shadow_lg()
-        .font_family("Maple Mono NF")
 }

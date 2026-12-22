@@ -132,7 +132,7 @@ impl Settings {
         let themes = crate::theme::list();
         let (scrolled, room) = (-self.theme_scroll.offset().y.as_f32(), self.theme_scroll.max_offset().y.as_f32());
         let (fade_top, fade_bottom) = (scrolled > 1.0, room - scrolled > 1.0);
-        // Darker than the window behind it, so the dialog reads as sunk in front of the dimmed page.
+        // The dialog's own background.
         let panel_bg = th().bg_deep;
         let fade = |angle: f32| {
             div().absolute().left_0().right_0().h(px(18.0)).bg(gpui::linear_gradient(
@@ -167,68 +167,19 @@ impl Settings {
             .when(fade_top, |d| d.child(fade(180.0).top_0()))
             .when(fade_bottom, |d| d.child(fade(0.0).bottom_0()))
             .child(scrollbar_overlay("theme-scrollbar", &self.theme_scroll));
-        let close = self.x_button("theme-close", 28.0, 16.0, rgb(th().line), cx, |this, cx| this.close_themes(cx));
-        let panel = v_flex()
-            .id("theme-modal")
-            .debug_selector(|| "theme-modal".to_string())
-            .occlude()
-            .w_full()
-            .max_w(px(max_w))
-            .max_h(px(max_h))
-            .p(px(MODAL_PAD))
-            .gap(px(MODAL_HEAD_GAP))
-            .rounded(px(RADIUS + 2.0))
-            .bg(rgb(panel_bg))
-            .shadow_lg()
-            .child(
-                h_flex()
-                    .flex_none()
-                    .h(px(MODAL_HEAD_H))
-                    .gap(px(10.0))
-                    .items_center()
-                    .child(chip("palette", th().blue))
-                    .child(div().flex_1().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(th().text)).child("Theme"))
-                    .child(close),
-            )
-            .child(grid);
-        let theme_anim = self.theme_anim;
-        let closing = self.theme_closing;
-        div()
-            .absolute()
-            .top(px(TITLEBAR_H))
-            .left_0()
-            .right_0()
-            .bottom_0()
-            // The dimmed window behind; a click on it closes the picker.
-            .child(
-                div()
-                    .id("theme-backdrop")
-                    .occlude()
-                    .absolute()
-                    .inset_0()
-                    .bg(rgb(0x000000).opacity(0.62))
-                    .on_click(cx.listener(|this: &mut Settings, _: &ClickEvent, _, cx| this.close_themes(cx)))
-                    .with_animation(("theme-backdrop-in", theme_anim), Animation::new(if closing { MODAL_OUT } else { Duration::from_millis(220) }), move |d, t| {
-                        d.opacity(if closing { 1.0 - t } else { t })
-                    }),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .p(px(MODAL_MARGIN))
-                    .flex()
-                    .justify_center()
-                    .items_center()
-                    .child(panel)
-                    .with_animation(
-                        ("theme-modal-in", theme_anim),
-                        Animation::new(if closing { MODAL_OUT } else { Duration::from_millis(220) }).with_easing(ease_out_quint()),
-                        move |d, t| {
-                            let k = if closing { 1.0 - t } else { t };
-                            d.opacity(k).mt(px((1.0 - k) * 12.0))
-                        },
-                    ),
-            )
+        self.dialog(
+            Dialog {
+                id: "theme-modal",
+                close_id: "theme-close",
+                symbol: "palette",
+                title: "Theme",
+                size: (max_w, max_h),
+                anim: self.theme_anim,
+                closing: self.theme_closing,
+                close: |this, cx| this.close_themes(cx),
+            },
+            grid,
+            cx,
+        )
     }
 }

@@ -3,6 +3,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 use crate::overlay::bar::BarState;
+use crate::overlay::widget::fit_scale;
 use kasumi::collector_loop::{Frames, Source};
 
 /// The fields of one collector record (see `kasumi::collector_loop`).
@@ -27,8 +28,10 @@ pub struct History {
     pub gpu: VecDeque<f32>,
     pub cpu: VecDeque<f32>,
     last_push: Option<Instant>,
-    graph_top: f32,
-    graph_top_at: Option<Instant>,
+    /// The scales of the stats, the pacing and the latency graph.
+    pub graph_scale: Scale,
+    pub pacing_scale: Scale,
+    pub lat_scale: Scale,
     /// What the Bar's fades and widths have reached.
     pub bar: BarState,
     /// (end time in 100 ns system-clock units, frame time ms), oldest first.
@@ -43,32 +46,35 @@ pub struct History {
     pub lat_end: f64,
     /// How far the latency series trail the clock, eased: a frame's figures are complete only once it is shown.
     pub lat_lag: f64,
-    /// The last minute's frame times (end time in 100 ns units, ms), for the lows, the average and the
-    /// hitches.
-    window: VecDeque<(i64, f32)>,
-    /// What the window's times are: from present to present, or from screen to screen.
-    window_source: Source,
-    /// The game is in the background: the window waits for it as it is.
+    /// The last minute without frame generation (present to present) and with it (screen to screen), for the lows,
+    /// the average and the hitches. Their frame times can't be mixed, and games switch it off for menus: each
+    /// waits while the other is in use.
+    windows: [Window; 2],
+    /// Which one the frames go to now and since when, and which one the figures are from.
+    kind: usize,
+    kind_from: i64,
+    shown: usize,
+    /// The game is in the background: the windows wait for it as they are.
     paused: bool,
     /// The newest present-to-present times, for the pacing widget's graph and variation.
     pub pframes: VecDeque<(i64, f32)>,
     /// Where frame time goes, one point per frame over the last second, for the latency widget: (time,
     /// ms) of simulation, render submit, scanout, CPU busy and GPU busy (see `LAT_*`).
     pub lat: [VecDeque<(i64, f32)>; 5],
-    /// The latency graph's scale, eased, and when it was last eased.
-    pub spans_top: f32,
-    pub spans_top_at: Option<Instant>,
     /// Hitches seen in the last minute: (frame end, frame time ms), oldest first, for the Bar.
-    hitches: VecDeque<(i64, f32)>,
-    /// End time of the newest frame already checked for a hitch.
-    hitch_seen: i64,
-    /// The window's figures for the frames and cutoffs they were last worked out for.
-    lows_cache: std::cell::Cell<Option<(usize, i64, [f32; 2], RingStats)>>,
+    hitches: VecDeque<Hitch>,
+    /// Frames on screen for each real one: 1 without frame generation.
+    pub ratio: f32,
 }
 
 /// The time the lows and the average cover. A fixed number of frames (Special K's 1000) is 17 seconds at 60
 /// fps and only 3 at 360, so the same stutter weighed differently from game to game.
 pub const LOWS_SPAN: i64 = 60 * 10_000_000;
+
+/// When frame generation goes on or off, the figures change over once there are this many seconds of the new
+/// frames, and it has lasted a few.
+const CHANGE_OVER: f64 = 10.0;
+const CHANGE_AFTER: f64 = 3.0;
 
 /// A low is shown once it is the mean of at least this many frames: of one frame alone, it is only the
 /// slowest frame. The 0.1% low then needs 1500 frames, 25 seconds at 60 fps.
@@ -76,6 +82,20 @@ pub const LOW_MIN_FRAMES: usize = 2;
 
 /// A frame this many times the average is a stutter (CapFrameX's default).
 pub const STUTTER_FACTOR: f64 = 2.5;
+
+/// How long a frame may take before it is `factor` times the usual, where `typical` is the usual time and `ratio`
+/// the frames on screen for each real one. A real frame that comes late holds up a single one of the short times
+/// between generated frames, which then looks far worse than the delay is: what counts is the delay against the time
+/// of a real frame.
+pub fn late(typical: f32, ratio: f32, factor: f32) -> f32 {
+    typical * (1.0 + (factor - 1.0) * ratio.max(1.0))
+}
+
+/// A frame that took over twice the usual time.
+pub struct Hitch {
+    end: i64,
+    ms: f32,
+}
 
 /// The two lows: the mean of the slowest 1% and 0.1% of the frames, as Special K works them out.
 pub const LOW_CUTOFFS: [f32; 2] = [1.0, 0.1];
@@ -163,15 +183,9 @@ pub fn now_ticks() -> i64 {
 }
 
 impl History {
-    /// The window's figures for the given cutoffs (percent of frames).
+    /// The last minute's figures for the given cutoffs (percent of frames).
     pub fn lows(&self, pct: [f32; 2]) -> RingStats {
-        let key = (self.window.len(), self.window.back().map_or(0, |f| f.0));
-        if let Some((n, t, p, stats)) = self.lows_cache.get() && (n, t) == key && p == pct {
-            return stats;
-        }
-        let stats = ring_stats(&self.window, pct);
-        self.lows_cache.set(Some((key.0, key.1, pct, stats)));
-        stats
+        self.windows[self.shown].figures(pct)
     }
 
     /// Takes in a new record: frame timeline, data lag, and (every 100 ms) the usage samples.
@@ -181,33 +195,38 @@ impl History {
         if game != self.game || rec.s("status").is_some() || frames.reset {
             self.game = game.to_string();
             self.frames.clear();
-            self.graph_top = 0.0;
+            (self.graph_scale, self.pacing_scale, self.lat_scale) = Default::default();
             self.view_end = 0.0;
             self.pacing_end = 0.0;
             self.lat_end = 0.0;
-            self.window.clear();
+            self.windows = Default::default();
+            (self.kind, self.kind_from, self.shown) = (0, 0, 0);
             self.paused = false;
             self.pframes.clear();
             self.lat.iter_mut().for_each(VecDeque::clear);
-            self.spans_top = 0.0;
             // A hitch of the last game must not flash red on the next one.
             self.hitches.clear();
-            self.hitch_seen = 0;
             self.bar.clear_warnings();
         }
-        if let Some(&(end, ms)) = frames.fp.first() {
-            if frames.source == Source::Away {
-                self.paused = true;
-            } else if std::mem::take(&mut self.paused) {
-                self.close_gap(end - (ms as f64 * TICKS_PER_MS) as i64);
-            }
-        }
-        // Lows of the two kinds of times can't be mixed: start over when frame generation goes on or off.
         let steady = matches!(frames.source, Source::Present | Source::Screen);
-        if steady && frames.source != self.window_source && !frames.fp.is_empty() {
-            self.window_source = frames.source;
-            self.window.clear();
-            self.hitch_seen = 0;
+        self.ratio = rec.f("ratio").unwrap_or(1.0);
+        if frames.source == Source::Away && !frames.fp.is_empty() {
+            self.paused = true;
+        } else if let Some(&(end, ms)) = frames.fp.first() {
+            let start = end - (ms as f64 * TICKS_PER_MS) as i64;
+            let kind = if steady { (frames.source == Source::Screen) as usize } else { self.kind };
+            let changed = kind != self.kind;
+            if changed {
+                // It took a moment to notice: the last frames were of the new kind already.
+                let old = &mut self.windows[self.kind].frames;
+                while old.back().is_some_and(|f| frames.since.is_some_and(|since| f.0 > since)) {
+                    old.pop_back();
+                }
+                (self.kind, self.kind_from) = (kind, start);
+            }
+            if std::mem::take(&mut self.paused) || changed {
+                self.windows[kind].resume(start);
+            }
         }
         // The frame graph plots present-to-present times, as Special K and RTSS do: when frames reach the
         // screen also carries the scanout's own jitter, so a steady game drew a wobbling line. The
@@ -233,7 +252,7 @@ impl History {
             if t > newest_known {
                 self.pframes.push_back((t, ms));
                 if steady {
-                    self.window.push_back((t, ms));
+                    self.windows[self.kind].frames.push_back((t, ms));
                 }
             }
         }
@@ -242,8 +261,14 @@ impl History {
         }
         // By the newest frame of any kind, so old figures don't stay while the times are unsteady.
         let newest = self.pframes.back().map_or(0, |f| f.0);
-        while !self.paused && self.window.front().is_some_and(|f| f.0 < newest - LOWS_SPAN) {
-            self.window.pop_front();
+        let window = &mut self.windows[self.kind].frames;
+        while !self.paused && window.front().is_some_and(|f| f.0 < newest - LOWS_SPAN) {
+            window.pop_front();
+        }
+        // The figures change over once the new kind has enough of its own: a short menu leaves them as they are.
+        let need = self.windows[self.shown].secs().min(CHANGE_OVER);
+        if self.windows[self.kind].secs() >= need && (newest - self.kind_from) as f64 / 1.0e7 >= need.min(CHANGE_AFTER) {
+            self.shown = self.kind;
         }
         let end = self.frames.back().map_or(now, |f| f.0.min(now)) as f64;
         while self.frames.front().is_some_and(|f| (f.0 as f64) < end - GRAPH_SPAN - MAX_LAG - 1.0e7) {
@@ -286,24 +311,75 @@ impl History {
         }
     }
 
-    /// Moves the window up to `start`, where the first frame after a pause began, so the time away neither ages
-    /// it nor counts in what it covers.
-    fn close_gap(&mut self, start: i64) {
-        let gap = self.window.back().map_or(0, |f| (start - f.0).max(0));
-        self.window.iter_mut().for_each(|f| f.0 += gap);
-        // The hitches in it were already counted.
-        self.hitch_seen += gap;
+}
+
+/// A minute of one kind of frame times.
+#[derive(Default)]
+struct Window {
+    /// (end time in 100 ns units, ms), oldest first.
+    frames: VecDeque<(i64, f32)>,
+    /// End time of the newest frame already checked for a hitch.
+    hitch_seen: i64,
+    /// The figures for the frames and cutoffs they were last worked out for.
+    cache: std::cell::Cell<Option<(usize, i64, [f32; 2], RingStats)>>,
+}
+
+impl Window {
+    fn figures(&self, pct: [f32; 2]) -> RingStats {
+        let key = (self.frames.len(), self.frames.back().map_or(0, |f| f.0));
+        if let Some((n, t, p, stats)) = self.cache.get() && (n, t) == key && p == pct {
+            return stats;
+        }
+        let stats = ring_stats(&self.frames, pct);
+        self.cache.set(Some((key.0, key.1, pct, stats)));
+        stats
     }
 
-    /// Eases the frame graph's scale toward `target` (about half a second at 60 redraws a second).
-    pub fn ease_top(&mut self, target: f32) -> f32 {
-        let rate = 0.03;
+    /// How long its frames cover.
+    fn secs(&self) -> f64 {
+        self.frames.back().zip(self.frames.front()).map_or(0.0, |(b, f)| (b.0 - f.0) as f64 / 1.0e7)
+    }
+
+    /// Moves it up to `start`, where the first frame after a pause began, so the time away neither ages it nor
+    /// counts in what it covers.
+    fn resume(&mut self, start: i64) {
+        let Some(last) = self.frames.back().map(|f| f.0) else { return };
+        let gap = (start - last).max(0);
+        self.frames.iter_mut().for_each(|f| f.0 += gap);
+        // The hitches in it were already counted.
+        self.hitch_seen = self.hitch_seen.min(last) + gap;
+    }
+}
+
+/// The top of a graph's scale (ms), eased toward what its frames need: up fast, so a spike is whole soon after it
+/// comes in, and back down slowly.
+#[derive(Default)]
+pub struct Scale {
+    top: f32,
+    target: f32,
+    at: Option<Instant>,
+}
+
+impl Scale {
+    pub fn ease(&mut self, target: f32) -> f32 {
         let now = Instant::now();
-        let dt = self.graph_top_at.map_or(0.0, |t| now.duration_since(t).as_secs_f32());
-        self.graph_top_at = Some(now);
-        let k = ease_rate(rate, dt);
-        self.graph_top = if self.graph_top <= 0.0 { target } else { self.graph_top + (target - self.graph_top) * k };
-        self.graph_top
+        let dt = self.at.map_or(0.0, |t| now.duration_since(t).as_secs_f32());
+        self.at = Some(now);
+        self.target = target;
+        let k = ease_rate(if target > self.top { 0.25 } else { 0.05 }, dt);
+        self.top = if self.top <= 0.0 { target } else { self.top + (target - self.top) * k };
+        self.top
+    }
+
+    /// The same for a graph `height` px tall with round times beside it (see `fit_scale`).
+    pub fn fit(&mut self, need: f32, height: f32) -> f32 {
+        self.ease(self.next(need, height))
+    }
+
+    /// Goes down only once there is room to spare, so the times do not flip back and forth.
+    fn next(&self, need: f32, height: f32) -> f32 {
+        let fitted = fit_scale(need, height);
+        if fitted < self.target && fit_scale(need * 1.15, height) >= self.target { self.target } else { fitted }
     }
 }
 
@@ -314,32 +390,33 @@ impl History {
     /// Records frames newer than the last check that took over twice the typical frame time, and
     /// forgets hitches older than a minute.
     pub fn note_hitches(&mut self) {
+        let window = &mut self.windows[self.kind];
         // Nothing new since the last look: the answer would be the same.
-        if self.window.back().is_none_or(|f| f.0 <= self.hitch_seen) {
-            return;
-        }
-        let recent: Vec<f32> = self.window.iter().rev().take(240).map(|f| f.1).collect();
+        let Some(newest) = window.frames.back().map(|f| f.0).filter(|t| *t > window.hitch_seen) else { return };
+        let recent: Vec<f32> = window.frames.iter().rev().take(240).map(|f| f.1).collect();
         if recent.len() < 30 {
             return;
         }
-        let median = typical_frame(&recent);
-        let seen = self.hitch_seen;
-        for &(t, ms) in self.window.iter().rev().take_while(|f| f.0 > seen).collect::<Vec<_>>().into_iter().rev() {
-            if ms > median * 2.0 {
-                self.hitches.push_back((t, ms));
-            }
-        }
-        self.hitch_seen = self.window.back().map_or(seen, |f| f.0);
-        let cut = self.hitch_seen - (60_000.0 * TICKS_PER_MS) as i64;
-        while self.hitches.front().is_some_and(|h| h.0 < cut) {
+        let typical = typical_frame(&recent);
+        let hitch = late(typical, self.ratio, 2.0);
+        let first = window.frames.partition_point(|f| f.0 <= window.hitch_seen);
+        self.hitches.extend(window.frames.range(first..).filter(|f| f.1 > hitch).map(|&(end, ms)| Hitch { end, ms }));
+        window.hitch_seen = newest;
+        let cut = newest - (60_000.0 * TICKS_PER_MS) as i64;
+        while self.hitches.front().is_some_and(|h| h.end < cut) {
             self.hitches.pop_front();
         }
     }
 
     /// The frame time of a hitch that happened in the last few seconds, if any.
     pub fn fresh_hitch(&self) -> Option<f32> {
+        self.hitches_within(HITCH_SHOW).next().map(|h| h.ms)
+    }
+
+    /// The hitches of the last `span` ticks, newest first.
+    fn hitches_within(&self, span: f64) -> impl Iterator<Item = &Hitch> {
         let now = now_ticks() as f64 - self.lag;
-        self.hitches.iter().rev().find(|h| now - (h.0 as f64) < HITCH_SHOW).map(|h| h.1)
+        self.hitches.iter().rev().take_while(move |h| now - (h.end as f64) < span)
     }
 }
 
@@ -413,16 +490,85 @@ mod tests {
         send(&mut hist, Source::Unsteady, 10, 50.0);
         assert_eq!(hist.lows(LOW_CUTOFFS).lows[0].map(f32::round), Some(200.0));
         assert_eq!(hist.pframes.back().unwrap().1, 50.0);
-        // Frame generation: a fresh start with the times on screen.
-        send(&mut hist, Source::Screen, 300, 4.0);
-        assert_eq!(hist.lows(LOW_CUTOFFS).avg_fps.map(f32::round), Some(250.0));
-        assert_eq!(hist.lows(LOW_CUTOFFS).lows[0].map(f32::round), Some(250.0));
-        assert_eq!(hist.lows(LOW_CUTOFFS).lows[1], None, "300 frames are too few for a 0.1% low");
         hist.note_hitches();
         assert_eq!(hist.fresh_hitch(), None);
-        send(&mut hist, Source::Screen, 1, 30.0);
+        send(&mut hist, Source::Present, 1, 30.0);
         hist.note_hitches();
         assert_eq!(hist.hitches.len(), 1);
+    }
+
+    #[test]
+    fn a_menu_without_frame_generation_leaves_the_figures_alone() {
+        let rec = Record::parse("name=game");
+        let mut hist = History::default();
+        let mut t = now_ticks() - 900 * 10_000_000;
+        // Records of 50 ms, as in the game. `late` of them pass before a switch is noticed.
+        let mut play = |hist: &mut History, on: bool, secs: f32, ms: f32, late: usize| {
+            let since = Some(t);
+            for i in 0..(secs * 20.0) as usize {
+                let source = if on != (i < late) { Source::Screen } else { Source::Present };
+                let fp = (0..(50.0 / ms) as usize).map(|_| { t += (ms as f64 * TICKS_PER_MS) as i64; (t, ms) }).collect();
+                hist.ingest(&rec, Frames { fp, source, since, ..Default::default() });
+            }
+        };
+        let figures = |hist: &History| { let r = hist.lows(LOW_CUTOFFS); (r.avg_fps.unwrap().round(), r.lows[0].unwrap().round(), r.span_secs.round()) };
+        // The game starts without it for a moment, then runs at 200 fps with it.
+        play(&mut hist, false, 0.5, 10.0, 0);
+        play(&mut hist, true, 50.0, 5.0, 0);
+        assert_eq!(figures(&hist), (200.0, 200.0, 50.0));
+        // Menus at 100 fps, noticed a moment late: nothing of them gets into the figures, and nothing is lost.
+        for _ in 0..4 {
+            let before = hist.lows(LOW_CUTOFFS);
+            play(&mut hist, false, 2.0, 10.0, 4);
+            assert_eq!(hist.lows(LOW_CUTOFFS), before);
+            play(&mut hist, true, 0.5, 5.0, 4);
+        }
+        assert_eq!(figures(&hist), (200.0, 200.0, 51.0));
+        // Off for good: its own figures, once there are ten seconds of them.
+        play(&mut hist, false, 30.0, 10.0, 4);
+        let (avg, low, secs) = figures(&hist);
+        assert_eq!((avg, low), (100.0, 100.0));
+        assert!((36.0..=39.0).contains(&secs), "{secs}");
+        // Back on: the old ones again, after a few seconds.
+        play(&mut hist, true, 2.0, 5.0, 4);
+        assert_eq!(figures(&hist).0, 100.0);
+        play(&mut hist, true, 2.0, 5.0, 0);
+        assert_eq!(figures(&hist), (200.0, 200.0, 55.0));
+        hist.note_hitches();
+        assert_eq!(hist.hitches.len(), 0);
+    }
+
+    #[test]
+    fn a_late_real_frame_is_no_spike_with_frame_generation() {
+        // The usual time, the slow one and the frames per real one: the hitch, if it is one.
+        let seen = |usual: f32, slow: f32, ratio: f32| {
+            let rec = Record::parse(&format!("name=game\u{1f}ratio={ratio}"));
+            let mut hist = History::default();
+            let mut t = now_ticks() - 3 * 10_000_000;
+            let source = if ratio > 1.05 { Source::Screen } else { Source::Present };
+            let fp = (0..200).map(|i| if i == 150 { slow } else { usual }).map(|ms| { t += (ms as f64 * TICKS_PER_MS) as i64; (t, ms) }).collect();
+            hist.ingest(&rec, Frames { fp, source, ..Default::default() });
+            hist.lag = 0.0;
+            hist.note_hitches();
+            hist.fresh_hitch()
+        };
+        // Measured in Silver Palace: a real frame of 20 instead of 12 ms, all of the delay in one 6 ms gap.
+        assert_eq!(seen(6.0, 14.0, 2.0), None);
+        assert_eq!(seen(6.0, 14.0, 1.0), Some(14.0), "without frame generation that is over twice the usual");
+        // The same delay with three generated frames for each real one.
+        assert_eq!(seen(3.0, 11.0, 4.0), None);
+        // A real frame that takes over twice its time.
+        assert_eq!(seen(6.0, 20.0, 2.0), Some(20.0));
+        assert_eq!(seen(16.7, 48.0, 1.0), Some(48.0));
+    }
+
+    #[test]
+    fn a_scale_does_not_flip_between_two_steps() {
+        let from = |target: f32, need: f32| Scale { target, ..Default::default() }.next(need, 114.0);
+        assert_eq!(from(16.5, 18.0), 22.0);
+        assert_eq!(from(22.0, 16.0), 22.0);
+        assert_eq!(from(22.0, 13.9), 16.5);
+        assert_eq!(from(110.0, 16.0), 16.5);
     }
 
     #[test]
@@ -454,7 +600,7 @@ mod tests {
         assert_eq!(span(&hist), 60.0);
         // Unsteady times in front of the player still let old figures go.
         send(&mut hist, Source::Unsteady, 70.0, 5.0);
-        assert_eq!(hist.window.len(), 0);
+        assert_eq!(hist.windows[1].frames.len(), 0);
     }
 
     #[test]

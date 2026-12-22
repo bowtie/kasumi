@@ -9,7 +9,9 @@ mod controls;
 mod games;
 mod pages;
 mod preview;
+mod preview_bar;
 mod stage;
+mod styles;
 mod themes;
 mod updates;
 mod window;
@@ -29,12 +31,13 @@ use gpui_component::{
 use gpui_platform::application;
 use std::time::Duration;
 use crate::config::{
-    BAR_HEIGHT, BAR_PAD, BAR_RADIUS, BAR_SEP, BarGroup, Config, HotkeyAction, LATENCY_SIZE, OsdRate, PACING_SIZE, PANEL_RADIUS,
+    BarGroup, Config, HotkeyAction, LATENCY_SIZE, PACING_SIZE, PANEL_RADIUS,
     PANEL_WIDTH, PanelStyle,
 };
 use controls::*;
 use pages::*;
 use preview::*;
+use preview_bar::*;
 use stage::*;
 use themes::*;
 use updates::*;
@@ -147,6 +150,15 @@ impl Part {
         }
     }
 
+    /// The colour of its icon.
+    fn color(self) -> u32 {
+        match self {
+            Part::Panel => th().blue,
+            Part::Pacing => th().green,
+            Part::Latency => th().orange,
+        }
+    }
+
     fn shown(self, cfg: &Config) -> bool {
         match self {
             Part::Panel => cfg.show_panel,
@@ -200,16 +212,15 @@ struct Settings {
     card_anim: [usize; 3],
     /// Each widget card's options as last laid out: how far they slide.
     body_h: [std::rc::Rc<std::cell::Cell<f32>>; 3],
-    /// The style option the Card/Bar/Notch indicator slides from when the style changes.
-    style_slide_from: usize,
-    /// The readout-rate pill the indicator slides from when the rate changes.
-    rate_from: usize,
-    /// Which two-way switches have been flipped since the window opened (the look, VRAM, RAM, close,
-    /// launch): only those slide, so none plays its slide on opening.
-    switch_moved: [bool; 7],
+    /// Which two-way switches have been flipped since the window opened (transparency, launch, close,
+    /// updates): only those slide, so none plays its slide on opening.
+    switch_moved: [bool; 4],
     /// The settings page shown beside the sidebar.
     page: Page,
     drag: Option<Drag>,
+    /// Where each part is on its way to its spot, and the outline of where the dragged one lands.
+    glides: [Option<Glide>; 3],
+    landing_glide: Option<Glide>,
     /// The mock screen as last drawn, for turning pointer positions into spots.
     screen: ScreenRect,
     /// The last save error, shown until a save works again.
@@ -349,8 +360,6 @@ impl Settings {
             }
             cx.background_executor().timer(std::time::Duration::from_secs(24 * 3600)).await;
         });
-        let style_slide_from = style_option(&cfg);
-        let rate_from = rate_option(&cfg);
         Settings {
             cfg,
             path: Config::path(),
@@ -358,11 +367,11 @@ impl Settings {
             open: Some(Part::Panel),
             card_anim: [0; 3],
             body_h: Default::default(),
-            style_slide_from,
-            rate_from,
-            switch_moved: [false; 7],
+            switch_moved: [false; 4],
             page: Page::Widgets,
             drag: None,
+            glides: [None; 3],
+            landing_glide: None,
             screen: ScreenRect::default(),
             error: None,
             recording: None,
@@ -440,8 +449,6 @@ impl Settings {
         let compact = self.cfg.compact;
         self.cfg = Config::default();
         self.cfg.compact = compact;
-        self.style_slide_from = style_option(&self.cfg);
-        self.rate_from = rate_option(&self.cfg);
         crate::theme::set("");
         style_scrollbar(cx);
         self.save();
@@ -458,7 +465,8 @@ impl Settings {
         }
         if self.recording.is_none() && self.theme_open {
             let k = &ev.keystroke;
-            if !(k.modifiers.control || k.modifiers.alt || k.modifiers.platform) && self.theme_key(k.key.as_str(), cx) {
+            let plain = !(k.modifiers.control || k.modifiers.alt || k.modifiers.platform);
+            if plain && self.theme_key(k.key.as_str(), cx) {
                 cx.stop_propagation();
                 return;
             }
@@ -509,6 +517,9 @@ impl Render for Settings {
         self.theme_cols = if compact_view { 2 } else { 4 };
         self.fit_to_page(compact_view, viewport, window, cx);
         let stage = (!compact_view).then(|| self.stage_column(viewport, cx));
+        if self.glides.iter().chain([&self.landing_glide]).flatten().any(Glide::moving) {
+            window.request_animation_frame();
+        }
         let inspector = v_flex()
             // The same in both modes (the 1 px border is part of COMPACT_W), so the column never changes size.
             .w(px(INSPECTOR_W))
@@ -530,7 +541,7 @@ impl Render for Settings {
             .on_key_down(cx.listener(|this: &mut Settings, ev: &KeyDownEvent, _, cx| this.record_key(ev, cx)))
             .child(title_bar(h_flex().h_full().flex_none().children(self.update_button()).child(self.preview_toggle(compact_view, cx))))
             .child(h_flex().flex_1().min_h(px(0.0)).w_full().overflow_hidden().child(inspector).children(stage));
-        // The theme picker opens over everything but the title bar, centred: half the window wide
+        // The pickers open over everything but the title bar, centred: half the window wide
         // with the preview, the column's width without it.
         let modal_max_h = viewport.height.as_f32() - TITLEBAR_H - 2.0 * MODAL_MARGIN;
         let modal_max_w = (viewport.width.as_f32() / 2.0).max(COMPACT_W - 2.0 * MODAL_MARGIN);
@@ -743,6 +754,159 @@ mod tests {
         assert!(first_after.top() < first.top(), "the theme grid did not scroll");
         let offset = cx.read(|cx| settings.read(cx).theme_scroll.offset());
         assert!(offset.y < px(0.0), "the theme grid scroll position did not change: {offset:?}");
+    }
+
+    /// The bounds of a style's tile in the open picker.
+    fn tile(cx: &mut VisualTestContext, name: &str) -> gpui::Bounds<gpui::Pixels> {
+        cx.debug_bounds(Box::leak(name.to_string().into_boxed_str())).unwrap_or_else(|| panic!("no tile {name}"))
+    }
+
+    fn click(cx: &mut VisualTestContext, at: gpui::Bounds<gpui::Pixels>) {
+        cx.simulate_click(at.center(), gpui::Modifiers::none());
+        draw(cx);
+        cx.executor().advance_clock(Duration::from_millis(400));
+        draw(cx);
+    }
+
+    #[gpui::test]
+    fn the_shapes_can_be_picked_and_the_preview_is_as_big_as_the_stage_takes_it_to_be(cx: &mut TestAppContext) {
+        let _one_at_a_time = serial();
+        let (settings, cx) = open_settings(cx, (1280.0, 900.0), false, Page::Widgets, false);
+        let tiles = |cx: &mut VisualTestContext| ["shape-card", "shape-bar"].map(|name| tile(cx, name));
+        let first = tiles(cx);
+        assert!(first[0].right() <= first[1].left() && first[0].top() == first[1].top(), "{first:?}");
+        for (at, style) in [(first[1], PanelStyle::Bar), (first[0], PanelStyle::Card)] {
+            click(cx, at);
+            let (cfg, k) = settings.read_with(cx, |s, _| (s.cfg.clone(), s.screen.k));
+            assert_eq!(cfg.style, style);
+            assert_eq!(tiles(cx), first, "the tiles stay put");
+            let shown = cx.debug_bounds("preview-panel").expect("the preview").size;
+            let (w, h) = cfg.panel_size();
+            assert!((shown.height.as_f32() - h * k).abs() < 1.5 && (shown.width.as_f32() - w * k).abs() < 1.5, "{style:?}: {shown:?}, {w} x {h} at {k}");
+        }
+    }
+
+    /// Drags the stats panel from where it is, by the point `hold` of the way along it, to `to` (units on the mock
+    /// screen) and drops it there.
+    fn drag_panel(settings: &gpui::Entity<Settings>, cx: &mut VisualTestContext, hold: f32, to: (f32, f32)) -> Config {
+        let (from, to) = settings.read_with(cx, |s, _| {
+            let (sc, (w, h)) = (s.screen, s.cfg.panel_size());
+            let (x, y) = sc.origin(Part::Panel, &s.cfg);
+            // The stage is beside the settings column.
+            let at = |x: f32, y: f32| point(px(COMPACT_W + sc.left + x * sc.k), px(sc.top + y * sc.k));
+            (at(x + hold * w, y + h / 2.0), at(to.0, to.1))
+        });
+        cx.simulate_mouse_down(from, MouseButton::Left, gpui::Modifiers::none());
+        for i in 1..=8 {
+            cx.simulate_mouse_move(from + (to - from) * (i as f32 / 8.0), MouseButton::Left, gpui::Modifiers::none());
+            draw(cx);
+        }
+        cx.simulate_mouse_up(to, MouseButton::Left, gpui::Modifiers::none());
+        // The widgets glide by the real clock.
+        std::thread::sleep(Duration::from_millis(320));
+        draw(cx);
+        settings.read_with(cx, |s, _| s.cfg.clone())
+    }
+
+    #[gpui::test]
+    fn a_bar_dragged_to_an_edge_becomes_a_notch_and_comes_off_again(cx: &mut TestAppContext) {
+        let _one_at_a_time = serial();
+        let (settings, cx) = open_settings(cx, (1280.0, 900.0), false, Page::Widgets, false);
+        settings.update(cx, |s, cx| {
+            (s.cfg.style, s.cfg.bar_y) = (PanelStyle::Bar, 0.5);
+            cx.notify();
+        });
+        draw(cx);
+        let near = drag_panel(&settings, cx, 0.5, (800.0, 45.0));
+        assert_eq!((near.notched(), near.panel_spot()), (false, (0.5, 0.0)), "near the edge it is still a Bar");
+        let top = drag_panel(&settings, cx, 0.5, (800.0, 5.0));
+        assert_eq!((top.notched(), top.panel_spot()), (true, (0.5, 0.0)));
+        assert_eq!(top.bar_groups(), near.bar_groups());
+        // Along the edge, held at its side, to a corner of the bottom one.
+        let corner = drag_panel(&settings, cx, 0.9, (1590.0, 890.0));
+        assert_eq!((corner.notched(), corner.panel_spot()), (true, (1.0, 1.0)));
+        let shown = cx.debug_bounds("preview-panel").expect("the preview");
+        let sc = settings.read_with(cx, |s, _| s.screen);
+        assert!((shown.right().as_f32() - (COMPACT_W + sc.left + sc.w * sc.k)).abs() < 1.5 && (shown.bottom().as_f32() - (sc.top + sc.h * sc.k)).abs() < 1.5, "{shown:?} is not in the corner");
+        let off = drag_panel(&settings, cx, 0.5, (800.0, 450.0));
+        assert_eq!((off.notched(), off.panel_spot()), (false, (0.5, 0.5)));
+        assert_eq!((off.notch_x, off.notch_bottom), (1.0, true), "the Notch keeps its own spot");
+    }
+
+    #[gpui::test]
+    fn widgets_swap_places_or_make_room_when_one_is_dropped_on_them(cx: &mut TestAppContext) {
+        let _one_at_a_time = serial();
+        let (settings, cx) = open_settings(cx, (1280.0, 900.0), false, Page::Widgets, false);
+        settings.update(cx, |s, cx| {
+            (s.cfg.pacing.shown, s.cfg.latency.shown) = (true, true);
+            cx.notify();
+        });
+        draw(cx);
+        let apart = |settings: &gpui::Entity<Settings>, cx: &mut VisualTestContext| {
+            settings.read_with(cx, |s, _| {
+                for (a, b) in [(Part::Panel, Part::Pacing), (Part::Panel, Part::Latency), (Part::Pacing, Part::Latency)] {
+                    assert!(!s.screen.overlap(a, b, &s.cfg), "{a:?} covers {b:?}");
+                }
+            })
+        };
+        // From the top left onto frame pacing, at the bottom right: they swap.
+        let to = drag_panel(&settings, cx, 0.5, (1500.0, 800.0));
+        assert_eq!((to.panel_spot(), (to.pacing.pos_x, to.pacing.pos_y)), ((1.0, 1.0), (0.0, 0.0)));
+        assert_eq!((to.latency.pos_x, to.latency.pos_y), (0.0, 1.0), "what is not in the way stays");
+        apart(&settings, cx);
+        // Onto latency, over where frame pacing is too.
+        drag_panel(&settings, cx, 0.5, (200.0, 450.0));
+        apart(&settings, cx);
+        // A click moves nothing.
+        let before = settings.read_with(cx, |s, _| s.cfg.clone());
+        let at = cx.debug_bounds("preview-panel").expect("the preview");
+        click(cx, at);
+        assert_eq!(settings.read_with(cx, |s, _| s.cfg.clone()), before);
+    }
+
+    #[gpui::test]
+    fn the_list_of_figures_stays_put_as_the_shape_changes(cx: &mut TestAppContext) {
+        let _one_at_a_time = serial();
+        let (settings, cx) = open_settings(cx, (341.0, 1000.0), true, Page::Widgets, false);
+        let mut rows = |style: PanelStyle| {
+            let list = settings.update(cx, |s, cx| {
+                s.cfg.style = style;
+                cx.notify();
+                s.cfg.group_list()
+            });
+            draw(cx);
+            list.into_iter().map(|g| tile(cx, &format!("figure-{}", g.key()))).collect::<Vec<_>>()
+        };
+        let card = rows(PanelStyle::Card);
+        assert!(card.windows(2).all(|w| w[0].bottom() < w[1].top()), "{card:?}");
+        let bar = rows(PanelStyle::Bar);
+        assert_eq!(bar, card[..bar.len()], "row by row in the same places");
+        // The last one, in the Bar alone.
+        click(cx, bar[bar.len() - 1]);
+        let after = settings.read_with(cx, |s, _| s.cfg.clone());
+        assert_eq!((after.bar_limit, after.show_verdict), (false, true));
+    }
+
+    #[gpui::test]
+    fn a_figures_box_changes_what_it_counts_and_shows_only_while_the_figure_does(cx: &mut TestAppContext) {
+        let _one_at_a_time = serial();
+        let (settings, cx) = open_settings(cx, (341.0, 800.0), true, Page::Widgets, false);
+        settings.update(cx, |s, cx| {
+            (s.cfg.style, s.cfg.bar_notch) = (PanelStyle::Bar, false);
+            cx.notify();
+        });
+        draw(cx);
+        let at = cx.debug_bounds("vram-kind").expect("the VRAM row's box");
+        click(cx, at);
+        let cfg = settings.read_with(cx, |s, _| s.cfg.clone());
+        assert!(cfg.bar_vram_system, "the box did not change what VRAM counts");
+        assert_eq!(cfg.bar_group_on(BarGroup::Vram), Some(true), "the click went through to the row");
+        settings.update(cx, |s, cx| {
+            s.cfg.toggle_bar_group(BarGroup::Vram);
+            cx.notify();
+        });
+        draw(cx);
+        assert!(cx.debug_bounds("vram-kind").is_none(), "a figure that is off still has its box");
     }
 
     #[gpui::test]

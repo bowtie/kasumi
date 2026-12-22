@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use crate::overlay::names::{GPU_NAME, short_gpu_name};
 use crate::overlay::style::rgb;
+use kasumi::design::{NUM_PX, TAG_PX, TINY_PX};
 use windows::Win32::Foundation::{HMODULE, HWND};
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
@@ -42,6 +43,24 @@ pub struct Scratch {
     pub lines: [Vec<Vector2>; 5],
 }
 
+/// Shaped text: its layout, its width, and how far down the layout its baseline is.
+#[derive(Clone)]
+pub struct Shaped {
+    pub layout: IDWriteTextLayout,
+    pub width: f32,
+    pub base: f32,
+}
+
+/// The Bar's fonts (see `kasumi::design` for their sizes).
+#[derive(Clone)]
+pub struct BarFonts {
+    pub num: IDWriteTextFormat,
+    /// A chip's name.
+    pub tag: IDWriteTextFormat,
+    /// Units.
+    pub tiny: IDWriteTextFormat,
+}
+
 pub struct Gfx {
     pub swapchain: IDXGISwapChain1,
     pub dc: ID2D1DeviceContext,
@@ -51,7 +70,7 @@ pub struct Gfx {
     pub brush: ID2D1SolidColorBrush,
     pub shadow: ID2D1SolidColorBrush,
     /// Text layouts by format and string: shaped once, drawn for every shadow pass and every frame.
-    pub layouts: std::cell::RefCell<HashMap<usize, HashMap<String, (IDWriteTextLayout, f32)>>>,
+    pub layouts: std::cell::RefCell<HashMap<usize, HashMap<String, Shaped>>>,
     pub layout_count: std::cell::Cell<usize>,
     /// Gradient brushes for the fills under graph lines, by (colour, top, bottom, alpha).
     pub fades: std::cell::RefCell<HashMap<(u32, u32, u32, u32), ID2D1Brush>>,
@@ -62,12 +81,11 @@ pub struct Gfx {
     /// A widget's one leading figure.
     pub f_mid: IDWriteTextFormat,
     pub f_val: IDWriteTextFormat,
-    pub f_unit: IDWriteTextFormat,
-    /// The widgets' body text.
+    /// The Card's and the widgets' text besides the large figures: names, units and small values.
     pub f_text: IDWriteTextFormat,
-    /// The Bar's font (see `BAR_CH`).
-    pub f_bar: IDWriteTextFormat,
-    pub f_small: IDWriteTextFormat,
+    /// The words in a pill, and the names of a graph's gridlines.
+    pub f_note: IDWriteTextFormat,
+    pub bar: BarFonts,
     // Kept alive: the composition tree shows the swap chain on the window.
     pub _dcomp: IDCompositionDevice,
     _target: Option<IDCompositionTarget>,
@@ -103,8 +121,9 @@ pub struct Shared {
     d2d_device: ID2D1Device,
     dcomp: IDCompositionDevice,
     dw: IDWriteFactory,
-    /// Head, big, val, unit, small, text, bar, mid.
-    formats: [IDWriteTextFormat; 8],
+    /// Head, big, val, text, bar, mid, note.
+    formats: [IDWriteTextFormat; 6],
+    bar: BarFonts,
 }
 
 pub unsafe fn create_shared() -> Result<Shared> {
@@ -144,13 +163,16 @@ pub unsafe fn create_shared() -> Result<Shared> {
         format(15.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
         format(46.0, DWRITE_FONT_WEIGHT_BOLD)?,
         format(17.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
-        format(12.0, DWRITE_FONT_WEIGHT_MEDIUM)?,
-        format(12.0, DWRITE_FONT_WEIGHT_MEDIUM)?,
-        format(13.0, DWRITE_FONT_WEIGHT_MEDIUM)?,
         format(14.0, DWRITE_FONT_WEIGHT_MEDIUM)?,
         format(26.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
+        format(13.0, DWRITE_FONT_WEIGHT_MEDIUM)?,
     ];
-    Ok(Shared { dxgi_device, dxgi_factory, d2d_device, dcomp, dw, formats })
+    let bar = BarFonts {
+        num: format(NUM_PX, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
+        tag: format(TAG_PX, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
+        tiny: format(TINY_PX, DWRITE_FONT_WEIGHT_MEDIUM)?,
+    };
+    Ok(Shared { dxgi_device, dxgi_factory, d2d_device, dcomp, dw, formats, bar })
 }
 
 pub unsafe fn create_swapchain_dc(sh: &Shared, w: u32, h: u32, scale: f32) -> Result<(IDXGISwapChain1, ID2D1DeviceContext)> {
@@ -186,9 +208,10 @@ pub unsafe fn create_swapchain_dc(sh: &Shared, w: u32, h: u32, scale: f32) -> Re
 pub unsafe fn create_gfx(sh: &Shared, swapchain: IDXGISwapChain1, dc: ID2D1DeviceContext, target: Option<IDCompositionTarget>, visual: IDCompositionVisual) -> Result<Gfx> {
     let solid = || dc.CreateSolidColorBrush(&rgb(0, 1.0), None);
     let f = &sh.formats;
+    let factory = dc.GetFactory()?;
     Ok(Gfx {
         swapchain,
-        factory: dc.GetFactory()?,
+        factory,
         brush: solid()?,
         shadow: solid()?,
         layouts: Default::default(),
@@ -199,11 +222,10 @@ pub unsafe fn create_gfx(sh: &Shared, swapchain: IDXGISwapChain1, dc: ID2D1Devic
         f_head: f[0].clone(),
         f_big: f[1].clone(),
         f_val: f[2].clone(),
-        f_unit: f[3].clone(),
-        f_small: f[4].clone(),
-        f_text: f[5].clone(),
-        f_bar: f[6].clone(),
-        f_mid: f[7].clone(),
+        f_text: f[3].clone(),
+        f_mid: f[4].clone(),
+        f_note: f[5].clone(),
+        bar: sh.bar.clone(),
         dw: sh.dw.clone(),
         _dcomp: sh.dcomp.clone(),
         _target: target,

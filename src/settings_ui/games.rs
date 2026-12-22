@@ -286,68 +286,20 @@ impl Settings {
                     .into_any_element(),
             );
         }
-        let close = self.x_button("game-close", 28.0, 16.0, rgb(th().line), cx, |this, cx| this.close_games(cx));
-        let panel = v_flex()
-            .id("game-modal")
-            .debug_selector(|| "game-modal".to_string())
-            .occlude()
-            .w_full()
-            .max_w(px(max_w.min(440.0)))
-            .max_h(px(max_h))
-            .p(px(MODAL_PAD))
-            .gap(px(MODAL_HEAD_GAP))
-            .rounded(px(RADIUS + 2.0))
-            .bg(rgb(th().bg_deep))
-            .shadow_lg()
-            .child(
-                h_flex()
-                    .flex_none()
-                    .h(px(MODAL_HEAD_H))
-                    .gap(px(10.0))
-                    .items_center()
-                    .child(chip("pin", th().blue))
-                    .child(div().flex_1().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(th().text)).child("Game"))
-                    .child(close),
-            )
-            .child(v_flex().id("game-rows").flex_1().min_h(px(0.0)).overflow_y_scroll().gap(px(2.0)).children(rows));
-        let anim = self.game_anim;
-        let closing = self.game_closing;
-        div()
-            .absolute()
-            .top(px(TITLEBAR_H))
-            .left_0()
-            .right_0()
-            .bottom_0()
-            .child(
-                div()
-                    .id("game-backdrop")
-                    .occlude()
-                    .absolute()
-                    .inset_0()
-                    .bg(rgb(0x000000).opacity(0.62))
-                    .on_click(cx.listener(|this: &mut Settings, _: &ClickEvent, _, cx| this.close_games(cx)))
-                    .with_animation(("game-backdrop-in", anim), Animation::new(if closing { MODAL_OUT } else { Duration::from_millis(220) }), move |d, t| {
-                        d.opacity(if closing { 1.0 - t } else { t })
-                    }),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .p(px(MODAL_MARGIN))
-                    .flex()
-                    .justify_center()
-                    .items_center()
-                    .child(panel)
-                    .with_animation(
-                        ("game-modal-in", anim),
-                        Animation::new(if closing { MODAL_OUT } else { Duration::from_millis(220) }).with_easing(ease_out_quint()),
-                        move |d, t| {
-                            let k = if closing { 1.0 - t } else { t };
-                            d.opacity(k).mt(px((1.0 - k) * 12.0))
-                        },
-                    ),
-            )
+        self.dialog(
+            Dialog {
+                id: "game-modal",
+                close_id: "game-close",
+                symbol: "pin",
+                title: "Game",
+                size: (max_w.min(440.0), max_h),
+                anim: self.game_anim,
+                closing: self.game_closing,
+                close: |this, cx| this.close_games(cx),
+            },
+            v_flex().id("game-rows").flex_1().min_h(px(0.0)).overflow_y_scroll().gap(px(2.0)).children(rows),
+            cx,
+        )
     }
 
     /// Beside the game button: what Kasumi detects about the game it follows, as slim chips. A

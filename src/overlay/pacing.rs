@@ -6,7 +6,8 @@ use crate::overlay::history::{History, LOW_CUTOFFS, Record, TICKS_PER_MS};
 use crate::overlay::painter::Painter;
 use crate::overlay::style::{cpu_color, gpu_color, load_color, lows_color, rect, rgb, th};
 use crate::overlay::surface::refresh_hz;
-use crate::overlay::widget::{HEAD_CY, labelled, labelled_right, lost_notice, mode_text, PAD, PLOT_RADIUS, SCALE_FADE, scroll_points, spike_label, stat, time_scale, view_end, widget_frame};
+use crate::overlay::widget::{HEAD_CY, labelled, labelled_right, lost_notice, mode_text, PAD, PLOT_RADIUS, SCALE_FADE, scroll_points, stat, tallest, time_scale, view_end, widget_frame};
+use kasumi::design::{bright, soft};
 use kasumi::config::Config;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Dxgi::DXGI_PRESENT;
@@ -31,9 +32,9 @@ pub fn pacing_target(rec: &Record, game_mon: Option<(i32, i32, i32, i32)>) -> f3
     1000.0 / rec.f("cap").filter(|c| *c > 0.0).unwrap_or_else(|| refresh_hz(game_mon))
 }
 
-/// The top of the pacing graph's scale (ms): twice the target, doubled for as long as the usual frame of a
-/// slower game would run into it.
-fn pacing_top(rec: &Record, hist: &History, game_mon: Option<(i32, i32, i32, i32)>) -> f32 {
+/// What the pacing graph shows at least (ms), and what its variation is held against: twice the target, doubled
+/// for as long as the usual frame of a slower game would run into it.
+fn pacing_span(rec: &Record, hist: &History, game_mon: Option<(i32, i32, i32, i32)>) -> f32 {
     let mut last = [0.0f32; 120];
     let n = hist.pframes.len().min(last.len());
     for (slot, f) in last.iter_mut().zip(hist.pframes.iter().rev()) {
@@ -50,7 +51,7 @@ fn fit_top(mut top: f32, usual: f32) -> f32 {
     top
 }
 
-/// The pacing widget's scrolling plot alone, in its own composition layer (transparent elsewhere).
+/// The pacing widget's scrolling plot and its scale, in its own composition layer (transparent elsewhere).
 pub unsafe fn draw_pacing_graph(gfx: &Gfx, rec: &Record, hist: &mut History, w: f32, h: f32, cfg: &Config, game_mon: Option<(i32, i32, i32, i32)>) -> Result<()> {
     let p = Painter::new(gfx, cfg.opacity);
     let plot = rect(0.0, 0.0, w, h);
@@ -58,23 +59,23 @@ pub unsafe fn draw_pacing_graph(gfx: &Gfx, rec: &Record, hist: &mut History, w: 
     gfx.dc.Clear(Some(&rgb(0, 0.0)));
     let count = hist.pframes.len().min(120);
     if count >= 2 {
-        let top = pacing_top(rec, hist, game_mon);
         let end = view_end(&mut hist.pacing_end, hist.pframes.back().map(|f| f.0), hist.lag);
-        let (pts, spikes) = {
+        let mut pts = {
             let mut scratch = gfx.scratch.borrow_mut();
             let scratch = &mut *scratch;
-            let pts = &mut scratch.points;
-            scroll_points(&hist.pframes, end, plot, &mut scratch.slice_max, pts);
-            let spikes: Vec<(f32, f32)> = pts.iter().filter(|p| p.Y > top && p.X > SCALE_FADE.1).map(|p| (p.X, p.Y)).collect();
-            for point in pts.iter_mut() {
-                point.Y = plot.bottom - (point.Y / top).clamp(0.0, 1.0) * (plot.bottom - plot.top);
-            }
-            (std::mem::take(pts), spikes)
+            scroll_points(&hist.pframes, end, plot, &mut scratch.slice_max, &mut scratch.points);
+            std::mem::take(&mut scratch.points)
         };
+        // What is still in sight, so the scale goes back down once a spike has faded out.
+        let longest = pts.iter().filter(|p| p.X > SCALE_FADE.0).map(|p| p.Y).fold(0.0, f32::max);
+        let top = hist.pacing_scale.fit(pacing_span(rec, hist, game_mon).max(tallest(&[longest])), h);
+        for point in pts.iter_mut() {
+            point.Y = plot.bottom - (point.Y / top).clamp(0.0, 1.0) * (plot.bottom - plot.top);
+        }
+        time_scale(&p, plot, top)?;
         let drawn = p.clipped_fade_in(plot, PLOT_RADIUS, SCALE_FADE.0, SCALE_FADE.1, || p.curve(plot, &pts, th().blue, 0.5));
         gfx.scratch.borrow_mut().points = pts;
         drawn?;
-        spike_label(&p, plot, &spikes, th().fg)?;
     }
     gfx.dc.EndDraw(None, None)?;
     gfx.swapchain.Present(0, DXGI_PRESENT(0)).ok()?;
@@ -82,7 +83,7 @@ pub unsafe fn draw_pacing_graph(gfx: &Gfx, rec: &Record, hist: &mut History, w: 
 }
 
 /// Frame pacing, measured as Special K does: the average and the lows, a row of figures, then the last
-/// 2 seconds as a line (its own layer, see `draw_pacing_graph`) against a scale of twice the target frame
+/// 2 seconds as a line (its own layer, see `draw_pacing_graph`) on a scale of at least twice the target frame
 /// time, with GPU and CPU gauges, and the variation (largest minus smallest frame time, and in frames).
 pub unsafe fn draw_pacing(gfx: &Gfx, rec: &Record, hist: &mut History, w: f32, h: f32, cfg: &Config, game_mon: Option<(i32, i32, i32, i32)>) -> Result<bool> {
     let p = Painter::new(gfx, cfg.opacity);
@@ -94,17 +95,17 @@ pub unsafe fn draw_pacing(gfx: &Gfx, rec: &Record, hist: &mut History, w: f32, h
     // spaced apart. The time to screen is in the latency widget.
     let lost = lost_notice(rec);
     if shown && let Some(notice) = lost {
-        p.text_right(notice, &g.f_small, w - PAD, HEAD_CY, th().orange)?;
+        p.text_right(notice, &g.f_text, w - PAD, HEAD_CY, th().orange)?;
     } else if shown && let Some(mode) = rec.s("mode") {
         let mode = mode_text(rec, mode, true);
-        let x = p.text_right(&mode, &g.f_small, w - PAD, HEAD_CY, if rec.s("mode_ok") == Some("1") { th().dim } else { th().orange })? - 16.0;
+        let x = p.text_right(&mode, &g.f_text, w - PAD, HEAD_CY, if rec.s("mode_ok") == Some("1") { soft() } else { th().orange })? - 16.0;
         // Left out (the panel names it too) when there is no room beside the title.
-        if let Some(api) = rec.s("api") && x - p.width(api, &g.f_small)? >= PAD + p.width("Frame pacing", &g.f_head)? + 12.0 {
-            p.text_right(api, &g.f_small, x, HEAD_CY, th().dim)?;
+        if let Some(api) = rec.s("api") && x - p.width(api, &g.f_text)? >= PAD + p.width("Frame pacing", &g.f_head)? + 12.0 {
+            p.text_right(api, &g.f_text, x, HEAD_CY, soft())?;
         }
     }
     if shown {
-        // The frames in the graph: their average, their spread and the scale they are drawn on.
+        // The frames in the graph: their average and their spread.
         let start = last_seconds(&hist.pframes, FIGURES_SECS);
         let count = hist.pframes.len() - start;
         let (mut sum, mut lo, mut hi) = (0.0f32, f32::MAX, 0.0f32);
@@ -115,23 +116,22 @@ pub unsafe fn draw_pacing(gfx: &Gfx, rec: &Record, hist: &mut History, w: f32, h
         }
         let avg_ms = if count == 0 { 0.0 } else { sum / count as f32 };
         let spread = if count == 0 { 0.0 } else { hi - lo };
-        let top = pacing_top(rec, hist, game_mon);
-
-        let rel = if top > 0.0 { spread / top } else { 0.0 };
+        let span = pacing_span(rec, hist, game_mon);
+        let rel = if span > 0.0 { spread / span } else { 0.0 };
         let frames = if avg_ms > 0.0 { spread / avg_ms } else { 0.0 };
         let fps = if avg_ms > 0.0 { 1000.0 / avg_ms } else { 0.0 };
         // The average leads, with how long it covers under it; the lows beside it as slim bars against it.
         let ring = hist.lows(LOW_CUTOFFS);
         let avg = ring.avg_fps.or(rec.f("fps")).unwrap_or(0.0);
-        let x = p.text(&format!("{avg:.1}"), &g.f_mid, PAD, 68.0, th().fg)?;
-        p.text("avg fps", &g.f_small, x + 8.0, 72.0, th().dim)?;
-        p.text(&format!("last {:.0} seconds", ring.span_secs), &g.f_small, PAD, 93.0, th().comment)?;
+        let x = p.text(&format!("{avg:.1}"), &g.f_mid, PAD, 68.0, bright())?;
+        p.text("avg fps", &g.f_text, x + 8.0, 72.0, soft())?;
+        p.text(&format!("last {:.0} seconds", ring.span_secs), &g.f_text, PAD, 93.0, soft())?;
         for (i, cy) in [66.0f32, 92.0].into_iter().enumerate() {
-            let left = p.text(&format!("{}% low", LOW_CUTOFFS[i]), &g.f_small, PAD + 190.0, cy, th().dim)?.max(PAD + 252.0);
+            let left = p.text(&format!("{}% low", LOW_CUTOFFS[i]), &g.f_text, PAD + 190.0, cy, soft())?.max(PAD + 260.0);
             let low = ring.lows[i];
             let color = low.map_or(th().comment, |low| lows_color(low, avg, i == 0));
             let frac = low.map_or(0.0, |low| if avg > 0.0 { low / avg } else { 0.0 });
-            p.bar(rect(left + 8.0, cy - 2.5, w - PAD - 64.0, cy + 2.5), frac, if color == th().fg { th().blue } else { color })?;
+            p.bar(rect(left + 8.0, cy - 2.5, w - PAD - 64.0, cy + 2.5), frac, if color == bright() { th().blue } else { color })?;
             p.text_right(&low.map_or("–".to_string(), |low| format!("{low:.1}")), &g.f_head, w - PAD, cy, color)?;
         }
 
@@ -140,13 +140,13 @@ pub unsafe fn draw_pacing(gfx: &Gfx, rec: &Record, hist: &mut History, w: f32, h
             (Some(lat), ts) => Some(lat + ts.unwrap_or(0.0)),
             (None, ts) => ts,
         };
-        let warn = |on: bool| if on { th().yellow } else { th().fg };
+        let warn = |on: bool| if on { th().yellow } else { bright() };
         let (stutter, dropped) = (ring.stutter, rec.f("dropped"));
         let stats = [
-            ("Frame time", (count > 0).then(|| format!("{avg_ms:.2}")), "ms", th().fg),
-            ("Latency", latency.map(|v| format!("{v:.1}")), "ms", th().fg),
+            ("Frame time", (count > 0).then(|| format!("{avg_ms:.2}")), "ms", bright()),
+            ("Latency", latency.map(|v| format!("{v:.1}")), "ms", bright()),
             ("Stutter", stutter.map(|v| format!("{v:.1}")), "%", warn(stutter.is_some_and(|v| v >= 1.0))),
-            ("Anim error", rec.f("anim").map(|v| format!("{v:.1}")), "ms", th().fg),
+            ("Anim error", rec.f("anim").map(|v| format!("{v:.1}")), "ms", bright()),
             ("Dropped", dropped.map(|v| format!("{v:.0}")), "/s", warn(dropped.is_some_and(|v| v > 0.0))),
         ];
         let step = (w - 2.0 * PAD) / stats.len() as f32;
@@ -154,11 +154,9 @@ pub unsafe fn draw_pacing(gfx: &Gfx, rec: &Record, hist: &mut History, w: f32, h
             stat(&p, PAD + i as f32 * step, 124.0, name, value, unit, color)?;
         }
 
-        // The graph's box (its own layer draws the line). It goes up to twice the target, so
-        // a steady frame rate runs across the middle.
+        // The graph's box (its own layer draws the line and the scale).
         let panel = pacing_plot(w);
         p.rounded(panel, PLOT_RADIUS, th().section, 0.6 * cfg.opacity)?;
-        time_scale(&p, panel, top)?;
         // GPU and CPU load: bars that fill from the bottom, the value above and the name below. The GPU
         // bar is hidden while its load reads 0, as Special K's is.
         for (i, (label, key)) in [("GPU", "gpu_util"), ("CPU", "cpu_pct")].into_iter().enumerate() {
@@ -170,20 +168,20 @@ pub unsafe fn draw_pacing(gfx: &Gfx, rec: &Record, hist: &mut History, w: f32, h
             let col = rect(cx - 4.0, panel.top + 24.0, cx + 4.0, panel.bottom - 24.0);
             let s = load.map_or("–".to_string(), |l| format!("{l:.0}%"));
             let sw = p.width(&s, &g.f_text)?;
-            p.text(&s, &g.f_text, cx - sw / 2.0, panel.top + 9.0, load.map_or(th().comment, |l| if i == 0 { th().fg } else { load_color(l) }))?;
+            p.text(&s, &g.f_text, cx - sw / 2.0, panel.top + 9.0, load.map_or(th().comment, |l| if i == 0 { bright() } else { load_color(l) }))?;
             p.rounded(col, 4.0, th().divider, 0.7)?;
             if let Some(load) = load.filter(|l| *l > 0.0) {
                 let height = ((load / 100.0).min(1.0) * (col.bottom - col.top)).max(8.0);
                 p.rounded(rect(col.left, col.bottom - height, col.right, col.bottom), 4.0, [gpu_color(), cpu_color()][i], 1.0)?;
             }
-            let lw = p.width(label, &g.f_small)?;
-            p.text(label, &g.f_small, cx - lw / 2.0, panel.bottom - 9.0, th().dim)?;
+            let lw = p.width(label, &g.f_text)?;
+            p.text(label, &g.f_text, cx - lw / 2.0, panel.bottom - 9.0, soft())?;
         }
         // What the graph shows, in figures: the spread of its frames and their frame rate.
-        let color = if rel >= 0.5 { th().red } else if rel >= 0.25 { th().yellow } else { th().fg };
+        let color = if rel >= 0.5 { th().red } else if rel >= 0.25 { th().yellow } else { bright() };
         let x = labelled(&p, PAD, 304.0, "Variation", &format!("{spread:.1}"), "ms", color)?;
-        p.text(&format!("± {frames:.1} frames"), &g.f_unit, x + 12.0, 304.5, th().comment)?;
-        labelled_right(&p, w - PAD, 304.0, &format!("Last {FIGURES_SECS} seconds"), &format!("{fps:.1}"), "fps", th().fg)?;
+        p.text(&format!("± {frames:.1} frames"), &g.f_text, x + 12.0, 304.0, soft())?;
+        labelled_right(&p, w - PAD, 304.0, &format!("Last {FIGURES_SECS} seconds"), &format!("{fps:.1}"), "fps", bright())?;
     }
     gfx.dc.EndDraw(None, None)?;
     gfx.swapchain.Present(0, DXGI_PRESENT(0)).ok()?;
