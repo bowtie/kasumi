@@ -14,7 +14,7 @@ const WIDGET: Duration = Duration::from_millis(320);
 /// How much longer something counts as moving than it does: one more draw, so it settles.
 const SETTLE: Duration = Duration::from_millis(40);
 
-fn smoothstep(t: f32) -> f32 {
+pub fn smoothstep(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
 }
@@ -51,7 +51,7 @@ impl Way {
     }
 }
 
-/// A widget that fades in and out.
+/// A widget that fades in and out, and the switch for it.
 #[derive(Default)]
 pub struct Fade(Option<Way>);
 
@@ -63,9 +63,14 @@ impl Fade {
 
     /// How much of it shows now (0 to 1), when it is to be `on`.
     pub fn step(&mut self, on: bool, now: Instant) -> f32 {
+        smoothstep(self.way(on, now))
+    }
+
+    /// The same at an even pace, for several things to follow each in its own way.
+    pub fn way(&mut self, on: bool, now: Instant) -> f32 {
         let way = self.0.get_or_insert(Way::at_rest(on));
         way.turn(on, WIDGET, now);
-        smoothstep(way.at(WIDGET, now))
+        way.at(WIDGET, now)
     }
 
     pub fn moving(&self) -> bool {

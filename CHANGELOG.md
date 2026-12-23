@@ -41,6 +41,8 @@
 - **The bottleneck holds still.** In a game near the line between two answers it could change several times a second. *CPU bound* now stays until the GPU takes as long as the CPU, and the other way round, and another answer shows once it was the limit for most of the last 5 seconds. What holds the graphics card back (*power limit* and the like) is held the same way, and the Card's highlight fades instead of blinking.
 - **A small update icon.** When a newer version is out, Windows shows a notification from the tray, once per version and never over a game; clicking it opens the update. In the settings, a message drops out from under the title bar for a few seconds, and a download icon beside Kasumi's version leads to the update in the settings. The preview's button moves along as the preview opens, closes or changes sides.
 - **Everything fades in and out.** A figure you tick, a widget you switch on or off and the whole overlay fade over the game and in the preview, while what is left closes up. The Card's list follows the Card from top to bottom, and the stats panel's options always stay open.
+- **The overlay's switch** at the top shows its colour more clearly, and moves as one when you flip it: the colour, the word, the icon and the knob. The widgets' switches move the same way.
+- **A tidier title bar.** The name and version line up. When there is an update, a yellow badge right beside the version pulses now and then, and reacts when you point at it. It has no tooltip.
 - **Clicking a widget in the preview** points at its card in the settings: the card's icon lights up and hops. The guidelines only show while you drag.
 
 ### Faster

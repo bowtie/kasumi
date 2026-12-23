@@ -1,6 +1,7 @@
 //! The preview stage: the mock screen the widgets are dragged around on.
 
 use super::*;
+use crate::shown::smoothstep;
 
 /// The mock game screen on the stage stands for a monitor this many 96-dpi units across, so the
 /// widgets keep their real size relative to the screen.
@@ -377,30 +378,16 @@ impl Settings {
     /// The overlay's on/off switch at the top of the window, the same as the show/hide hotkey: green while the overlay shows,
     /// red while it is off.
     pub(super) fn overlay_card(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
-        let enabled = self.cfg.enabled;
-        let tone = if enabled { th().green } else { th().red };
-        let label = if enabled { "Overlay on" } else { "Overlay off" };
-        h_flex()
-            .id("overlay-power")
-            .debug_selector(|| "overlay-power".to_string())
-            .flex_none()
-            .items_center()
-            .rounded(px(RADIUS))
-            .cursor_pointer()
+        overlay_row(self.switch_at("enabled", 0, self.cfg.enabled), self.hovers.get("overlay-power").map_or(0.0, |h| h.level()))
+            .on_hover(cx.listener(|this: &mut Settings, over: &bool, _, cx| {
+                this.hovers.insert("overlay-power", Hover::turned(this.hovers.get("overlay-power").copied(), *over));
+                cx.notify();
+            }))
             .on_click(cx.listener(|this: &mut Settings, _: &ClickEvent, _, cx| {
                 this.cfg.enabled = !this.cfg.enabled;
                 this.save();
                 cx.notify();
             }))
-            .w_full()
-            .px(px(12.0))
-            .py(px(8.0))
-            .gap(px(10.0))
-            .bg(rgb(tone).opacity(0.08))
-            .hover(move |s| s.bg(rgb(tone).opacity(0.14)))
-            .child(chip("power", tone))
-            .child(div().flex_1().min_w(px(0.0)).text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(th().text)).child(label))
-            .child(switch_in("enabled", 0, enabled, th().green, self.switch_moving("enabled", 0, enabled)))
     }
 
     /// A point of the preview's window in units on the mock screen.
@@ -492,4 +479,41 @@ impl Settings {
             cx.notify();
         }
     }
+}
+
+/// The overlay's switch, `at` its way from off (0) to on (1): all of it follows. `hover`: how far it is lit by the pointer.
+fn overlay_row(at: f32, hover: f32) -> gpui::Stateful<Div> {
+    let on = smoothstep(at);
+    let tone = mix(rgb(th().red), rgb(th().green), on);
+    let symbol = icon("power", 16.0, 0).text_color(tone);
+    // A small dip on the way, as if pressed.
+    let dip = 1.0 - at * (1.0 - at);
+    let symbol = symbol.with_transformation(gpui::Transformation::scale(size(dip, dip)));
+    let word = |text: &'static str, off: f32, seen: f32| div().absolute().left_0().top(px(13.0 * off)).opacity(seen).text_color(tone).child(text);
+    h_flex()
+        .id("overlay-power")
+        .debug_selector(|| "overlay-power".to_string())
+        .flex_none()
+        .items_center()
+        .rounded(px(RADIUS))
+        .cursor_pointer()
+        .w_full()
+        .px(px(12.0))
+        .py(px(8.0))
+        .gap(px(10.0))
+        .bg(tone.opacity(0.12 + 0.06 * hover))
+        .child(div().flex_none().size(px(28.0)).rounded(px(6.0)).bg(tone.opacity(0.22)).flex().items_center().justify_center().child(symbol))
+        .child(
+            h_flex().flex_1().gap(px(4.0)).text_size(px(13.0)).line_height(px(20.0)).font_weight(FontWeight::SEMIBOLD).child("Overlay").child(
+                // One word rolls out as the other rolls in.
+                div()
+                    .relative()
+                    .w(px(24.0))
+                    .h(px(20.0))
+                    .overflow_hidden()
+                    .when(on > 0.0, |d| d.child(word("on", on - 1.0, on)))
+                    .when(on < 1.0, |d| d.child(word("off", on, 1.0 - on))),
+            ),
+        )
+        .child(switch(th().green, true, at))
 }

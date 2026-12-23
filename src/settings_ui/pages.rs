@@ -414,13 +414,14 @@ impl Settings {
     pub(super) fn widget_cards(&self, cfg: &Config, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
         let mut cards: Vec<gpui::AnyElement> = Vec::new();
         for (i, part) in Part::ALL.into_iter().enumerate() {
-            let on = part.shown(cfg);
+            let at = self.switch_at("part", i, part.shown(cfg));
+            let on = crate::shown::smoothstep(at);
             // Widgets are placed by dragging them on the preview, so only the stats panel has options, always
             // there. Frame pacing and Latency are a slim row. A click on any of the rows flips its switch.
             let simple = part != Part::Panel;
             let pointed = self.part_flash.filter(|(p, _)| *p == part).map(|(_, b)| b);
             let (lit, hop) = updates::hop(pointed);
-            let (quiet, tone) = if on { (0.13, part.color()) } else { (0.06, th().muted) };
+            let (quiet, tone) = (0.06 + 0.07 * on, mix(rgb(th().muted), rgb(part.color()), on));
             let header = h_flex()
                 .id(("part-row", i))
                 .px(px(12.0))
@@ -428,7 +429,11 @@ impl Settings {
                 .gap(px(10.0))
                 .items_center()
                 .cursor_pointer()
-                .when(simple, |d| d.rounded(px(RADIUS)).hover(|s| s.bg(rgb(th().surface))))
+                .when(simple, |d| d.rounded(px(RADIUS)).bg(rgb(th().surface).opacity(self.hovers.get(part.name()).map_or(0.0, |h| h.level()))))
+                .on_hover(cx.listener(move |this: &mut Settings, over: &bool, _, cx| {
+                    this.hovers.insert(part.name(), Hover::turned(this.hovers.get(part.name()).copied(), *over));
+                    cx.notify();
+                }))
                 // Its icon in a chip.
                 .child(
                     div()
@@ -442,18 +447,18 @@ impl Settings {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(icon(part.icon(), if simple { 14.0 } else { 16.0 }, tone).text_color(mix(rgb(tone), rgb(th().bg_deep), lit))),
+                        .child(icon(part.icon(), if simple { 14.0 } else { 16.0 }, part.color()).text_color(mix(tone, rgb(th().bg_deep), lit))),
                 )
                 .child(
                     v_flex()
                         .flex_1()
                         .min_w(px(0.0))
-                        .child(div().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(if on { th().text } else { th().muted })).child(part.name())),
+                        .child(div().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).text_color(mix(rgb(th().muted), rgb(th().text), on)).child(part.name())),
                 )
                 .child(
                     div()
                         .id(("part-switch", i))
-                        .child(switch_in("part", i, on, th().primary, self.switch_moving("part", i, on)))
+                        .child(switch(th().primary, false, at))
                         .on_click(cx.listener(move |this: &mut Settings, _: &ClickEvent, _, cx| {
                             part.toggle(&mut this.cfg);
                             this.selected = part;

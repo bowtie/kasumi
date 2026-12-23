@@ -143,31 +143,42 @@ impl Settings {
         .detach();
     }
 
-    /// A newer release exists: a small download icon beside the version, which leads to the update card.
-    pub(super) fn update_button(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        self.update.as_ref().map(|r| {
-            let words = format!("Kasumi {} is out", r.version);
-            div()
+    /// Starts the update icon's next pulse if it is time. It rests on the page with the update card, and while an update runs.
+    pub(super) fn pulse_update_icon(&mut self, cx: &mut Context<Self>) {
+        let pointed = self.hovers.get("update-button").is_some_and(|h| h.on);
+        let busy = matches!(self.update_state, UpdateState::Installing | UpdateState::Ready | UpdateState::Restarting);
+        let since = self.update_pulse.map_or(Duration::MAX, |(began, _)| began.elapsed());
+        let due = if pointed { since >= PULSE } else { since >= PULSE_REST && self.page != Page::General && !busy };
+        if self.update.is_some() && due && window_seen() {
+            self.update_pulse = Some((std::time::Instant::now(), pointed));
+            cx.notify();
+        }
+    }
+
+    /// A newer release exists: a yellow badge with an arrow down right behind the version, which leads to the update card. It
+    /// pulses now and then; under the pointer it pulses on, its arrow dropping through it each time.
+    pub(super) fn update_icon(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        self.update.as_ref()?;
+        Some(
+            update_mark(self.update_pulse.map(|(began, pointed)| (began.elapsed(), pointed)))
                 .id("update-button")
                 .debug_selector(|| "update-button".to_string())
-                .flex_none()
-                .size(px(22.0))
-                .rounded(px(5.0))
-                .flex()
-                .items_center()
-                .justify_center()
                 .cursor_pointer()
-                .hover(|s| s.bg(rgb(th().surface)))
-                .child(icon("download", 13.0, th().yellow))
-                .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(words.clone()).build(window, cx))
+                .on_hover(cx.listener(|this: &mut Settings, over: &bool, _, cx| {
+                    this.hovers.insert("update-button", Hover::turned(this.hovers.get("update-button").copied(), *over));
+                    if *over {
+                        this.pulse_update_icon(cx);
+                    }
+                    cx.notify();
+                }))
                 .on_click(cx.listener(|this: &mut Settings, _: &ClickEvent, _, cx| {
                     this.update_toast = false;
                     this.set_page(Page::General);
                     this.point_at_card();
                     cx.notify();
                 }))
-                .with_animation("update-button-in", Animation::new(Duration::from_millis(300)).with_easing(ease_out_quint()), |d, t| d.opacity(t))
-        })
+                .with_animation("update-button-in", Animation::new(Duration::from_millis(300)).with_easing(ease_out_quint()), |d, t| d.opacity(t)),
+        )
     }
 
     /// What an install is doing, short enough for one line, and how far along it is (0 to 1) for the bar.
@@ -482,4 +493,31 @@ impl Settings {
             div().absolute().left_0().right_0().top(px(TITLEBAR_H)).h(px(90.0)).overflow_hidden().child(toast)
         })
     }
+}
+
+/// How long a pulse of the update icon takes, how often one may start, and how long it rests when nobody points at it.
+pub(super) const PULSE: Duration = Duration::from_millis(900);
+pub(super) const PULSE_EVERY: Duration = Duration::from_millis(1100);
+const PULSE_REST: Duration = Duration::from_millis(3000);
+
+/// The title bar's update icon. `pulse`: how long ago the last one began,
+/// and whether the pointer was on it then, which sends the arrow through.
+fn update_mark(pulse: Option<(Duration, bool)>) -> Div {
+    const BADGE: f32 = 16.0;
+    const ARROW: f32 = 10.0;
+    let yellow = rgb(th().yellow);
+    let done = |of: f32| pulse.map_or(1.0, |(t, _)| (t.as_secs_f32() / (PULSE.as_secs_f32() * of)).min(1.0));
+    let circle = |size: f32| div().absolute().left(px((BADGE - size) / 2.0)).top(px((BADGE - size) / 2.0)).size(px(size)).rounded_full();
+    let ring = 1.0 - (1.0 - done(1.0)).powi(2);
+    // The arrow leaves at the bottom and comes in again from above.
+    let run = if pulse.is_some_and(|(_, pointed)| pointed) { crate::shown::smoothstep(done(0.6)) } else { 1.0 };
+    let (off, seen) = if run < 0.5 { (run, 1.0 - 2.0 * run) } else { (run - 1.0, 2.0 * run - 1.0) };
+    let arrow = icon("update_arrow", ARROW, 0).absolute().left(px((BADGE - ARROW) / 2.0)).top(px((BADGE - ARROW) / 2.0 + BADGE * off));
+    h_flex().flex_none().h_full().pl(px(6.0)).pr(px(8.0)).items_center().child(
+        div()
+            .relative()
+            .size(px(BADGE))
+            .when(ring < 1.0, |d| d.child(circle(BADGE + 14.0 * ring).bg(yellow.opacity(0.5 * (1.0 - ring)))))
+            .child(circle(BADGE).bg(yellow).overflow_hidden().child(arrow.text_color(rgb(th().bg_deep).opacity(seen)))),
+    )
 }

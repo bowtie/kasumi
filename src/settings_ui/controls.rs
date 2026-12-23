@@ -1,6 +1,7 @@
 //! The settings window's controls: switches, rows, icons, the title bar and hover fades.
 
 use super::*;
+use crate::shown::smoothstep;
 
 pub(super) const CLOSE_HOVER: u32 = 0xe81123;
 pub(super) const WHITE: u32 = 0xffffff;
@@ -111,9 +112,10 @@ pub(super) fn caption_button(id: &'static str, name: &'static str, area: WindowC
         .child(icon(name, glyph, th().muted).group_hover(id, move |s| s.text_color(rgb(if close { WHITE } else { th().text }))))
 }
 
-/// The title bar: the name and the space after it are the drag area, `beside` goes between them, and `extra` before the
-/// caption buttons on the right. The drag area never overlaps a button, because GPUI uses the first control area hit.
-pub(super) fn title_bar(beside: Option<impl IntoElement>, extra: impl IntoElement) -> Div {
+/// The title bar: the name with its version and the space after it are the drag area. `update` comes behind the version while
+/// there is an update, and `preview` before the caption buttons. The drag area never overlaps a button, because GPUI uses the
+/// first control area hit.
+pub(super) fn title_bar(update: Option<impl IntoElement>, preview: impl IntoElement) -> Div {
     let cap_w = 46.0;
     let logo_px = 20.0;
     h_flex()
@@ -131,7 +133,7 @@ pub(super) fn title_bar(beside: Option<impl IntoElement>, extra: impl IntoElemen
                 .flex_none()
                 .h_full()
                 .pl(px(16.0))
-                .pr(px(6.0))
+                .pr(px(2.0))
                 .items_center()
                 .window_control_area(WindowControlArea::Drag)
                 .gap(px(10.0))
@@ -149,19 +151,27 @@ pub(super) fn title_bar(beside: Option<impl IntoElement>, extra: impl IntoElemen
                                 .object_fit(gpui::ObjectFit::Contain),
                         ),
                 )
-                .child(div().debug_selector(|| "title-name".to_string()).flex_none().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(th().text)).child("Kasumi"))
                 .child(
-                    div()
-                        .debug_selector(|| "title-version".to_string())
-                        .flex_none()
-                        .text_size(px(12.0))
-                        .text_color(rgb(th().faint))
-                        .child(concat!(env!("CARGO_PKG_VERSION_MAJOR"), ".", env!("CARGO_PKG_VERSION_MINOR"), " alpha")),
-            ),
+                    h_flex()
+                        .gap(px(6.0))
+                        .items_center()
+                        // One size for both, so they stand on one baseline.
+                        .text_size(px(13.0))
+                        .line_height(px(20.0))
+                        .child(div().debug_selector(|| "title-name".to_string()).flex_none().font_weight(FontWeight::SEMIBOLD).text_color(rgb(th().text)).child("Kasumi"))
+                        .child(
+                            div()
+                                .debug_selector(|| "title-version".to_string())
+                                .flex_none()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(th().faint))
+                                .child(concat!(env!("CARGO_PKG_VERSION_MAJOR"), ".", env!("CARGO_PKG_VERSION_MINOR"))),
+                        ),
+                ),
         )
-        .children(beside)
+        .children(update)
         .child(div().id("title-drag-rest").flex_1().min_w(px(0.0)).h_full().window_control_area(WindowControlArea::Drag))
-        .child(extra)
+        .child(preview)
         .child(caption_button("caption-min", "minimize", WindowControlArea::Min, false, cap_w))
         .child(caption_button("caption-close", "close", WindowControlArea::Close, true, cap_w))
 }
@@ -169,19 +179,17 @@ pub(super) fn title_bar(beside: Option<impl IntoElement>, extra: impl IntoElemen
 /// How long the preview takes to slide in or out.
 pub(super) const SLIDE: Duration = Duration::from_millis(260);
 
-/// A pill switch in `color`. Flipped, the knob slides across and the track's colour fades in or
-/// out. The overlay's own switch (`id` "enabled") is red while off and carries a check while on.
-/// A click passes through to the row around it, which toggles the setting; `id` and `n` tell the
-/// switches apart.
-pub(super) fn switch_in(id: &'static str, n: usize, on: bool, color: u32, moving: bool) -> Div {
+/// A pill switch in `color`, `at` its way from off (0) to on (1): the knob slides across, longer while it is on the move, and the
+/// colour goes with it. The overlay's own switch (`power`) is red while off, and a check is drawn on its knob as
+/// it comes on. A click passes through to the row around it, which toggles the setting.
+pub(super) fn switch(color: u32, power: bool, at: f32) -> Div {
     const TRACK_W: f32 = 34.0;
     const KNOB: f32 = 14.0;
     const INSET: f32 = 3.0;
-    let travel = TRACK_W - KNOB - 2.0 * INSET;
-    let power = id == "enabled";
-    let off_track = if power { rgb(th().red).opacity(0.3) } else { rgb(th().divider).opacity(1.0) };
-    let off_knob = if power { th().red } else { th().muted };
-    let key = |part: &str| gpui::ElementId::Name(format!("{id}-{n}-{part}-{on}").into());
+    let on = smoothstep(at);
+    let longer = 24.0 * on * (1.0 - on);
+    let left = INSET + on * (TRACK_W - KNOB - 2.0 * INSET - longer);
+    let (off_track, off_knob) = if power { (rgb(th().red).opacity(0.3), th().red) } else { (rgb(th().divider), th().muted) };
     div()
         .relative()
         .flex_none()
@@ -189,26 +197,19 @@ pub(super) fn switch_in(id: &'static str, n: usize, on: bool, color: u32, moving
         .h(px(20.0))
         .rounded_full()
         .bg(off_track)
-        // The on colour, fading in or out over the off track.
-        .child(div().absolute().inset_0().rounded_full().bg(rgb(color)).with_animation(
-            key("track"),
-            Animation::new(Duration::from_millis(if moving { 180 } else { 1 })).with_easing(ease_out_quint()),
-            move |d, t| d.opacity(if !moving || t >= 1.0 { if on { 1.0 } else { 0.0 } } else if on { t } else { 1.0 - t }),
-        ))
+        .when(on > 0.0, |d| d.child(div().absolute().left_0().top_0().h_full().w(px(left + KNOB + longer + INSET)).rounded_full().bg(rgb(color).opacity(on))))
         .child(
             div()
                 .absolute()
                 .top(px(INSET))
-                .size(px(KNOB))
+                .left(px(left))
+                .w(px(KNOB + longer))
+                .h(px(KNOB))
                 .rounded_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(rgb(if on { th().bg_deep } else { off_knob }))
-                .when(on && power, |d| d.child(icon("check", 10.0, color)))
-                .with_animation(key("knob"), Animation::new(Duration::from_millis(if moving { 220 } else { 1 })).with_easing(ease_out_quint()), move |d, t| {
-                    let k = if !moving || t >= 1.0 { if on { 1.0 } else { 0.0 } } else if on { t } else { 1.0 - t };
-                    d.left(px(INSET + k * travel))
+                .bg(mix(rgb(off_knob), rgb(th().bg_deep), on))
+                .when(power && at > 0.5, |d| {
+                    let drawn = div().absolute().right(px(2.0)).top(px(2.0)).size(px(10.0));
+                    d.child(drawn.child(div().h_full().w(px(20.0 * (at - 0.5))).overflow_hidden().child(icon("check", 10.0, color))))
                 }),
         )
 }
@@ -225,10 +226,10 @@ macro_rules! lucide {
 
 pub(super) const ICON_FILES: &[(&str, &[u8])] = lucide![
     "layout-dashboard", "sliders-horizontal", "chart-line", "activity", "timer", "droplet", "palette",
-    "keyboard", "rotate-ccw", "download", "power",
+    "keyboard", "rotate-ccw", "power",
     "chevron-down", "chevron-right", "chevron-left", "check", "minus", "x", "grip-vertical", "gamepad-2", "pin", "square", "server", "package", "package-plus", "package-x", "package-open", "package-question-mark", "refresh-cw",
     // Kasumi's own, drawn like the others.
-    "shape-card", "shape-bar", "resize-right", "resize-left", "panel-frame", "panel-divider", "panel-arrow", "panel-drawer",
+    "shape-card", "shape-bar", "update-arrow", "resize-right", "resize-left", "panel-frame", "panel-divider", "panel-arrow", "panel-drawer",
 ];
 
 impl gpui::AssetSource for Icons {
@@ -253,7 +254,6 @@ pub(super) fn icon_path(name: &'static str) -> &'static str {
         "palette" => "icons/palette.svg",
         "keyboard" => "icons/keyboard.svg",
         "restart_alt" | "reset" => "icons/rotate-ccw.svg",
-        "download" => "icons/download.svg",
         "panel-frame" => "icons/panel-frame.svg",
         "panel-divider" => "icons/panel-divider.svg",
         "panel-arrow" => "icons/panel-arrow.svg",
@@ -272,6 +272,7 @@ pub(super) fn icon_path(name: &'static str) -> &'static str {
         "refresh" => "icons/refresh-cw.svg",
         "minimize" => "icons/minus.svg",
         "close" => "icons/x.svg",
+        "update_arrow" => "icons/update-arrow.svg",
         "grip" => "icons/grip-vertical.svg",
         "game" => "icons/gamepad-2.svg",
         "pin" => "icons/pin.svg",

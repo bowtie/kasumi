@@ -244,9 +244,8 @@ struct Settings {
     /// The window opens hidden and shows once it is the height its page needs, so it never opens at
     /// one size and jumps to another.
     revealed: bool,
-    /// Each switch's last state and when it changed: a switch animates only for a moment after it
-    /// flips, not when the window or a page first draws it.
-    switch_seen: std::cell::RefCell<std::collections::HashMap<(&'static str, usize), (bool, std::time::Instant)>>,
+    /// Each switch on its way after a click. One drawn for the first time is simply there.
+    switches: std::cell::RefCell<std::collections::HashMap<(&'static str, usize), Fade>>,
     /// Scroll position of the open page.
     page_scroll: gpui::ScrollHandle,
     focus: FocusHandle,
@@ -282,6 +281,7 @@ struct Settings {
     _subs: Vec<Subscription>,
     _poll: gpui::Task<()>,
     _update_check: gpui::Task<()>,
+    _update_pulse: gpui::Task<()>,
     _follow_wallpaper: gpui::Task<()>,
     _follow_game: gpui::Task<()>,
     /// The desktop's wallpaper, on the preview's screen; None leaves that plain and dark.
@@ -298,6 +298,8 @@ struct Settings {
     toast_turn: (bool, Option<std::time::Instant>),
     /// When a click led to the update card, which lights up for it.
     card_flash: Option<std::time::Instant>,
+    /// When the title bar's update icon last pulsed, and whether the pointer was on it.
+    update_pulse: Option<(std::time::Instant, bool)>,
     /// The widget clicked in the preview, and when: its card's icon does the same.
     part_flash: Option<(Part, std::time::Instant)>,
     update_state: UpdateState,
@@ -340,6 +342,12 @@ impl Settings {
             });
             if alive.is_err() {
                 break;
+            }
+        });
+        // The update icon pulses now and then, and all the while the pointer is on it.
+        let update_pulse = cx.spawn(async move |this, cx| {
+            while this.update(cx, |t: &mut Settings, cx| t.pulse_update_icon(cx)).is_ok() {
+                cx.background_executor().timer(updates::PULSE_EVERY).await;
             }
         });
         // Asks GitHub for a newer release at startup and then once a day, while the setting is on. Off, it
@@ -417,7 +425,7 @@ impl Settings {
             confirm_reset: false,
             prev_page: None,
             revealed: false,
-            switch_seen: Default::default(),
+            switches: Default::default(),
             page_changed: std::time::Instant::now(),
             page_turn: 0,
             page_scroll: gpui::ScrollHandle::new(),
@@ -440,10 +448,12 @@ impl Settings {
             _subs: Vec::new(),
             _poll: poll,
             _update_check: update_check,
+            _update_pulse: update_pulse,
             update: None,
             update_toast: false,
             toast_turn: (false, None),
             card_flash: None,
+            update_pulse: None,
             part_flash: None,
             update_state: UpdateState::Idle,
             bar_shown: 0.0,
@@ -452,16 +462,9 @@ impl Settings {
         }
     }
 
-    /// Whether the switch `id`/`n` flipped to `on` a moment ago, so it should still be moving.
-    fn switch_moving(&self, id: &'static str, n: usize, on: bool) -> bool {
-        let now = std::time::Instant::now();
-        let mut seen = self.switch_seen.borrow_mut();
-        let long_ago = now.checked_sub(Duration::from_secs(5)).unwrap_or(now);
-        let entry = seen.entry((id, n)).or_insert((on, long_ago));
-        if entry.0 != on {
-            *entry = (on, now);
-        }
-        now.duration_since(entry.1) < Duration::from_millis(300)
+    /// How far a switch has come to `on`, 0 (off) to 1 (on) at an even pace.
+    fn switch_at(&self, id: &'static str, n: usize, on: bool) -> f32 {
+        self.switches.borrow_mut().entry((id, n)).or_default().way(on, std::time::Instant::now())
     }
 
     /// Goes to a page: the old one slides out as the new one slides in.
@@ -560,8 +563,12 @@ impl Render for Settings {
             .size_full()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this: &mut Settings, ev: &KeyDownEvent, window, cx| this.record_key(ev, window, cx)))
-            .child(title_bar(self.update_button(cx), self.preview_toggle(cx)))
+            .child(title_bar(self.update_icon(cx), self.preview_toggle(cx)))
             .child(div().flex_1().min_h(px(0.0)).w_full().overflow_hidden().child(self.page_view(cx)));
+        // Drawing the page is what starts a switch, so only now is it known whether one is moving.
+        if self.switches.borrow().values().any(Fade::moving) || self.update_pulse.is_some_and(|(b, _)| b.elapsed() < updates::PULSE + Duration::from_millis(40)) {
+            window.request_animation_frame();
+        }
         let notice = self.update_notice(window, cx);
         // The font is the notice's too.
         div()
@@ -796,9 +803,8 @@ mod tests {
         });
         draw(cx);
         let at = |cx: &mut VisualTestContext, name: &'static str| cx.debug_bounds(name).expect(name);
-        let (version, button, preview, close) = (at(cx, "title-version"), at(cx, "update-button"), at(cx, "preview-toggle"), at(cx, "caption-close"));
+        let (version, button, preview) = (at(cx, "title-version"), at(cx, "update-button"), at(cx, "preview-toggle"));
         assert!(version.right() <= button.left() && button.right() <= preview.left(), "{version:?} {button:?} {preview:?}");
-        assert!(button.size.width < preview.size.width && button.size.width < close.size.width, "it is smaller than the window's buttons");
         click(cx, button);
         assert_eq!(settings.read_with(cx, |s, _| s.page), Page::General);
         // The notice drops out from under the title bar, and closing it takes it away.
