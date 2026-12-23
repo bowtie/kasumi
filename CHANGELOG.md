@@ -8,7 +8,6 @@
 - **Busiest CPU core.** The panel's CPU row shows it under the game's share: a game held up by one thread shows there while the whole CPU looks idle.
 - **Stutter as a share of time.** Frame pacing shows how much of the last minute went into frames over 2.5 times the average, as CapFrameX's overlay does.
 - **G-Sync / VRR status.** The presentation mode names what makes the display refresh at the game's pace: *MPO flip (G-Sync)* for NVIDIA's own hardware, *(VRR)* for FreeSync and G-Sync Compatible monitors. NVIDIA cards, driver 525 or newer.
-- **Log frames to a file.** An item in the tray menu writes one CSV line per frame to `%ProgramData%\Kasumi\frames`, for checking the figures against PresentMon or another tool. It switches itself off at 100 MB and when Kasumi restarts.
 - **GPU latency in the latency widget.** Shows how long the GPU takes from the game's Present call until that frame's GPU work is done (PresentMon's *Render Present Latency*), separately from the time to reach the screen. The widget now calls that time *To screen* instead of *Scanout*; its frame-interval cell was removed because Frame pacing already shows it.
 - **Spike in the stats panel.** The slowest frame of the last 2 seconds, beside the latency, in red when it took over twice the usual time. It replaces the red dots on the graph and has its own switch (*Spike* among the Card's sections).
 - **A new Bar.** Its names sit on solid colour, figures that belong together stand closer, and an outline marks what limits the frame rate. It replaces the old look.
@@ -17,6 +16,9 @@
 - **A livelier preview.** Dragging a widget shows the spots it can snap to, and it glides into place. A widget dropped on another swaps places with it, or the other moves to the nearest free spot.
 
 ### Changed
+- **Reordering you can see.** Drag a figure in the Bar's list and its row moves up and down with the pointer while the others make way. The figures in the Bar slide to their new places as you do.
+- **A tray menu of its own.** A right click on the tray icon opens a small menu in the settings window's look, with the overlay and each widget to switch on or off in its own colour, and the overlay no longer stands still while it is open.
+- **Settings open at once.** The window is made ready in the background after Kasumi starts, so the first click on the tray icon no longer waits for it.
 - **Changes you can follow.** Switching between Card and Bar turns the panel from one into the other, in the preview and over the game. Widgets you move glide to their new place over the game too, and in the preview they jump onto a spot as soon as you drag them near one, with the overlay following along. The ticks and small boxes in the settings move when clicked.
 - **A tidier settings window.** The stats panel is a Card or a Bar, picked at the top of its options. Both list their figures in the same order, each with its own ticks, and the graphics API, frame time and bottleneck have switches in both. *Game / System* and *Live / Hitch* are one small box on the figure's row, and starting and closing have a card of their own.
 - **Panels that are easier to read over a game.** Text in the Card and the widgets loses the dark outline that filled its small letters, and is brighter; names and units are a size larger.

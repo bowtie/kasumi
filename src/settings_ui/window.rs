@@ -133,6 +133,57 @@ pub(super) fn restore_window_position() {
     }
 }
 
+/// The name of the event that has a settings window started ahead of time (`--hidden`) show itself.
+pub const SHOW_EVENT: windows::core::PCWSTR = windows::core::w!("Local\\Kasumi.Settings.Show");
+
+/// The name of the event that has the window turn to its Settings tab: what "Settings" in the tray menu means.
+pub const TAB_EVENT: windows::core::PCWSTR = windows::core::w!("Local\\Kasumi.Settings.Tab");
+
+/// Waits until the Settings tab is asked for. Blocks its thread. False when that can't be listened for.
+pub(super) fn wait_for_tab() -> bool {
+    use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+    unsafe {
+        // The overlay's, or made here when this window is on its own.
+        let Ok(event) = CreateEventW(None, false, false, TAB_EVENT) else { return false };
+        let asked = WaitForSingleObject(event, INFINITE) == WAIT_OBJECT_0;
+        let _ = CloseHandle(event);
+        asked
+    }
+}
+
+/// Whether the window stays hidden, ready, until it is asked for.
+static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(super) fn hold_window() {
+    HELD.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(super) fn window_held() -> bool {
+    HELD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Shows the window for the first time and puts it in front, unless it is held back.
+pub(super) fn show_window(window: &mut Window) {
+    if !window_held() {
+        window.activate_window();
+    }
+}
+
+/// Waits until a held window is asked for. Blocks its thread.
+pub(super) fn wait_until_asked() {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{INFINITE, OpenEventW, SYNCHRONIZATION_SYNCHRONIZE, WaitForSingleObject};
+    unsafe {
+        // Without the event nobody could ask: show it.
+        if let Ok(event) = OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, SHOW_EVENT) {
+            WaitForSingleObject(event, INFINITE);
+            let _ = CloseHandle(event);
+        }
+    }
+    HELD.store(false, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// The name of the event that is set while the settings window waits for a new hotkey, so the overlay
 /// doesn't act on the keys being recorded (see `set_recording_hotkey`).
 pub const RECORDING_EVENT: windows::core::PCWSTR = windows::core::w!("Local\\Kasumi.Hotkey.Recording");
@@ -447,7 +498,7 @@ impl Settings {
                             fit_height((want * scale).round() as i32);
                         }
                         if first {
-                            let _ = cx.update(|window, _| window.activate_window());
+                            let _ = cx.update(|window, _| show_window(window));
                         }
                     }));
                 } else if !self.revealed {
@@ -457,7 +508,7 @@ impl Settings {
                     self._fit = Some(cx.spawn_in(window, async move |_, cx| {
                         restore_window_position();
                         fit_window(first_w);
-                        let _ = cx.update(|window, _| window.activate_window());
+                        let _ = cx.update(|window, _| show_window(window));
                     }));
                 }
             }
@@ -465,7 +516,7 @@ impl Settings {
             // Maximised, or mid-slide: there is no height to fit, show it as it is.
             self.revealed = true;
             apply_window_icon();
-            window.activate_window();
+            show_window(window);
         }
     }
 }

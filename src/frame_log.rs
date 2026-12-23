@@ -1,8 +1,7 @@
 //! The frame log: one CSV line per present of the shown game, for checking Kasumi's figures frame by
 //! frame against another tool. Columns are named as PresentMon names them where they mean the same.
 //!
-//! Switched on and off in the tray menu, or by making the file `log-frames.on` in
-//! %ProgramData%\Kasumi. The logs go to the folder `frames` there.
+//! Only in debug builds. Switched on by making the file `log-frames.on` in %ProgramData%\Kasumi and off by deleting it. The logs go to the folder `frames` there.
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -30,13 +29,8 @@ pub fn is_on() -> bool {
     switch().exists()
 }
 
-pub fn set_on(on: bool) {
-    if on {
-        let _ = std::fs::create_dir_all(folder());
-        let _ = std::fs::write(switch(), "");
-    } else {
-        let _ = std::fs::remove_file(switch());
-    }
+pub fn turn_off() {
+    let _ = std::fs::remove_file(switch());
 }
 
 struct OpenLog {
@@ -74,7 +68,7 @@ impl FrameLog {
         let frames = collector.frames_since(pid, log.last);
         if log.write(&frames).is_err() || log.bytes > MAX_BYTES {
             self.open = None;
-            set_on(false);
+            turn_off();
         }
     }
 }

@@ -10,6 +10,7 @@ use crate::overlay::painter::Painter;
 use crate::overlay::style::{mix_rgb, rect, rgb, th};
 use kasumi::design::{bright, gap, label, lift, sizes};
 use kasumi::config::{BarGroup, Config};
+use kasumi::slides::{beneath, Slides};
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Dxgi::DXGI_PRESENT;
@@ -89,6 +90,8 @@ pub struct BarState {
     game: String,
     fits: Vec<Fit>,
     groups: Vec<Growing>,
+    /// Where each group is, and the Bar's end (None), while a new order has them change places.
+    slides: Slides<Option<BarGroup>>,
     /// How far the GPU and CPU limit highlights have faded in (0 to 1).
     limit: [f32; 2],
     warnings: Vec<Warning>,
@@ -160,6 +163,7 @@ impl BarState {
             self.game = game.to_string();
             self.fits.clear();
             self.groups.clear();
+            self.slides.clear();
         }
     }
 
@@ -246,7 +250,11 @@ fn gap_before(shown: &[Shown], i: usize) -> f32 {
 /// The Bar's groups as they stand this time.
 pub struct Laid {
     shown: Vec<Shown>,
-    gaps: Vec<f32>,
+    /// Where each starts, after the Bar's padding, and how much of it shows while another passes over it.
+    at: Vec<f32>,
+    seen: Vec<f32>,
+    /// The one that passes over the others: drawn last.
+    lead: Option<usize>,
     /// How wide they are together.
     inner: f32,
     pub animating: bool,
@@ -299,9 +307,23 @@ pub unsafe fn lay_out(gfx: &Gfx, rec: &Record, hist: &mut History, cfg: &Config)
         }
     }
 
-    let gaps: Vec<f32> = (0..shown.len()).map(|i| gap_before(&shown, i)).collect();
-    let inner: f32 = shown.iter().zip(&gaps).map(|(s, gap)| ease(s.progress) * (gap + s.width)).sum();
-    Ok(Laid { shown, gaps, inner, animating })
+    let mut places = Vec::new();
+    let mut inner = 0.0;
+    for (i, s) in shown.iter().enumerate() {
+        let k = ease(s.progress);
+        inner += k * gap_before(&shown, i);
+        places.push((Some(s.group), inner));
+        inner += k * s.width;
+    }
+    places.push((None, inner));
+    let slides = &mut hist.bar.slides;
+    slides.step(&places, Instant::now());
+    let at: Vec<f32> = places.iter().filter_map(|p| slides.at(p.0)).collect();
+    let lead = slides.lead().and_then(|g| shown.iter().position(|s| Some(s.group) == g));
+    let spans: Vec<(f32, f32)> = shown.iter().zip(&at).map(|(s, x)| (*x, ease(s.progress) * s.width)).collect();
+    let seen = (0..shown.len()).map(|i| lead.filter(|l| *l != i).map_or(1.0, |l| beneath(spans[l], spans[i]))).collect();
+    animating |= slides.moving();
+    Ok(Laid { shown, seen, lead, inner: at.last().copied().unwrap_or(inner), at, animating })
 }
 
 /// The Bar's background with its left edge at `left`. Where a notch is stuck to an edge of the screen, its corners are
@@ -318,10 +340,10 @@ pub unsafe fn draw_figures(gfx: &Gfx, cfg: &Config, laid: &Laid) -> Result<()> {
     let parts = Parts { p: &p };
     let sizes = sizes(cfg.bar_notch);
     let cy = sizes.height / 2.0 + lift(cfg.notch_edge());
-    let mut x = sizes.pad;
-    for (s, gap) in laid.shown.iter().zip(&laid.gaps) {
+    let others = (0..laid.shown.len()).filter(|i| laid.lead != Some(*i));
+    for i in others.chain(laid.lead) {
+        let (s, x, seen) = (&laid.shown[i], sizes.pad + laid.at[i], laid.seen[i]);
         let k = ease(s.progress);
-        x += k * gap;
         // Growing in: the group fades and scales up from the middle of the room it has so far.
         let growing = k < 0.999;
         let middle = x + k * s.width / 2.0;
@@ -339,11 +361,12 @@ pub unsafe fn draw_figures(gfx: &Gfx, cfg: &Config, laid: &Laid) -> Result<()> {
         };
         if growing {
             let size = 0.55 + 0.45 * k;
-            p.moved(size, (middle * (1.0 - size), cy * (1.0 - size)), k, draw)?;
+            p.moved(size, (middle * (1.0 - size), cy * (1.0 - size)), k * seen, draw)?;
+        } else if seen < 1.0 {
+            p.moved(1.0, (0.0, 0.0), seen, draw)?;
         } else {
             draw()?;
         }
-        x += k * s.width;
     }
     Ok(())
 }

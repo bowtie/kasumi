@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::design::*;
+use crate::slides::beneath;
 
 /// A chip: its name, and its value if it has one; lit up where the frame rate is limited.
 fn stat_chip(cfg: &Config, group: BarGroup) -> Div {
@@ -28,8 +29,22 @@ fn stat_chip(cfg: &Config, group: BarGroup) -> Div {
         .when(lit, |d| d.child(div().absolute().left_0().top_0().size_full().rounded(sp(CHIP.1)).border_1().border_color(rgb(color))))
 }
 
-/// The Bar as drawn in game (see `draw_bar` in src/overlay/bar.rs), with sample data.
-pub(super) fn preview_bar(cfg: &Config) -> Div {
+/// Where the Bar's groups start in the preview (96-dpi units), after its padding.
+pub(super) fn bar_places(cfg: &Config) -> Vec<(BarGroup, f32)> {
+    let (mut x, mut before) = (0.0, None);
+    let place = |g| {
+        x += before.map_or(0.0, |b| gap(b, g));
+        before = Some(g);
+        let at = x;
+        x += group_width(g, cfg);
+        (g, at)
+    };
+    cfg.bar_groups().into_iter().map(place).collect()
+}
+
+/// The Bar as drawn in game (see `draw_bar` in src/overlay/bar.rs), with sample data. `slides`: its groups on their way
+/// to new places.
+pub(super) fn preview_bar(cfg: &Config, slides: &Slides<BarGroup>) -> Div {
     let (groups, sizes) = (cfg.bar_groups(), sizes(cfg.bar_notch));
     let shell = div()
         .relative()
@@ -39,12 +54,15 @@ pub(super) fn preview_bar(cfg: &Config) -> Div {
         .bg(rgb(th().panel).opacity(cfg.opacity.clamp(OPACITY_RANGE.0, OPACITY_RANGE.1)));
     let shell = round_free_corners(shell, cfg.attached(), sp(sizes.radius));
     let mut row = h_flex().relative().top(sp(lift(cfg.notch_edge()))).h_full().px(sp(sizes.pad)).items_center();
+    let lead = slides.lead();
+    let span = |g: BarGroup| slides.at(g).map(|x| (x, group_width(g, cfg)));
     for (i, &group) in groups.iter().enumerate() {
         if i > 0 {
             row = row.child(div().flex_none().w(sp(gap(groups[i - 1], group))));
         }
+        let seen = lead.filter(|l| *l != group).and_then(span).zip(span(group)).map_or(1.0, |(l, own)| beneath(l, own));
         // Exactly as wide as the stage takes it to be.
-        row = row.child(h_flex().flex_none().w(sp(group_width(group, cfg))).child(stat_chip(cfg, group)));
+        row = row.child(h_flex().flex_none().relative().left(sp(slides.offset(group))).opacity(seen).w(sp(group_width(group, cfg))).child(stat_chip(cfg, group)));
     }
     shell.child(row)
 }

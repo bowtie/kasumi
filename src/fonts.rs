@@ -9,11 +9,16 @@ pub const MAPLE_MONO: [&[u8]; 3] = [
     include_bytes!("../assets/fonts/MapleMono-NF-Bold.ttf"),
 ];
 
-/// A DirectWrite font collection holding Maple Mono NF, read from the program's own bytes. `None`
+/// Inter, a variable font, and the family the settings window and the tray menu ask it for.
+pub const INTER: &[u8] = include_bytes!("../assets/fonts/InterVariable.ttf");
+pub const INTER_FAMILY: &str = "Inter Variable Text";
+
+/// A DirectWrite font collection holding `files` (one of the fonts above), read from the program's own bytes. `None`
 /// when it cannot be made (before Windows 10 1703): the caller then asks for the system font of the
 /// same name, and DirectWrite falls back to another if that is missing too.
-pub fn maple_mono_collection(
+pub fn collection(
     factory: &windows::Win32::Graphics::DirectWrite::IDWriteFactory,
+    files: &[&'static [u8]],
 ) -> Option<windows::Win32::Graphics::DirectWrite::IDWriteFontCollection> {
     use windows::core::Interface;
     use windows::Win32::Graphics::DirectWrite::{IDWriteFactory5, IDWriteFontCollection};
@@ -22,7 +27,7 @@ pub fn maple_mono_collection(
         let loader = factory5.CreateInMemoryFontFileLoader().ok()?;
         factory.RegisterFontFileLoader(&loader).ok()?;
         let builder = factory5.CreateFontSetBuilder().ok()?;
-        for bytes in MAPLE_MONO {
+        for bytes in files {
             // The bytes are `'static`, so they outlive the loader without an owner object.
             let file = loader.CreateInMemoryFontFileReference(factory, bytes.as_ptr() as *const _, bytes.len() as u32, None).ok()?;
             builder.AddFontFile(&file).ok()?;
@@ -41,12 +46,15 @@ mod tests {
         use windows::Win32::Graphics::DirectWrite::{DWriteCreateFactory, IDWriteFactory, DWRITE_FACTORY_TYPE_SHARED};
         unsafe {
             let factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).unwrap();
-            let collection = super::maple_mono_collection(&factory).expect("a collection from the bundled bytes");
+            let collection = super::collection(&factory, &super::MAPLE_MONO).expect("a collection from the bundled bytes");
             let (mut index, mut exists) = (0u32, windows::core::BOOL(0));
             collection.FindFamilyName(w!("Maple Mono NF"), &mut index, &mut exists).unwrap();
             assert!(exists.as_bool(), "the family is in the bundled collection");
             let family = collection.GetFontFamily(index).unwrap();
             assert!(family.GetFontCount() >= 3, "medium, semibold and bold");
+            let inter = super::collection(&factory, &[super::INTER]).expect("a collection from the bundled bytes");
+            inter.FindFamilyName(&windows::core::HSTRING::from(super::INTER_FAMILY), &mut index, &mut exists).unwrap();
+            assert!(exists.as_bool(), "Inter's family is in its collection");
         }
     }
 }

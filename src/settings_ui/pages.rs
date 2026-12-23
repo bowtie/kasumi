@@ -5,17 +5,26 @@ use super::*;
 /// The width of an open widget card's options.
 pub(super) const OPTIONS_W: f32 = INSPECTOR_W - 1.0 - 16.0 - PAGE_PAD_RIGHT - 24.0;
 
-/// What dragging a Bar item in the order list carries.
-#[derive(Clone)]
-pub(super) struct DragGroup(pub(super) BarGroup);
+/// The height of a row in the list of figures, and from one to the next.
+const ROW_H: f32 = 32.0;
+const ROW_PITCH: f32 = ROW_H + 4.0;
 
-/// What follows the pointer while an item is dragged.
-pub(super) struct DragChip(pub(super) &'static str);
+/// How far the pointer moves before a press on a row drags it.
+const DRAG_FROM: f32 = 4.0;
 
-impl Render for DragChip {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div().px(px(12.0)).py(px(6.0)).rounded(px(6.0)).bg(rgb(th().primary)).text_color(rgb(th().on_primary)).text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).child(self.0)
-    }
+/// How far past the middle between two places (parts of a row) a dragged row goes before it takes the next one: a pointer
+/// that rests there doesn't have the two swap back and forth.
+const ROW_HOLD: f32 = 0.1;
+
+/// A row of the Bar's figures under the pressed pointer.
+#[derive(Clone, Copy)]
+pub(super) struct RowDrag {
+    group: BarGroup,
+    /// Where the pointer pressed, on the page however far that is scrolled, and where the row was then.
+    pressed: f32,
+    from: f32,
+    /// Where the row is, once it moves.
+    at: Option<f32>,
 }
 
 /// Padding on the right of the settings page, the same as on its left: the scrollbar floats over it.
@@ -45,7 +54,8 @@ const BESIDE: [(BarGroup, BarGroup); 2] = [(BarGroup::Frame, BarGroup::Graph), (
 
 /// The panel's figures as a list of tick rows, the Card and the Bar each with ticks of their own. The Bar's stand in the
 /// order they show, reordered by dragging. `turn`: how far the list has changed to the shape in use (0 to 1).
-pub(super) fn section_toggles(cfg: &Config, turn: f32, flips: &Flips, cx: &mut Context<Settings>) -> Div {
+pub(super) fn section_toggles(settings: &Settings, cfg: &Config, cx: &mut Context<Settings>) -> Div {
+    let (turn, flips) = (settings.shape_turn(), &settings.flips);
     let [card, bar] = [PanelStyle::Card, PanelStyle::Bar].map(|style| Config { style, ..cfg.clone() });
     let in_bar = cfg.style == PanelStyle::Bar;
     // How far it is the Bar's.
@@ -63,18 +73,15 @@ pub(super) fn section_toggles(cfg: &Config, turn: f32, flips: &Flips, cx: &mut C
             .debug_selector(move || format!("figure-{}", g.key()))
             .when(movable, |row| {
                 row.cursor_grab()
-                    .drag_over::<DragGroup>(|s, _, _, _| s.bg(rgb(th().accent).opacity(0.18)))
-                    .on_drag(DragGroup(g), |d, _, _, cx| {
-                        let name = d.0.name();
-                        cx.new(|_| DragChip(name))
-                    })
-                    .on_drop(cx.listener(move |this: &mut Settings, d: &DragGroup, _, cx| {
-                        this.cfg.move_bar_group(d.0, g);
-                        this.save();
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |this: &mut Settings, ev: &MouseDownEvent, _, cx| {
+                        this.press_row(g, ev.position.y.as_f32());
                         cx.notify();
                     }))
             })
             .on_click(cx.listener(move |this: &mut Settings, _: &ClickEvent, _, cx| {
+                if std::mem::take(&mut this.row_dropped) {
+                    return;
+                }
                 if this.cfg.group_on(g).is_some() {
                     this.flips.start(g.key(), "");
                 }
@@ -94,9 +101,18 @@ pub(super) fn section_toggles(cfg: &Config, turn: f32, flips: &Flips, cx: &mut C
             })
     };
     let lines = |c: &Config| c.group_list().into_iter().filter(|g| BESIDE.iter().all(|b| b.1 != *g)).collect::<Vec<_>>();
-    let mut list = v_flex().gap(px(4.0));
+    let mut list = v_flex().relative().gap(px(ROW_PITCH - ROW_H));
+    let mut lifted = None;
     for g in lines(cfg) {
-        let mut line = h_flex().child(row(g).flex_1().min_w(px(0.0)));
+        // The one dragged, or on its way down after that, is drawn over the others and leaves its room free.
+        if let Some(at) = settings.lifted_row(g) {
+            let held = settings.row_drag.is_some();
+            let row = row(g).when(held, |d| d.cursor_grabbing());
+            lifted = Some(div().absolute().left_0().right_0().top(px(at)).rounded(px(6.0)).bg(rgb(th().line)).shadow_md().child(row));
+            list = list.child(div().h(px(ROW_H)));
+            continue;
+        }
+        let mut line = h_flex().relative().top(px(settings.row_slides.offset(g))).child(row(g).flex_1().min_w(px(0.0)));
         if let Some((_, beside)) = BESIDE.iter().find(|b| b.0 == g).filter(|_| barred < 1.0) {
             // It opens and closes at the line's end, itself as wide as ever.
             let open = 1.0 - barred;
@@ -104,11 +120,106 @@ pub(super) fn section_toggles(cfg: &Config, turn: f32, flips: &Flips, cx: &mut C
         }
         list = list.child(line);
     }
+    list = list.children(lifted).when(settings.row_drag.is_some(), |d| d.child(follow_row(cx)));
     // In an order of the Bar's own the names change places, so the whole list fades in.
     list.when(turn < 1.0 && lines(&card) != lines(&bar), |d| d.opacity(turn))
 }
 
+/// Has the dragged row follow the pointer wherever that is, off the list too, until the button is up.
+fn follow_row(cx: &mut Context<Settings>) -> impl IntoElement {
+    let settings = cx.entity();
+    canvas(
+        |_, _, _| {},
+        move |_, _, window, _| {
+            let this = settings.clone();
+            window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                if phase.capture() {
+                    this.update(cx, |this, cx| {
+                        if ev.pressed_button == Some(MouseButton::Left) { this.drag_row(ev.position.y.as_f32()) } else { this.drop_row() }
+                        cx.notify();
+                    });
+                }
+            });
+            window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
+                if phase.capture() && ev.button == MouseButton::Left {
+                    settings.update(cx, |this, cx| {
+                        this.drop_row();
+                        cx.notify();
+                    });
+                }
+            });
+        },
+    )
+    .absolute()
+    .size_0()
+}
+
 impl Settings {
+    /// Where the Bar's figures and the rows of their list belong now, for a new order to have them slide there.
+    pub(super) fn step_slides(&mut self) {
+        let now = std::time::Instant::now();
+        if self.cfg.style != PanelStyle::Bar {
+            self.bar_slides.clear();
+            self.row_slides.clear();
+            self.row_drag = None;
+            return;
+        }
+        self.bar_slides.step(&bar_places(&self.cfg), now);
+        // The list fades to the Bar's order when the shape changes.
+        if self.shape_clock() < 1.0 {
+            self.row_slides.clear();
+        } else {
+            let rows: Vec<_> = self.cfg.group_list().into_iter().enumerate().map(|(i, g)| (g, i as f32 * ROW_PITCH)).collect();
+            self.row_slides.step(&rows, now);
+        }
+    }
+
+    /// Where `g`'s row is while it is over the others: dragged, or on its way from there to its place.
+    fn lifted_row(&self, g: BarGroup) -> Option<f32> {
+        match self.row_drag {
+            Some(d) if d.group == g => d.at,
+            _ => self.row_slides.at(g).filter(|_| self.row_lifted == Some(g) && self.row_slides.moves(g)),
+        }
+    }
+
+    fn on_page(&self, y: f32) -> f32 {
+        y - self.page_scroll.offset().y.as_f32()
+    }
+
+    fn press_row(&mut self, group: BarGroup, y: f32) {
+        self.row_dropped = false;
+        if let Some(from) = self.row_slides.at(group) {
+            self.row_drag = Some(RowDrag { group, pressed: self.on_page(y), from, at: None });
+        }
+    }
+
+    /// Moves the dragged row up or down with the pointer. Each row it passes makes way at once, in the overlay too.
+    fn drag_row(&mut self, y: f32) {
+        let y = self.on_page(y);
+        let Some(d) = &mut self.row_drag else { return };
+        if d.at.is_none() && (y - d.pressed).abs() < DRAG_FROM {
+            return;
+        }
+        let order = self.cfg.bar_order();
+        let Some(place) = order.iter().position(|g| *g == d.group) else { return };
+        let at = (d.from + y - d.pressed).clamp(0.0, (order.len() - 1) as f32 * ROW_PITCH);
+        d.at = Some(at);
+        let group = d.group;
+        self.row_lifted = Some(group);
+        let over = at / ROW_PITCH;
+        if (over - place as f32).abs() > 0.5 + ROW_HOLD {
+            self.cfg.move_bar_group(group, order[over.round() as usize]);
+            self.save();
+        }
+    }
+
+    fn drop_row(&mut self) {
+        if let Some(RowDrag { group, at: Some(at), .. }) = self.row_drag.take() {
+            self.row_dropped = true;
+            self.row_slides.release(group, at, std::time::Instant::now());
+        }
+    }
+
     /// Hotkeys: click a key, then press the new combination.
     pub(super) fn hotkey_rows(&self, cfg: &Config, cx: &mut Context<Self>) -> Div {
         let recording = self.recording;
@@ -308,7 +419,7 @@ impl Settings {
             if can_open && (open || turns > 0) {
                 let mut body = v_flex().flex_none().px(px(12.0)).pt(px(2.0)).pb(px(12.0)).gap(px(10.0));
                 if part == Part::Panel {
-                    body = body.child(self.shape_picker(cfg, cx)).child(section_toggles(cfg, self.shape_turn(), &self.flips, cx));
+                    body = body.child(self.shape_picker(cfg, cx)).child(section_toggles(self, cfg, cx));
                 }
                 let measured = self.body_h[i].clone();
                 let body = body.relative().child(

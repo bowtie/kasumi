@@ -1,22 +1,28 @@
-//! The tray icon and its menu, and the window procedure behind them.
+//! The tray icon, what its menu does (see `tray_menu` for how it looks), and the window procedure behind them.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use kasumi::config::Config;
+use kasumi::config::HotkeyAction;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{DefWindowProcW, HTTRANSPARENT, PostQuitMessage, WM_DESTROY, WM_NCHITTEST};
-use windows::core::w;
 
 // Tray icon.
 pub const TRAY_UID: u32 = 1;
 
 pub const WM_TRAY: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
-pub const CMD_SETTINGS: usize = 1;
-pub const CMD_TOGGLE: usize = 2;
-pub const CMD_QUIT: usize = 3;
-pub const CMD_LOG: usize = 4;
+
+/// What the tray icon's menu offers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Command {
+    Settings,
+    /// Switches the overlay (`Toggle`) or one widget on or off; the menu stays open.
+    Switch(HotkeyAction),
+    Quit,
+}
+
+/// The icon was right-clicked: the overlay's loop opens the menu.
+pub static TRAY_MENU: AtomicBool = AtomicBool::new(false);
 pub static TRAY_SETTINGS: AtomicBool = AtomicBool::new(false);
-pub static TRAY_TOGGLE: AtomicBool = AtomicBool::new(false);
 pub static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
 pub struct TrayIcon {
@@ -107,65 +113,14 @@ pub unsafe fn remove_tray_icon(hwnd: HWND) {
     let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
 }
 
-pub unsafe fn show_tray_menu(hwnd: HWND) {
-    use windows::core::PCWSTR;
-    use windows::Win32::Foundation::POINT;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, MF_CHECKED, MF_SEPARATOR, MF_STRING, PostMessageW,
-        SetForegroundWindow, TrackPopupMenu, TPM_BOTTOMALIGN, TPM_RIGHTBUTTON, WM_NULL,
-    };
-    let Ok(menu) = CreatePopupMenu() else { return };
-    let _ = AppendMenuW(menu, MF_STRING, CMD_SETTINGS, w!("Settings"));
-    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-    // Each item names its hotkey, as set in the settings window.
-    let keys = Config::load().hotkeys;
-    let label = |name: &str, key: &str| -> Vec<u16> {
-        let text = if key.is_empty() { name.to_string() } else { format!("{name} ({key})") };
-        text.encode_utf16().chain([0]).collect()
-    };
-    let toggle = label("Show / hide overlay", &keys.toggle);
-    let quit: Vec<u16> = "Quit".encode_utf16().chain([0]).collect();
-    let _ = AppendMenuW(menu, MF_STRING, CMD_TOGGLE, PCWSTR(toggle.as_ptr()));
-    let log = if kasumi::frame_log::is_on() { MF_STRING | MF_CHECKED } else { MF_STRING };
-    let _ = AppendMenuW(menu, log, CMD_LOG, w!("Log frames to a file"));
-    let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT, PCWSTR(quit.as_ptr()));
-    let mut pt = POINT::default();
-    if GetCursorPos(&mut pt).is_ok() {
-        let _ = SetForegroundWindow(hwnd);
-        let _ = TrackPopupMenu(
-            menu,
-            TPM_RIGHTBUTTON | TPM_BOTTOMALIGN,
-            pt.x,
-            pt.y,
-            None,
-            hwnd,
-            None,
-        );
-        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
-    }
-    let _ = DestroyMenu(menu);
-}
-
 pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        WM_COMMAND, WM_CONTEXTMENU, WM_LBUTTONUP, WM_RBUTTONUP,
-    };
+    use windows::Win32::UI::WindowsAndMessaging::{WM_CONTEXTMENU, WM_LBUTTONUP, WM_RBUTTONUP};
     match msg {
         WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
         WM_TRAY => {
             match (lparam.0 & 0xFFFF) as u32 {
                 WM_LBUTTONUP => TRAY_SETTINGS.store(true, Ordering::Relaxed),
-                WM_RBUTTONUP | WM_CONTEXTMENU => show_tray_menu(hwnd),
-                _ => {}
-            }
-            LRESULT(0)
-        }
-        WM_COMMAND => {
-            match wparam.0 & 0xFFFF {
-                CMD_SETTINGS => TRAY_SETTINGS.store(true, Ordering::Relaxed),
-                CMD_LOG => kasumi::frame_log::set_on(!kasumi::frame_log::is_on()),
-            CMD_TOGGLE => TRAY_TOGGLE.store(true, Ordering::Relaxed),
-                CMD_QUIT => PostQuitMessage(0),
+                WM_RBUTTONUP | WM_CONTEXTMENU => TRAY_MENU.store(true, Ordering::Relaxed),
                 _ => {}
             }
             LRESULT(0)

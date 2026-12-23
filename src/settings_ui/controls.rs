@@ -458,6 +458,8 @@ pub(super) fn value_box(id: &'static str, value: &'static str, hex: u32, flip: f
         .text_color(rgb(hex))
         .children(turning.map(|(before, t)| line(before, -t, 1.0 - t)))
         .child(line(value, 1.0 - t, t))
+        // Nor is the row dragged by it.
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(cx.listener(move |this: &mut Settings, _: &ClickEvent, _, cx| {
             // Not the row's click, which switches the figure off.
             cx.stop_propagation();

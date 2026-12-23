@@ -248,10 +248,11 @@ impl Settings {
         let mut order: Vec<Part> = Part::ALL.into_iter().filter(|&p| p != self.selected).collect();
         order.push(self.selected);
         let mut parts: Vec<gpui::AnyElement> = Vec::new();
+        let slides = self.bar_slides.clone();
         let make_panel = |cfg: &Config| {
             with_preview_scale(k, || match cfg.style {
                 PanelStyle::Card => preview_panel(cfg),
-                PanelStyle::Bar => preview_bar(cfg),
+                PanelStyle::Bar => preview_bar(cfg, &slides),
             })
         };
         let make_preview = |part: Part| match part {

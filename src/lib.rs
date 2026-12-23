@@ -13,8 +13,10 @@ pub mod quit;
 pub mod update;
 pub mod vrr;
 pub mod settings_ui;
+pub mod slides;
 pub mod status;
 pub mod theme;
+#[cfg(debug_assertions)]
 pub mod frame_log;
 pub mod thread_cpu;
 pub mod thread_load;

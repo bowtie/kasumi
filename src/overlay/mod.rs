@@ -17,6 +17,7 @@ pub mod startup;
 pub mod style;
 pub mod surface;
 pub mod tray;
+pub mod tray_menu;
 pub mod turn;
 pub mod widget;
 
@@ -30,9 +31,10 @@ use crate::overlay::history::{History, Record};
 use crate::overlay::hotkeys::{hotkey_being_recorded, HotkeySet, or_none, toggle_part, toggle_shown};
 use crate::overlay::latency::{draw_latency, draw_latency_graph, latency_graph_rect};
 use crate::overlay::pacing::{draw_pacing, draw_pacing_graph, pacing_plot};
-use crate::overlay::settings_process::{open_or_focus_settings, SettingsProcess};
+use crate::overlay::settings_process::{ask_for_settings_tab, open_or_focus_settings, preload_settings, SettingsProcess};
 use crate::overlay::surface::{refresh_hz, Surface};
-use crate::overlay::tray::{refresh_tray_icon, TASKBAR_CREATED, TRAY_SETTINGS, TRAY_TOGGLE, TrayIcon, wndproc};
+use crate::overlay::tray::{refresh_tray_icon, Command, TASKBAR_CREATED, TRAY_MENU, TRAY_SETTINGS, TrayIcon, wndproc};
+use crate::overlay::tray_menu::TrayMenu;
 use crate::overlay::turn::{draw_turn, Slide, Stage, Turn};
 use crate::overlay::widget::frame_gen_label;
 use kasumi::collector_loop::Frames;
@@ -56,6 +58,9 @@ pub const WIDTH: f32 = kasumi::config::PANEL_WINDOW_WIDTH; // in 96-dpi units
 pub const HEIGHT: f32 = 356.0;
 
 pub const MARGIN: f32 = 20.0;
+
+/// How long after the start the settings window is made ready, once no game is in front: the overlay comes first.
+const PRELOAD_AFTER: Duration = Duration::from_secs(2);
 
 /// The size of the window for the panel's changes of place while there is none.
 const TURN_AT_REST: (f32, f32) = (16.0, 16.0);
@@ -128,6 +133,8 @@ pub unsafe fn run(text: &Mutex<(u64, String, Frames)>, settings: &mut Option<Set
     // Nothing on screen last round: wait for a short while instead of one display refresh at a time.
     let mut idle = false;
     let mut refresh_count = 0u32;
+    let mut menu: Option<TrayMenu> = None;
+    let (started, mut preload) = (Instant::now(), true);
     loop {
         if quit.as_ref().is_some_and(|q| q.requested()) {
             kasumi::collector::startup_log("overlay", "quit requested, stopping");
@@ -136,8 +143,34 @@ pub unsafe fn run(text: &Mutex<(u64, String, Frames)>, settings: &mut Option<Set
         if !pump_messages() {
             return Ok(());
         }
+        if TRAY_MENU.swap(false, Ordering::Relaxed) {
+            // The old window goes first: its leaving is not the new one's.
+            drop(menu.take());
+            menu = TrayMenu::open(&shared, &overlay.cfg).map_err(|e| eprintln!("Could not open the tray menu: {e}")).ok();
+        }
+        if let Some((open, chosen)) = menu.as_mut().map(|m| m.step(&overlay.cfg)) {
+            match chosen {
+                // While the menu still has the focus: only who has it may hand it on.
+                Some(Command::Settings) => {
+                    ask_for_settings_tab();
+                    open_or_focus_settings(settings);
+                }
+                Some(Command::Switch(what)) => overlay.change(|o| o.switch(what)),
+                Some(Command::Quit) => windows::Win32::UI::WindowsAndMessaging::PostQuitMessage(0),
+                None => {}
+            }
+            if !open {
+                menu = None;
+            }
+        }
         if TRAY_SETTINGS.swap(false, Ordering::Relaxed) {
             open_or_focus_settings(settings);
+        }
+        if preload && started.elapsed() >= PRELOAD_AFTER && !overlay.game_in_front {
+            preload = false;
+            if settings.is_none() {
+                *settings = preload_settings();
+            }
         }
         overlay.reload_config();
         // One redraw per display refresh, timed by DWM itself: it returns once the desktop has been
@@ -292,28 +325,42 @@ impl Overlay {
         }
     }
 
-    /// Acts on the hotkeys and the tray menu's show/hide.
+    /// Acts on the hotkeys.
     fn take_input(&mut self) {
-        // These save the config: never with an opacity part way through a fade.
-        let fading = std::mem::replace(&mut self.cfg.opacity, self.cfg_file.opacity);
-        let mut saved = false;
-        for action in self.hotkeys.pressed() {
-            match action {
-                HotkeyAction::Toggle => toggle_shown(&mut self.cfg, self.game_in_front, &mut self.forced),
-                part => toggle_part(&mut self.cfg, part),
+        let pressed = self.hotkeys.pressed();
+        if pressed.is_empty() {
+            return;
+        }
+        self.change(|o| {
+            for action in pressed {
+                match action {
+                    HotkeyAction::Toggle => toggle_shown(&mut o.cfg, o.game_in_front, &mut o.forced),
+                    part => toggle_part(&mut o.cfg, part),
+                }
             }
-            saved = true;
+        });
+    }
+
+    /// From the tray menu. The overlay's switch is the settings window's: it stays as set, whether a game is in front or not.
+    fn switch(&mut self, what: HotkeyAction) {
+        if what == HotkeyAction::Toggle {
+            self.cfg.enabled = !self.cfg.enabled;
+            self.forced = false;
+            let _ = self.cfg.save();
+        } else {
+            toggle_part(&mut self.cfg, what);
         }
-        if TRAY_TOGGLE.swap(false, Ordering::Relaxed) {
-            toggle_shown(&mut self.cfg, self.game_in_front, &mut self.forced);
-            saved = true;
-        }
-        if saved {
-            // What this process just wrote is the file's content now: reading it back would re-apply
-            // it and reset the widgets' positions.
-            self.cfg_file = self.cfg.clone();
-            self.redraw_all();
-        }
+    }
+
+    /// Changes the config with `apply`, which saves it.
+    fn change(&mut self, apply: impl FnOnce(&mut Self)) {
+        // Never saved with an opacity part way through a fade.
+        let fading = std::mem::replace(&mut self.cfg.opacity, self.cfg_file.opacity);
+        apply(self);
+        // What this process just wrote is the file's content now: reading it back would re-apply it and reset the widgets'
+        // positions.
+        self.cfg_file = self.cfg.clone();
+        self.redraw_all();
         self.cfg.opacity = fading;
     }
 

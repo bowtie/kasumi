@@ -34,6 +34,7 @@ use crate::config::{
     BarGroup, Config, FpsShown, HotkeyAction, LATENCY_SIZE, PACING_SIZE, PANEL_RADIUS,
     PANEL_WIDTH, PanelStyle,
 };
+use crate::slides::Slides;
 use controls::*;
 use pages::*;
 use preview::*;
@@ -42,7 +43,7 @@ use stage::*;
 use themes::*;
 use updates::*;
 use window::*;
-pub use window::RECORDING_EVENT;
+pub use window::{RECORDING_EVENT, SHOW_EVENT, TAB_EVENT};
 
 /// The colours of the current theme (see `kasumi::theme`).
 fn th() -> &'static crate::theme::Colors {
@@ -154,7 +155,8 @@ impl Part {
     fn color(self) -> u32 {
         match self {
             Part::Panel => th().blue,
-            Part::Pacing => th().green,
+            // Not green: that is the overlay's own switch.
+            Part::Pacing => th().teal,
             Part::Latency => th().orange,
         }
     }
@@ -224,6 +226,14 @@ struct Settings {
     /// When the stats panel last changed shape, for the change to be animated.
     shape_since: Option<std::time::Instant>,
     flips: Flips,
+    /// The Bar's figures changing places, in the preview and in their list, and the row being dragged there.
+    bar_slides: Slides<BarGroup>,
+    row_slides: Slides<BarGroup>,
+    row_drag: Option<RowDrag>,
+    /// The row last picked up: it stays over the others until it is in its place.
+    row_lifted: Option<BarGroup>,
+    /// The pointer let go of a dragged row: that is no click on it.
+    row_dropped: bool,
     /// The mock screen as last drawn, for turning pointer positions into spots.
     screen: ScreenRect,
     /// The last save error, shown until a save works again.
@@ -377,6 +387,11 @@ impl Settings {
             landing_glide: None,
             shape_since: None,
             flips: Flips::default(),
+            bar_slides: Slides::default(),
+            row_slides: Slides::default(),
+            row_drag: None,
+            row_lifted: None,
+            row_dropped: false,
             screen: ScreenRect::default(),
             error: None,
             recording: None,
@@ -521,8 +536,9 @@ impl Render for Settings {
         // The theme picker's tiles to a row: 2 in the column alone, 4 with the preview beside it.
         self.theme_cols = if compact_view { 2 } else { 4 };
         self.fit_to_page(compact_view, viewport, window, cx);
+        self.step_slides();
         let stage = (!compact_view).then(|| self.stage_column(viewport, cx));
-        if self.shape_turning() || self.flips.moving() || self.glides.iter().chain([&self.landing_glide]).flatten().any(Glide::moving) {
+        if self.shape_turning() || self.flips.moving() || self.bar_slides.moving() || self.row_slides.moving() || self.glides.iter().chain([&self.landing_glide]).flatten().any(Glide::moving) {
             window.request_animation_frame();
         }
         let inspector = v_flex()
@@ -541,7 +557,7 @@ impl Render for Settings {
             .bg(rgb(th().bg_deep))
             .text_color(rgb(th().text))
             .text_size(px(13.0))
-            .font_family("Inter Variable Text")
+            .font_family(crate::fonts::INTER_FAMILY)
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this: &mut Settings, ev: &KeyDownEvent, _, cx| this.record_key(ev, cx)))
             .child(title_bar(h_flex().h_full().flex_none().children(self.update_button()).child(self.preview_toggle(compact_view, cx))))
@@ -557,7 +573,11 @@ impl Render for Settings {
     }
 }
 
-pub fn run() {
+/// Opens the settings window. `hidden`: only gets it ready, to be shown when `SHOW_EVENT` is set.
+pub fn run(hidden: bool) {
+    if hidden {
+        hold_window();
+    }
     // Draw straight to the window rather than through a composition swap chain: that one stretches
     // its last frame to a new window size until the next is drawn, which made the compact slide
     // jitter; this one leaves it where it was (see `set_compact`). Set before any other thread starts.
@@ -581,8 +601,7 @@ pub fn run() {
             crate::collector::startup_log("settings", "components ready");
             // Inter and Maple Mono NF (SIL Open Font License, licences in assets/fonts), bundled: neither is a
             // Windows font.
-            let inter: &'static [u8] = include_bytes!("../../assets/fonts/InterVariable.ttf");
-            let mut fonts = vec![std::borrow::Cow::Borrowed(inter)];
+            let mut fonts = vec![std::borrow::Cow::Borrowed(crate::fonts::INTER)];
             fonts.extend(crate::fonts::MAPLE_MONO.iter().map(|b| std::borrow::Cow::Borrowed(*b)));
             if let Err(e) = cx.text_system().add_fonts(fonts) {
                 eprintln!("could not load the bundled fonts: {e}");
@@ -624,6 +643,26 @@ pub fn run() {
                     crate::collector::startup_log("settings", "window opening");
                     let view = cx.new(Settings::new);
                     crate::collector::startup_log("settings", "view built");
+                    let tab = view.downgrade();
+                    cx.spawn(async move |cx| {
+                        while cx.background_executor().spawn(async { wait_for_tab() }).await {
+                            let turned = tab.update(cx, |s: &mut Settings, cx| {
+                                if s.page != Page::General {
+                                    s.set_page(Page::General);
+                                    crate::collector::startup_log("settings", "Settings tab asked for");
+                                }
+                                // Nobody has seen the other page: nothing to slide from.
+                                if !settings_hwnd().is_some_and(|h| unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(h).as_bool() }) {
+                                    s.prev_page = None;
+                                }
+                                cx.notify();
+                            });
+                            if turned.is_err() {
+                                break;
+                            }
+                        }
+                    })
+                    .detach();
                     let settings = view.clone();
                     window.spawn(cx, async move |cx| {
                         // A hidden window gets no paint messages, and it stays hidden until its page is
@@ -637,16 +676,24 @@ pub fn run() {
                                 break;
                             }
                         }
-                        // Should nothing be measured, show it anyway.
-                        cx.background_executor().timer(Duration::from_millis(900)).await;
-                        let _ = cx.update(|window, _| window.activate_window());
+                        if window_held() {
+                            crate::collector::startup_log("settings", "ready, hidden");
+                            cx.background_executor().spawn(async { wait_until_asked() }).await;
+                            crate::collector::startup_log("settings", "asked for");
+                        } else {
+                            // Should nothing be measured, show it anyway.
+                            cx.background_executor().timer(Duration::from_millis(900)).await;
+                        }
+                        let _ = cx.update(|window, _| show_window(window));
                     })
                     .detach();
                     cx.new(|cx| Root::new(view, window, cx))
                 },
             )
             .detach_and_log_err(cx);
-            cx.activate(true);
+            if !window_held() {
+                cx.activate(true);
+            }
         });
 }
 
@@ -792,6 +839,47 @@ mod tests {
             let (w, h) = cfg.panel_size();
             assert!((shown.height.as_f32() - h * k).abs() < 1.5 && (shown.width.as_f32() - w * k).abs() < 1.5, "{style:?}: {shown:?}, {w} x {h} at {k}");
         }
+    }
+
+    #[gpui::test]
+    fn a_dragged_row_moves_in_the_list_and_the_others_make_way(cx: &mut TestAppContext) {
+        let _serial = serial();
+        let (settings, cx) = open_settings(cx, WINDOW_SIZE, false, Page::Widgets, false);
+        settings.update(cx, |s: &mut Settings, cx| {
+            s.cfg.style = PanelStyle::Bar;
+            cx.notify();
+        });
+        draw(cx);
+        let order = settings.read_with(cx, |s, _| s.cfg.bar_order());
+        assert_eq!(order[..3], [BarGroup::Api, BarGroup::Fps, BarGroup::Frame]);
+        let rows = [cx.debug_bounds("figure-api").unwrap(), cx.debug_bounds("figure-fps").unwrap(), cx.debug_bounds("figure-frame").unwrap()];
+        let ticked = settings.read_with(cx, |s, _| s.cfg.group_on(BarGroup::Api));
+        let from = point(rows[0].left() + px(60.0), rows[0].center().y);
+        cx.simulate_mouse_down(from, MouseButton::Left, gpui::Modifiers::none());
+        draw(cx);
+        let by = rows[2].top() - rows[0].top();
+        // Off the list to the side: it only goes up and down.
+        for i in 1..=8 {
+            cx.simulate_mouse_move(from + point(px(200.0), by) * (i as f32 / 8.0), MouseButton::Left, gpui::Modifiers::none());
+            draw(cx);
+        }
+        assert_eq!(cx.debug_bounds("figure-api").unwrap().origin, rows[2].origin, "under the pointer");
+        std::thread::sleep(Duration::from_millis(320));
+        draw(cx);
+        assert_eq!(cx.debug_bounds("figure-fps").unwrap().origin, rows[0].origin, "the others have moved up");
+        cx.simulate_mouse_up(from + point(px(0.0), by), MouseButton::Left, gpui::Modifiers::none());
+        std::thread::sleep(Duration::from_millis(320));
+        draw(cx);
+        assert_eq!(cx.debug_bounds("figure-api").unwrap().origin, rows[2].origin);
+        settings.read_with(cx, |s, _| {
+            assert_eq!(s.cfg.bar_order()[..3], [BarGroup::Fps, BarGroup::Frame, BarGroup::Api]);
+            assert_eq!(s.cfg.group_on(BarGroup::Api), ticked, "letting go is no click");
+            assert_eq!(Config::load().bar_order(), s.cfg.bar_order());
+        });
+        // A plain click still switches a figure.
+        let lows = cx.debug_bounds("figure-lows").unwrap();
+        cx.simulate_click(point(lows.left() + px(60.0), lows.center().y), gpui::Modifiers::none());
+        settings.read_with(cx, |s, _| assert_eq!(s.cfg.group_on(BarGroup::Lows), Some(true)));
     }
 
     /// Drags the stats panel from where it is, by the point `hold` of the way along it, to `to` (units on the mock

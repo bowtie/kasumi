@@ -8,6 +8,8 @@ use windows::Win32::Foundation::{HWND, LPARAM};
 pub struct SettingsProcess {
     child: std::process::Child,
     job: Option<windows::Win32::Foundation::HANDLE>,
+    /// Started ahead of time and not asked for yet: the event that has it show its window (see `settings_ui::SHOW_EVENT`).
+    waiting: Option<windows::Win32::Foundation::HANDLE>,
 }
 
 impl SettingsProcess {
@@ -19,6 +21,11 @@ impl SettingsProcess {
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if let Some(event) = self.waiting.take() {
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(event);
+            }
+        }
     }
 }
 
@@ -30,11 +37,31 @@ impl Drop for SettingsProcess {
 
 /// Starts the settings window in its own process (this exe with `--settings`).
 pub fn start_settings() -> Option<SettingsProcess> {
+    launch(&[])
+}
+
+/// Starts it with its window ready but hidden: starting takes most of a second, longer after Windows starts, and showing
+/// it is instant.
+pub fn preload_settings() -> Option<SettingsProcess> {
+    use windows::Win32::System::Threading::CreateEventW;
+    // Made before the process, so a click while it starts is not lost.
+    let event = unsafe { CreateEventW(None, false, false, kasumi::settings_ui::SHOW_EVENT) }.ok()?;
+    let Some(mut process) = launch(&["--hidden"]) else {
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(event);
+        }
+        return None;
+    };
+    process.waiting = Some(event);
+    Some(process)
+}
+
+fn launch(more: &[&str]) -> Option<SettingsProcess> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let exe = std::env::current_exe().ok()?;
     let mut cmd = Command::new(exe);
-    cmd.arg("--settings").creation_flags(CREATE_NO_WINDOW);
+    cmd.arg("--settings").args(more).creation_flags(CREATE_NO_WINDOW);
     match spawn_tied(&mut cmd) {
         Ok(p) => Some(p),
         Err(e) => {
@@ -49,7 +76,7 @@ pub fn start_settings() -> Option<SettingsProcess> {
 pub fn spawn_tied(cmd: &mut Command) -> std::result::Result<SettingsProcess, String> {
     let mut child = cmd.spawn().map_err(|e| format!("spawn: {e}"))?;
     match unsafe { attach_job(&child) } {
-        Ok(job) => Ok(SettingsProcess { child, job: Some(job) }),
+        Ok(job) => Ok(SettingsProcess { child, job: Some(job), waiting: None }),
         Err(e) => {
             let _ = child.kill();
             let _ = child.wait();
@@ -100,7 +127,7 @@ pub unsafe fn attach_job(
 pub fn focus_settings_window(pid: u32) {
     use windows::core::BOOL;
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+        EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, ShowWindow, SW_RESTORE, SW_SHOW,
     };
     struct Ctx {
         pid: u32,
@@ -130,7 +157,34 @@ pub fn focus_settings_window(pid: u32) {
                 let _ = ShowWindow(hwnd, SW_SHOW);
             }
             let _ = ShowWindow(hwnd, SW_RESTORE);
-            let _ = SetForegroundWindow(hwnd);
+            bring_to_front(hwnd);
+        }
+    }
+}
+
+/// Puts `hwnd` in front with the focus. Windows refuses a process the user hasn't just used; a tap of Alt lifts that, as
+/// GPUI does for its own windows.
+unsafe fn bring_to_front(hwnd: HWND) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VK_MENU};
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SetForegroundWindow};
+    let _ = SetForegroundWindow(hwnd);
+    if GetForegroundWindow() == hwnd {
+        return;
+    }
+    let alt = |flags| INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VK_MENU, dwFlags: flags, ..Default::default() } } };
+    SendInput(&[alt(KEYBD_EVENT_FLAGS(0)), alt(KEYEVENTF_KEYUP)], std::mem::size_of::<INPUT>() as i32);
+    let _ = SetForegroundWindow(hwnd);
+}
+
+/// Has the settings window turn to its Settings tab, now or once it has started.
+pub fn ask_for_settings_tab() {
+    use windows::Win32::System::Threading::{CreateEventW, SetEvent};
+    // Kept for good, so that one set before the window listens is not lost.
+    static EVENT: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
+    unsafe {
+        let event = EVENT.get_or_init(|| CreateEventW(None, false, false, kasumi::settings_ui::TAB_EVENT).map_or(0, |e| e.0 as isize));
+        if *event != 0 {
+            let _ = SetEvent(windows::Win32::Foundation::HANDLE(*event as _));
         }
     }
 }
@@ -138,7 +192,16 @@ pub fn focus_settings_window(pid: u32) {
 /// Shows the settings window, or brings it back to the front when it is already open.
 pub fn open_or_focus_settings(settings: &mut Option<SettingsProcess>) {
     if let Some(s) = settings.as_mut() && s.child.try_wait().ok().flatten().is_none() {
-        focus_settings_window(s.child.id());
+        let Some(event) = s.waiting.take() else {
+            focus_settings_window(s.child.id());
+            return;
+        };
+        unsafe {
+            // The click gave this process the right to put a window in front: pass it on.
+            let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(s.child.id());
+            let _ = windows::Win32::System::Threading::SetEvent(event);
+            let _ = windows::Win32::Foundation::CloseHandle(event);
+        }
         return;
     }
     *settings = None;

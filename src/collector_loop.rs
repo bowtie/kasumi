@@ -291,7 +291,9 @@ pub fn run(stop: &AtomicBool, on_line: &mut dyn FnMut(&str, Frames) -> bool) -> 
     let mut cursors = FrameCursors::default();
     let mut thread_load = crate::thread_load::ThreadLoad::default();
     // Off again after a restart, so it is not left running by mistake.
-    crate::frame_log::set_on(false);
+    #[cfg(debug_assertions)]
+    crate::frame_log::turn_off();
+    #[cfg(debug_assertions)]
     let mut frame_log = crate::frame_log::FrameLog::default();
     // The game's window (handle, area, whether it is in front), looked up a few times a second: each
     // lookup walks every window on the desktop.
@@ -396,6 +398,7 @@ pub fn run(stop: &AtomicBool, on_line: &mut dyn FnMut(&str, Frames) -> bool) -> 
         if let Some((l, t, r, b)) = window.and_then(|w| w.area) {
             line += &format!("{SEP}mon={l},{t},{r},{b}");
         }
+        #[cfg(debug_assertions)]
         frame_log.tick(&collector, game.map(|(pid, _)| pid), |pid| process_name(pid).unwrap_or_else(|| format!("pid {pid}")));
         hw_pid.store(game.map_or(0, |(pid, _)| pid), Ordering::Relaxed);
         hw_window.store(window.and_then(|w| w.handle).unwrap_or(0), Ordering::Relaxed);

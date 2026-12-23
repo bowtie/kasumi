@@ -124,6 +124,29 @@ pub struct Shared {
     /// Head, big, val, text, bar, mid, note.
     formats: [IDWriteTextFormat; 6],
     bar: BarFonts,
+    menu: std::cell::OnceCell<IDWriteTextFormat>,
+}
+
+impl Shared {
+    /// The tray menu's text, in the settings window's font: made for the first menu and kept.
+    pub unsafe fn menu_font(&self) -> Result<IDWriteTextFormat> {
+        if let Some(font) = self.menu.get() {
+            return Ok(font.clone());
+        }
+        let inter = kasumi::fonts::collection(&self.dw, &[kasumi::fonts::INTER]);
+        let family = windows::core::HSTRING::from(kasumi::fonts::INTER_FAMILY);
+        let font = text_format(&self.dw, &family, inter.as_ref(), 12.5, DWRITE_FONT_WEIGHT_MEDIUM)?;
+        Ok(self.menu.get_or_init(|| font).clone())
+    }
+}
+
+/// One line of text, from its left and centred on its height.
+unsafe fn text_format(dw: &IDWriteFactory, family: &windows::core::HSTRING, fonts: Option<&IDWriteFontCollection>, size: f32, weight: DWRITE_FONT_WEIGHT) -> Result<IDWriteTextFormat> {
+    let f = dw.CreateTextFormat(family, fonts, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("en-us"))?;
+    f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
+    f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+    f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+    Ok(f)
 }
 
 pub unsafe fn create_shared() -> Result<Shared> {
@@ -151,14 +174,9 @@ pub unsafe fn create_shared() -> Result<Shared> {
     let dcomp: IDCompositionDevice = DCompositionCreateDevice(&dxgi_device)?;
     let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
     // Maple Mono NF comes with the program; the system font of that name is the fallback.
-    let maple = kasumi::fonts::maple_mono_collection(&dw);
-    let format = |size: f32, weight: DWRITE_FONT_WEIGHT| -> Result<IDWriteTextFormat> {
-        let f = dw.CreateTextFormat(w!("Maple Mono NF"), maple.as_ref(), weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("en-us"))?;
-        f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
-        f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-        f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
-        Ok(f)
-    };
+    let maple = kasumi::fonts::collection(&dw, &kasumi::fonts::MAPLE_MONO);
+    let family = windows::core::HSTRING::from("Maple Mono NF");
+    let format = |size: f32, weight| text_format(&dw, &family, maple.as_ref(), size, weight);
     let formats = [
         format(15.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
         format(46.0, DWRITE_FONT_WEIGHT_BOLD)?,
@@ -172,7 +190,7 @@ pub unsafe fn create_shared() -> Result<Shared> {
         tag: format(TAG_PX, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
         tiny: format(TINY_PX, DWRITE_FONT_WEIGHT_MEDIUM)?,
     };
-    Ok(Shared { dxgi_device, dxgi_factory, d2d_device, dcomp, dw, formats, bar })
+    Ok(Shared { dxgi_device, dxgi_factory, d2d_device, dcomp, dw, formats, bar, menu: Default::default() })
 }
 
 pub unsafe fn create_swapchain_dc(sh: &Shared, w: u32, h: u32, scale: f32) -> Result<(IDXGISwapChain1, ID2D1DeviceContext)> {

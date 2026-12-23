@@ -82,7 +82,7 @@ pub fn or_none(key: &str) -> &str {
     if key.is_empty() { "(no key)" } else { key }
 }
 
-/// The show/hide hotkey or the tray menu. With a game in front it switches the overlay on or off and saves
+/// The show/hide hotkey. With a game in front it switches the overlay on or off and saves
 /// that, so the settings window shows it too. Without one it shows the waiting panel until pressed
 /// again, so the panel can be checked outside a game.
 pub fn toggle_shown(cfg: &mut Config, game_in_front: bool, forced: &mut bool) {

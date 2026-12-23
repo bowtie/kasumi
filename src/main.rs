@@ -64,7 +64,7 @@ fn main() {
         return;
     }
     if args.iter().any(|a| a == "--settings") {
-        kasumi::settings_ui::run();
+        kasumi::settings_ui::run(args.iter().any(|a| a == "--hidden"));
         return;
     }
     if args.iter().any(|a| a == "--demo") {
