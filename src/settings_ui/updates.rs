@@ -18,7 +18,7 @@ pub(super) enum UpdateState {
 const LIT: Duration = Duration::from_millis(1600);
 
 /// "0.4.0" as people say it: "0.4". A fix keeps its number ("0.4.1").
-fn short_version(v: &str) -> String {
+pub(super) fn short_version(v: &str) -> String {
     match v.strip_suffix(".0") {
         Some(short) if short.contains('.') => short.to_string(),
         _ => v.to_string(),

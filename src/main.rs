@@ -81,7 +81,8 @@ fn main() {
     }
     // Started by an update (--restart): the copy that installed it is still ending. Wait for it to
     // let go of the single-instance lock, then remove the old program file it left behind.
-    if args.iter().any(|a| a == "--restart") {
+    let updated = args.iter().any(|a| a == "--restart");
+    if updated {
         kasumi::collector::startup_log("restart", "new copy waiting for the old one");
         for _ in 0..500 {
             if !already_running() {
@@ -106,6 +107,8 @@ fn main() {
         }
         let params = if frametest {
             if load_gfx { "--frametest --load-gfx" } else { "--frametest" }
+        } else if updated {
+            "--restart"
         } else {
             ""
         };
@@ -140,13 +143,14 @@ fn main() {
     kasumi::collector::stop_session_on_console_exit("Kasumi");
     // The settings window runs as a child process of this program (same exe with --settings), so it
     // can be closed without stopping the overlay, and closing the overlay closes it too.
-    // The very first start always opens it: a tray icon alone looks as if nothing happened.
+    // The very first start always opens it: a tray icon alone looks as if nothing happened. So does the start after an
+    // update, which was asked for in that window.
     let config = Config::load();
     let first_start = !Config::path().exists();
     if first_start {
         let _ = config.save();
     }
-    let mut settings = if config.start_in_tray && !first_start { None } else { start_settings() };
+    let mut settings = if config.start_in_tray && !first_start && !updated { None } else { start_settings() };
     // Event tracing runs in this process on a background thread, so the overlay can draw at once.
     let text = Arc::new(Mutex::new((0u64, String::from("name=Kasumi\u{1f}status=starting the collector…"), Frames::default())));
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));

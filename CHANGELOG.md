@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4
+
+### Better
+- **The window comes back after an update**, even when Kasumi is set to start in the tray.
+
 ## 0.3.1
 
 ### New

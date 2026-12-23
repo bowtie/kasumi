@@ -165,7 +165,7 @@ pub(super) fn title_bar(update: Option<impl IntoElement>, preview: impl IntoElem
                                 .flex_none()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(th().faint))
-                                .child(concat!(env!("CARGO_PKG_VERSION_MAJOR"), ".", env!("CARGO_PKG_VERSION_MINOR"))),
+                                .child(super::updates::short_version(env!("CARGO_PKG_VERSION"))),
                         ),
                 ),
         )
