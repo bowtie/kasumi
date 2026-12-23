@@ -98,14 +98,13 @@ impl ScreenRect {
         ax < bx + bw && bx < ax + aw && ay < by + bh && by < ay + ah
     }
 
-    /// Moves the widgets that show and that `moved` now covers out of its way: to the spot it came from (`old`) if they
-    /// fit there, else to the nearest free one. Without a free one they stay.
+    /// Moves the widgets that `moved` now covers out of its way: to the spot it came from (`old`) if they fit there, else to
+    /// the nearest free one. Those switched off count too, as the stage shows them, faded; only where no spot is free of
+    /// them all is one of theirs good enough. Without any they stay.
     fn make_room(self, moved: Part, old: (f32, f32), cfg: &mut Config) {
-        if !moved.shown(cfg) {
-            return;
-        }
-        for other in Part::ALL {
-            if other == moved || !other.shown(cfg) || !self.overlap(moved, other, cfg) {
+        // Twice, as the first may have been waiting for the spot of the second.
+        for other in Part::ALL.into_iter().chain(Part::ALL) {
+            if other == moved || !self.overlap(moved, other, cfg) {
                 continue;
             }
             let from = self.middle(other, cfg);
@@ -119,9 +118,10 @@ impl ScreenRect {
                 })
                 .collect();
             spots.sort_by(|a, b| a.0.total_cmp(&b.0));
-            let free = |c: &Config| Part::ALL.into_iter().all(|p| p == other || !p.shown(c) || !self.overlap(p, other, c));
-            if let Some((_, there)) = spots.into_iter().find(|(_, c)| free(c)) {
-                *cfg = there;
+            let free = |c: &Config, off: bool| Part::ALL.into_iter().all(|p| p == other || (p != moved && p.shown(c) == off) || !self.overlap(p, other, c));
+            let all = spots.iter().position(|(_, c)| free(c, false) && free(c, true));
+            if let Some(i) = all.or_else(|| spots.iter().position(|(_, c)| free(c, false))) {
+                *cfg = spots.swap_remove(i).1;
             }
         }
     }
@@ -539,8 +539,16 @@ mod tests {
             let (moved, before) = (Part::ALL[moved], cfg.clone());
             screen.make_room(moved, SPOTS[old], &mut cfg);
             for a in Part::ALL {
-                if a == moved || !a.shown(&before) || !moved.shown(&before) || !screen.overlap(a, moved, &before) {
+                if a == moved || !screen.overlap(a, moved, &before) {
                     prop_assert_eq!(screen.origin(a, &cfg), screen.origin(a, &before), "{:?} moved for nothing", a);
+                } else if screen.overlap(a, moved, &cfg) {
+                    // On or off, it is out of the way, unless there is nowhere to go.
+                    for spot in SPOTS {
+                        let mut there = cfg.clone();
+                        a.set_spot(&mut there, spot);
+                        let taken = Part::ALL.into_iter().any(|p| p != a && (p == moved || p.shown(&there)) && screen.overlap(a, p, &there));
+                        prop_assert!(taken, "{:?} still covers {:?}, which fits at {:?}", moved, a, spot);
+                    }
                 }
                 for b in Part::ALL {
                     if a != b && a.shown(&cfg) && b.shown(&cfg) && screen.overlap(a, b, &cfg) {

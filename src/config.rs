@@ -479,7 +479,7 @@ pub struct Config {
     /// The game the overlay follows, by file name ("Client-Win64-Shipping.exe"), or "" to follow
     /// whichever game is in front.
     pub pinned_game: String,
-    /// The colour theme: the id of an opencode theme (see `kasumi::theme`), or "" for Kasumi's own.
+    /// The colour theme: its id (see `kasumi::theme`), or "" for Tokyo Night.
     pub theme: String,
 }
 
@@ -649,9 +649,7 @@ impl Config {
         self.preview_w = finite(self.preview_w, 712.0).clamp(420.0, 8000.0);
         self.pacing.sanitize();
         self.latency.sanitize();
-        if !crate::theme::exists(&self.theme) {
-            self.theme.clear();
-        }
+        self.theme = crate::theme::known(&self.theme).to_string();
     }
 
     /// Top-left of the panel in physical pixels for a work area `(left, top, right, bottom)`.

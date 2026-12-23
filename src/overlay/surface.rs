@@ -368,11 +368,13 @@ mod tests {
             unsafe {
                 without_input_method();
                 RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(wndproc), lpszClassName: w!("KasumiWindow"), ..Default::default() });
+                // A place of its own for each run of the tests: the windows of another one going on would cover these.
+                let left = -9000 - 8 * (std::process::id() / 4 % 2500) as i32;
                 let window = |class: PCWSTR| {
-                    CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, class, w!("z-order test"), WS_POPUP, -9000, -9000, 4, 4, None, None, None, None).unwrap()
+                    CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, class, w!("z-order test"), WS_POPUP, left, -9000, 4, 4, None, None, None, None).unwrap()
                 };
                 let (game, cover, overlay) = (window(w!("STATIC")), window(w!("STATIC")), window(w!("KasumiWindow")));
-                let area = (-9000, -9000, -8996, -8996);
+                let area = (left, -9000, left + 4, -8996);
                 let insert = |w: HWND, after: HWND| SetWindowPos(w, Some(after), 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
                 let mut shows = false;
                 let mut wrong = None;

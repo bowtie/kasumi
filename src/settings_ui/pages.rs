@@ -473,10 +473,10 @@ impl Settings {
                     this.save();
                     cx.notify();
                 }));
-            // Cards a step above the column; the one with options lifts to the lighter surface.
+            // Cards a step above the column, all of the same shade.
             let mut card = v_flex()
                 .rounded(px(RADIUS))
-                .bg(rgb(if simple { th().line_soft } else { th().surface }))
+                .bg(rgb(th().line_soft))
                 .child(header);
             if !simple {
                 let options = v_flex().flex_none().px(px(12.0)).pt(px(2.0)).pb(px(12.0)).gap(px(10.0));
@@ -578,7 +578,7 @@ impl Settings {
     /// See-through or solid, shared by every widget.
     pub(super) fn general_card(&self, cfg: &Config, cx: &mut Context<Self>) -> Div {
         let solid = cfg.opacity >= (crate::config::TRANSPARENT + crate::config::OPAQUE) / 2.0;
-        let cur_name = crate::theme::list().iter().find(|t| t.0 == cfg.theme).map_or("Kasumi", |t| t.1);
+        let cur_name = crate::theme::list().iter().find(|t| t.0 == cfg.theme).map_or("Tokyo Night", |t| t.1);
         let theme_header = v_flex()
             .id("theme-button")
             .debug_selector(|| "theme-button".to_string())
@@ -588,8 +588,7 @@ impl Settings {
             .gap(px(12.0))
             .cursor_pointer()
             .rounded_t(px(RADIUS))
-            .bg(rgb(th().surface))
-            .hover(|s| s.bg(rgb(th().line).opacity(0.5)))
+            .hover(|s| s.bg(rgb(th().surface)))
             .child(
                 h_flex()
                     .gap(px(10.0))

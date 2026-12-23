@@ -140,7 +140,13 @@ fn main() {
     kasumi::collector::stop_session_on_console_exit("Kasumi");
     // The settings window runs as a child process of this program (same exe with --settings), so it
     // can be closed without stopping the overlay, and closing the overlay closes it too.
-    let mut settings = if Config::load().start_in_tray { None } else { start_settings() };
+    // The very first start always opens it: a tray icon alone looks as if nothing happened.
+    let config = Config::load();
+    let first_start = !Config::path().exists();
+    if first_start {
+        let _ = config.save();
+    }
+    let mut settings = if config.start_in_tray && !first_start { None } else { start_settings() };
     // Event tracing runs in this process on a background thread, so the overlay can draw at once.
     let text = Arc::new(Mutex::new((0u64, String::from("name=Kasumi\u{1f}status=starting the collector…"), Frames::default())));
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));

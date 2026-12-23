@@ -48,6 +48,7 @@ layout for RivaTuner Statistics Server.
 - [PresentMon](https://github.com/GameTechDev/PresentMon) by Intel, for the present, flip and vsync event tracking.
 - [Special K](https://github.com/SpecialKO/SpecialK) by Kaldaien, whose latency and frame pacing widgets Kasumi's are modelled on.
 - [Tokyo Night](https://github.com/enkia/tokyo-night-vscode-theme) by enkia, the default theme.
+- [Catppuccin](https://github.com/catppuccin/catppuccin), [Flexoki](https://github.com/kepano/flexoki) by Steph Ango, [Gruvbox](https://github.com/morhetz/gruvbox) by morhetz, [Kanagawa](https://github.com/rebelot/kanagawa.nvim) by rebelot, [Nord](https://github.com/nordtheme/nord) and [Rosé Pine](https://github.com/rose-pine), whose colours the themes of those names use. Vercel uses [Geist](https://vercel.com/geist/colors)'s colours and Retro Arcade is based on [Solarized](https://github.com/altercation/solarized) by Ethan Schoonover. Several others started from the themes of [tweakcn](https://github.com/jnsahaj/tweakcn).
 - [Lucide](https://lucide.dev) icons, [Inter](https://rsms.me/inter/) by Rasmus Andersson and [Maple Mono](https://github.com/subframe7536/maple-font) by subframe7536.
 
 ## License
