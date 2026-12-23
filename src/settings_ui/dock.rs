@@ -26,6 +26,9 @@ const CORNER: f32 = 22.0;
 const VANISH: Duration = Duration::from_millis(200);
 const WAY: (f32, f32) = (0.25, 300.0);
 
+/// How long the preview button's icon takes to turn: a little longer than the preview itself, so it is seen.
+const TURN: Duration = Duration::from_millis(280);
+
 /// The most the time moves on between two steps of that: after a hitch it goes on from where it was instead of jumping.
 const STEP: Duration = Duration::from_millis(16);
 
@@ -79,6 +82,38 @@ pub(super) struct Dock {
     seen: f32,
     /// It is where it belongs: only there do clicks beside it go to what is behind its window.
     still: bool,
+}
+
+/// Where the preview button's icon is on its way: how far open (0 to 1), and how far on the left side.
+#[derive(Clone, Copy)]
+pub(super) struct PanelTurn {
+    from: (f32, f32),
+    to: (f32, f32),
+    began: Option<std::time::Instant>,
+}
+
+impl PanelTurn {
+    pub(super) fn new(open: bool) -> Self {
+        let at = (open as u8 as f32, 0.0);
+        Self { from: at, to: at, began: None }
+    }
+
+    pub(super) fn moving(&self) -> bool {
+        // One draw past its end, so it settles there.
+        self.began.is_some_and(|b| b.elapsed() < TURN + Duration::from_millis(40))
+    }
+
+    pub(super) fn now(&self) -> (f32, f32) {
+        let t = self.began.map_or(1.0, |b| (b.elapsed().as_secs_f32() / TURN.as_secs_f32()).min(1.0));
+        let part = 1.0 - (1.0 - t).powi(3);
+        (self.from.0 + (self.to.0 - self.from.0) * part, self.from.1 + (self.to.1 - self.from.1) * part)
+    }
+
+    /// Goes on to there from wherever it is.
+    pub(super) fn towards(self, open: bool, side: Side) -> Self {
+        let to = (open as u8 as f32, (side == Side::Left) as u8 as f32);
+        if to == self.to { self } else { Self { from: self.now(), to, began: Some(std::time::Instant::now()) } }
+    }
 }
 
 /// Has Windows draw the line around the settings window in the theme's colour, the same as the preview's.

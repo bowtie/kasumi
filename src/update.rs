@@ -9,6 +9,37 @@ use windows::Win32::Networking::WinHttp::*;
 /// exists: nothing is checked then.
 pub const REPO: &str = "bowtie/kasumi";
 
+/// A newer version found while the settings window was hidden waits in one file beside the config, for the overlay to
+/// announce from the tray; the last one the user was told about is kept in another, so each is announced once.
+fn note_file(name: &str) -> std::path::PathBuf {
+    crate::config::Config::path().with_file_name(name)
+}
+
+/// Leaves `version` for the overlay to announce, unless the user has been told already.
+pub fn announce(version: &str) {
+    if std::fs::read_to_string(note_file("update-told.txt")).is_ok_and(|told| told.trim() == version) {
+        return;
+    }
+    let _ = std::fs::write(note_file("update-found.txt"), version);
+}
+
+/// The version waiting to be announced, if it is still newer than this one.
+pub fn to_announce() -> Option<String> {
+    let found = std::fs::read_to_string(note_file("update-found.txt")).ok()?;
+    let found = found.trim();
+    is_newer(found, env!("CARGO_PKG_VERSION")).then(|| found.to_string())
+}
+
+/// The user has been told about `version`.
+pub fn told(version: &str) {
+    // The tests' windows show made-up versions.
+    if cfg!(test) {
+        return;
+    }
+    let _ = std::fs::write(note_file("update-told.txt"), version);
+    let _ = std::fs::remove_file(note_file("update-found.txt"));
+}
+
 /// A published release.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Release {
@@ -101,21 +132,6 @@ pub fn check() -> Result<Option<Release>, String> {
     }
     let body = get(&format!("/repos/{REPO}/releases/latest")).ok_or_else(|| String::from("Couldn't reach GitHub."))?;
     Ok(parse_release(&body))
-}
-
-/// Asks GitHub for the latest release. `None` when there is none, when the network fails, or when
-/// no repository is set.
-pub fn latest() -> Option<Release> {
-    if let Ok(v) = std::env::var("KASUMI_FAKE_UPDATE") {
-        // Development builds only: shows the notice without a release.
-        if cfg!(debug_assertions) {
-            return Some(Release { version: v, url: "https://github.com/".into(), exe_url: None, sha_url: None });
-        }
-    }
-    if REPO.is_empty() {
-        return None;
-    }
-    parse_release(&get(&format!("/repos/{REPO}/releases/latest"))?)
 }
 
 /// The body of `https://api.github.com{path}`, over HTTPS with short timeouts.

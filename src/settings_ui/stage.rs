@@ -16,13 +16,19 @@ const MAGNET: (f32, f32) = (10.0, 26.0);
 /// How near a spot a dragged widget jumps onto it, and how far it is pulled away before it comes loose (96-dpi units).
 const SPOT_MAGNET: (f32, f32) = (45.0, 70.0);
 
-/// A widget being dragged on the stage.
+/// How far the pointer goes with a widget pressed before that is a drag, not a click (window pixels).
+const DRAG_FROM: f32 = 4.0;
+
+/// A widget pressed on the stage, or being dragged there.
 pub(super) struct Drag {
     pub(super) part: Part,
     /// Where the pointer holds it, as parts of its width and height: a Bar changes size as it becomes a Notch.
     hold: (f32, f32),
     /// The pointer now, in 96-dpi units on the mock screen.
     at: (f32, f32),
+    /// Where it was pressed, and whether the pointer has gone far enough since to be dragging it.
+    pressed: (f32, f32),
+    pub(super) moved: bool,
     /// Whether the stats panel, as a Bar, is attached to an edge: a Notch.
     attached: bool,
     /// Whether a spot holds it.
@@ -272,7 +278,7 @@ impl Settings {
         let heading = |part: Part, held: bool| Heading { style: if part == Part::Panel { cfg.style } else { PanelStyle::Card }, attached: part == Part::Panel && cfg.notched(), spot: (!held).then(|| part.spot(&cfg)) };
         // The part that follows the pointer: not one held by an edge or a spot.
         let held = self.drag.as_ref().filter(|d| !d.attached && !d.on_spot).map(|d| (d.part, d.origin(&cfg)));
-        if let Some(d) = &self.drag {
+        if let Some(d) = self.drag.as_ref().filter(|d| d.moved) {
             if d.part == Part::Panel && cfg.style == PanelStyle::Bar {
                 parts.extend(magnet_edges(screen, cfg.notch_edge()).map(|e| e.into_any_element()));
             }
@@ -406,12 +412,17 @@ impl Settings {
         let (x, y) = self.glides[part as usize].map_or_else(|| self.screen.middle(part, &self.cfg), |g| g.shown);
         let (w, h) = part.size(&self.cfg);
         let attached = part == Part::Panel && self.cfg.notched();
-        self.drag = Some(Drag { part, hold: ((at.0 - x) / w + 0.5, (at.1 - y) / h + 0.5), at, attached, on_spot: true, sent: None });
+        self.drag = Some(Drag { part, hold: ((at.0 - x) / w + 0.5, (at.1 - y) / h + 0.5), at, pressed: at, moved: false, attached, on_spot: true, sent: None });
     }
 
     /// Moves the dragged part with the pointer. The spots hold on to it, and the screen's top and bottom edges to a Bar.
     pub(super) fn drag_to(&mut self, at: (f32, f32)) {
+        let k = self.screen.k;
         let Some(d) = &mut self.drag else { return };
+        d.moved |= (at.0 - d.pressed.0).hypot(at.1 - d.pressed.1) * k >= DRAG_FROM;
+        if !d.moved {
+            return;
+        }
         d.at = at;
         if d.part == Part::Panel && self.cfg.style == PanelStyle::Bar {
             let cfg = Config { bar_notch: d.attached, ..self.cfg.clone() };
@@ -462,9 +473,14 @@ impl Settings {
         cfg
     }
 
-    /// Drops the dragged part.
+    /// Drops the dragged part. One that was only clicked has its card in the settings say so.
     pub(super) fn drop_drag(&mut self, cx: &mut Context<Self>) {
         if let Some(d) = self.drag.take() {
+            if !d.moved {
+                self.point_at_part(d.part);
+                cx.notify();
+                return;
+            }
             let landed = self.landing(&d);
             if landed != self.cfg || d.sent.is_some() {
                 self.cfg = landed;

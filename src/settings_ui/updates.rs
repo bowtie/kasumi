@@ -14,7 +14,44 @@ pub(super) enum UpdateState {
     Failed(String),
 }
 
+/// How long a card's icon stays lit after a click that leads to it.
+const LIT: Duration = Duration::from_millis(1600);
+
+/// "0.4.0" as people say it: "0.4". A fix keeps its number ("0.4.1").
+fn short_version(v: &str) -> String {
+    match v.strip_suffix(".0") {
+        Some(short) if short.contains('.') => short.to_string(),
+        _ => v.to_string(),
+    }
+}
+
+/// How lit an icon is that was pointed at `began` (0 to 1), and how high it is in its two hops.
+pub(super) fn hop(began: Option<std::time::Instant>) -> (f32, f32) {
+    let t = began.map_or(1.0, |b| (b.elapsed().as_secs_f32() / LIT.as_secs_f32()).min(1.0));
+    // Whole for the first half, then fading. The hops are over by then.
+    let lit = (t / 0.08).min(1.0) * (1.0 - ((t - 0.5) / 0.5).max(0.0)).powi(2);
+    let h = (t / 0.45).min(1.0);
+    (lit, (h * std::f32::consts::TAU).sin().abs() * (1.0 - 0.6 * h) * 6.0)
+}
+
 impl Settings {
+    /// The same for a widget's card, after a click on the widget in the preview.
+    pub(super) fn point_at_part(&mut self, part: Part) {
+        // Not before its page has slid in.
+        let wait = Duration::from_millis(250).saturating_sub(self.page_changed.elapsed());
+        self.part_flash = Some((part, std::time::Instant::now() + wait));
+    }
+
+    /// Draws the eye to the update card: its icon fills with yellow and hops twice, once the page has slid in.
+    pub(super) fn point_at_card(&mut self) {
+        self.card_flash = Some(std::time::Instant::now() + Duration::from_millis(250));
+    }
+
+    /// Whether a card is still lit, or was a moment ago: one draw past the end, so it settles on its own colour.
+    pub(super) fn card_lit(&self) -> bool {
+        self.card_flash.into_iter().chain(self.part_flash.map(|(_, b)| b)).any(|b| b.elapsed() < LIT + Duration::from_millis(40))
+    }
+
     /// The "Check now" button: asks GitHub and shows the answer on the update card.
     pub(super) fn check_now(&mut self, cx: &mut Context<Self>) {
         if matches!(self.update_state, UpdateState::Checking | UpdateState::Installing | UpdateState::Restarting) {
@@ -106,22 +143,30 @@ impl Settings {
         .detach();
     }
 
-    /// A newer release exists: a download icon beside the preview toggle opens its page.
-    pub(super) fn update_button(&self) -> Option<gpui::Stateful<Div>> {
-        self.update.clone().map(|r| {
+    /// A newer release exists: a small download icon beside the version, which leads to the update card.
+    pub(super) fn update_button(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        self.update.as_ref().map(|r| {
+            let words = format!("Kasumi {} is out", r.version);
             div()
                 .id("update-button")
                 .debug_selector(|| "update-button".to_string())
                 .flex_none()
-                .w(px(40.0))
-                .h_full()
+                .size(px(22.0))
+                .rounded(px(5.0))
                 .flex()
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
                 .hover(|s| s.bg(rgb(th().surface)))
-                .child(icon("package-plus", 16.0, th().accent))
-                .on_click(move |_, _, _| crate::update::open(&r.url))
+                .child(icon("download", 13.0, th().yellow))
+                .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(words.clone()).build(window, cx))
+                .on_click(cx.listener(|this: &mut Settings, _: &ClickEvent, _, cx| {
+                    this.update_toast = false;
+                    this.set_page(Page::General);
+                    this.point_at_card();
+                    cx.notify();
+                }))
+                .with_animation("update-button-in", Animation::new(Duration::from_millis(300)).with_easing(ease_out_quint()), |d, t| d.opacity(t))
         })
     }
 
@@ -266,6 +311,7 @@ impl Settings {
             UpdateState::Ready => 5,
             UpdateState::Restarting => 6,
         } + self.update.is_some() as usize * 10;
+        let (lit, hop) = hop(self.card_flash);
         let u_icon = if spinning {
             icon(u_symbol, 16.0, u_color)
                 .with_animation(
@@ -275,9 +321,9 @@ impl Settings {
                 )
                 .into_any_element()
         } else {
-            icon(u_symbol, 16.0, u_color).into_any_element()
+            icon(u_symbol, 16.0, u_color).text_color(mix(rgb(u_color), rgb(th().bg_deep), lit)).into_any_element()
         };
-        let u_chip = div().flex_none().size(px(28.0)).rounded(px(6.0)).bg(rgb(u_color).opacity(0.13)).flex().items_center().justify_center().child(u_icon);
+        let u_chip = div().flex_none().relative().top(px(-hop)).size(px(28.0)).rounded(px(6.0)).bg(rgb(u_color).opacity(0.13 + 0.87 * lit)).flex().items_center().justify_center().child(u_icon);
         let version_row = h_flex()
             .py(px(8.0))
             .gap(px(10.0))
@@ -324,64 +370,116 @@ impl Settings {
             .child(version_row)
     }
 
-    /// The notice about a newer release, over the bottom of the settings column.
-    pub(super) fn update_notice(&self, cx: &mut Context<Self>) -> Option<Div> {
-        self.update.clone().filter(|_| self.update_toast).map(|r| {
+    /// The toast about a newer release: it drops out from under the title bar, and after a few seconds goes back up as
+    /// it fades. The icon beside the version stays.
+    pub(super) fn update_notice(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<Div> {
+        // Down, and back up.
+        const DROP: Duration = Duration::from_millis(650);
+        const LEAVE: Duration = Duration::from_millis(600);
+        const STAYS: Duration = Duration::from_secs(8);
+        // The window comes up first, then the toast.
+        const AFTER: Duration = Duration::from_millis(400);
+        // The check runs while the window is hidden too: the toast waits until it can be seen.
+        if self.toast_turn.0 != self.update_toast && (!self.update_toast || window_seen()) {
+            let wait = if self.update_toast { AFTER } else { Duration::ZERO };
+            self.toast_turn = (self.update_toast, Some(std::time::Instant::now() + wait));
+            if self.update_toast {
+                if let Some(r) = &self.update {
+                    crate::update::told(&r.version);
+                }
+                self.hovers.remove("update-notice");
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(AFTER + DROP + STAYS).await;
+                    // Not from under the pointer.
+                    while this.update(cx, |t: &mut Settings, _| t.update_toast && t.hovers.get("update-notice").is_some_and(|h| h.on)).unwrap_or(false) {
+                        cx.background_executor().timer(Duration::from_millis(1000)).await;
+                    }
+                    let _ = this.update(cx, |t: &mut Settings, cx| {
+                        t.update_toast = false;
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+        }
+        let (shown, began) = self.toast_turn;
+        let past = began?.elapsed();
+        let takes = if shown { DROP } else { LEAVE };
+        if past < takes {
+            window.request_animation_frame();
+        } else if !shown {
+            return None;
+        }
+        let t = (past.as_secs_f32() / takes.as_secs_f32()).min(1.0);
+        // It settles into place, and sets off gently.
+        let out = if shown { 1.0 - (1.0 - t).powi(3) } else { 1.0 - t * t * (3.0 - 2.0 * t) };
+        let (yellow, dark, text) = (rgb(th().yellow), rgb(th().bg_deep), rgb(th().text));
+        let tint = mix(rgb(th().bg), yellow, 0.16);
+        // The version it comes from, and the arrow: between the words and the tint.
+        let quiet = mix(tint, mix(yellow, text, 0.5), 0.62);
+        self.update.clone().map(|r| {
             let url = r.url.clone();
-            h_flex()
+            let update = div()
+                .id("update-download")
+                .flex_none()
+                .px(px(12.0))
+                .h(px(28.0))
+                .flex()
+                .items_center()
+                .rounded(px(6.0))
+                .text_size(px(12.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(dark)
+                .bg(yellow)
+                .cursor_pointer()
+                .hover(move |s| s.bg(mix(yellow, text, 0.3)))
+                .active(|s| s.opacity(0.8))
+                .child("Update")
+                .on_click(cx.listener(move |this: &mut Settings, _: &ClickEvent, _, cx| {
+                    if this.update.as_ref().is_some_and(|r| r.exe_url.is_some()) { this.download_update(cx); } else { crate::update::open(&url); }
+                    this.update_toast = false;
+                    // The card there shows how far it is.
+                    this.set_page(Page::General);
+                    this.point_at_card();
+                    cx.notify();
+                }));
+            let toast = h_flex()
+                .id("update-notice")
+                .debug_selector(|| "update-notice".to_string())
+                .occlude()
+                .on_hover(cx.listener(|this: &mut Settings, over: &bool, _, _| {
+                    this.hovers.insert("update-notice", Hover::turned(this.hovers.get("update-notice").copied(), *over));
+                }))
                 .absolute()
                 .left(px(12.0))
-                .bottom(px(12.0))
+                // Right over the overlay's switch, as big as it is.
+                .top(px(12.0 - 68.0 * (1.0 - out)))
+                .opacity(out)
                 .w(px(INSPECTOR_W - 2.0 * 12.0))
+                .h(px(44.0))
                 .gap(px(10.0))
                 .items_center()
-                .px(px(12.0))
-                .py(px(10.0))
+                .px(px(8.0))
                 .rounded(px(RADIUS))
-                .bg(rgb(th().bg_deep))
+                .bg(tint)
                 .shadow_md()
-                .child(chip("package-plus", th().accent))
+                .child(div().flex_none().size(px(28.0)).rounded(px(6.0)).bg(yellow).flex().items_center().justify_center().child(icon("package-plus", 16.0, th().bg_deep)))
                 .child(
-                    v_flex()
+                    h_flex()
                         .flex_1()
                         .min_w(px(0.0))
-                        .child(div().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(th().text)).child(format!("Kasumi {} is out", r.version)))
-                        .child(div().text_size(px(11.0)).text_color(rgb(th().muted)).child("Update now, or find it under General")),
-                )
-                .child(hover_fade(
-                    div()
-                        .id("update-download")
-                        .flex_none()
-                        .px(px(12.0))
-                        .h(px(30.0))
-                        .flex()
+                        .gap(px(7.0))
                         .items_center()
-                        .rounded(px(6.0))
-                        .text_size(px(12.0))
+                        .text_size(px(13.0))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(th().on_primary))
-                        .bg(rgb(th().primary))
-                        .cursor_pointer()
-                        .active(|s| s.opacity(0.7))
-                        .child("Update")
-                        .on_hover(cx.listener(|this: &mut Settings, over: &bool, _, cx| {
-                            this.hovers.insert("update-download", Hover::turned(this.hovers.get("update-download").copied(), *over));
-                            cx.notify();
-                        }))
-                        .on_click(cx.listener(move |this: &mut Settings, _: &ClickEvent, _, cx| {
-                            if this.update.as_ref().is_some_and(|r| r.exe_url.is_some()) { this.download_update(cx); } else { crate::update::open(&url); }
-                            this.update_toast = false;
-                            cx.notify();
-                        })),
-                    self.hovers.get("update-download").copied(),
-                    rgb(th().primary),
-                    mix(rgb(th().primary), rgb(th().text), 0.14),
-                    |e, c| e.bg(c),
-                ))
-                .child(self.x_button("update-dismiss", 26.0, 14.0, rgb(th().surface), cx, |this, cx| {
-                    this.update_toast = false;
-                    cx.notify();
-                }))
+                        .text_color(quiet)
+                        .child(div().text_color(text).child("Kasumi"))
+                        .child(short_version(env!("CARGO_PKG_VERSION")))
+                        .child("→")
+                        .child(div().text_color(yellow).child(short_version(&r.version))),
+                )
+                .child(update);
+            div().absolute().left_0().right_0().top(px(TITLEBAR_H)).h(px(90.0)).overflow_hidden().child(toast)
         })
     }
 }

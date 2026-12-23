@@ -38,6 +38,8 @@
 - **Lost data is shown.** When Windows drops tracing events, the panel and widgets say so, leave out the figures that would be wrong and keep those frames out of the lows.
 - **Graphs draw evenly at any refresh rate.** 90 Hz, 144 Hz and 240 Hz displays now redraw the graphs at a steady rate (90, 72 and 120 times a second) rather than dropping to uneven steps.
 - **The bottleneck holds still.** In a game near the line between two answers it could change several times a second. *CPU bound* now stays until the GPU takes as long as the CPU, and the other way round, and another answer shows once it was the limit for most of the last 5 seconds. What holds the graphics card back (*power limit* and the like) is held the same way, and the Card's highlight fades instead of blinking.
+- **A small update icon.** When a newer version is out, Windows shows a notification from the tray, once per version and never over a game; clicking it opens the update. In the settings, a message drops out from under the title bar for a few seconds, and a download icon beside Kasumi's version leads to the update in the settings. The preview's button moves along as the preview opens, closes or changes sides.
+- **Clicking a widget in the preview** points at its card in the settings: the card's icon lights up and hops. The guidelines only show while you drag.
 
 ### Faster
 - **Less CPU while a game runs.** Readouts and the latency widget's numbers redraw only when their clock ticks, and the collector no longer gathers per-frame averages nothing displays.

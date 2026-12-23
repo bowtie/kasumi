@@ -159,6 +159,29 @@ fn follow_row(cx: &mut Context<Settings>) -> impl IntoElement {
     .size_0()
 }
 
+/// Lies over what is behind the open game picker, so a click there only closes that.
+fn shield(id: &'static str) -> gpui::Stateful<Div> {
+    div().id(id).absolute().inset_0().occlude()
+}
+
+/// Scrolls the page, a step each frame, until what this is in shows.
+fn bring_into_view(scroll: gpui::ScrollHandle) -> gpui::Canvas<()> {
+    canvas(
+        move |at, _, _| {
+            let (page, room) = (scroll.bounds(), px(24.0));
+            let below = (at.bottom() + room - page.bottom()).max(px(0.0));
+            let above = (page.top() + room - at.top()).max(px(0.0));
+            if below > px(0.5) || above > px(0.5) {
+                let now = scroll.offset();
+                scroll.set_offset(point(now.x, (now.y + (above - below) * 0.3).max(-scroll.max_offset().y.abs()).min(px(0.0))));
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .inset_0()
+}
+
 impl Settings {
     /// Where the Bar's figures and the rows of their list belong now, for a new order to have them slide there.
     pub(super) fn step_slides(&mut self) {
@@ -275,16 +298,33 @@ impl Settings {
             }))
     }
 
+    /// The preview button's icon: the settings and the preview beside them, a drawer that slides out of the line between the
+    /// two, with an arrow the way it would go next. It moves along when the preview opens, closes or changes sides.
+    fn panel_icon(&self) -> Div {
+        let (open, left) = self.panel_turn.get().now();
+        // In pixels; the files are drawn on a grid of 24.
+        let k = 16.0 / 24.0;
+        let part = |name: &'static str, color: gpui::Hsla, x: f32, scale: f32, turn: f32| {
+            icon(name, 16.0, 0)
+                .absolute()
+                .inset_0()
+                .text_color(color)
+                .with_transformation(gpui::Transformation::translate(point(px(x * k), px(0.0))).with_scaling(size(scale, 1.0)).with_rotation(gpui::radians(turn * std::f32::consts::PI)))
+        };
+        let across = |right: f32, other: f32| right + (other - right) * left;
+        let line: gpui::Hsla = rgb(th().muted).into();
+        div()
+            .relative()
+            .size(px(16.0))
+            .when(open > 0.01, |d| d.child(part("panel-drawer", rgb(th().accent).opacity(0.35 * open).into(), across(2.0 * open - 2.0, 2.0 - 8.0 * open), open, 0.0)))
+            .child(part("panel-frame", line, 0.0, 1.0, 0.0))
+            .child(part("panel-divider", line, across(0.0, 6.0), 1.0, 0.0))
+            .child(part("panel-arrow", mix(rgb(th().muted), rgb(th().text), open).into(), across(3.0, -3.0), 1.0, open + left))
+    }
+
     /// Slides the preview out or back in.
     pub(super) fn preview_toggle(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let compact = self.cfg.compact;
-        // The window with the preview's side marked, and an arrow the way that would go.
-        let symbol = match (self.side, compact) {
-            (Side::Right, true) => "left_panel_open",
-            (Side::Right, false) => "left_panel_close",
-            (Side::Left, true) => "right_panel_open",
-            (Side::Left, false) => "right_panel_close",
-        };
         div()
             // Another button once it is clicked, so its tooltip doesn't stay with the old words.
             .id(if compact { "preview-show" } else { "preview-hide" })
@@ -297,7 +337,7 @@ impl Settings {
             .justify_center()
             .cursor_pointer()
             .hover(|s| s.bg(rgb(th().surface)).text_color(rgb(th().text)))
-            .child(icon(symbol, 16.0, th().muted))
+            .child(self.panel_icon())
             .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(if compact { "Show preview" } else { "Hide preview" }).build(window, cx))
             .on_click(cx.listener(move |this: &mut Settings, _: &ClickEvent, window, cx| {
                 this.set_compact(!compact, window, cx);
@@ -374,6 +414,9 @@ impl Settings {
             let can_open = part == Part::Panel;
             let open = can_open && self.open == Some(part);
             let simple = !can_open;
+            let pointed = self.part_flash.filter(|(p, _)| *p == part).map(|(_, b)| b);
+            let (lit, hop) = updates::hop(pointed);
+            let (quiet, tone) = if on { (0.13, part.color()) } else { (0.06, th().muted) };
             let header = h_flex()
                 .id(("part-row", i))
                 .px(px(12.0))
@@ -386,13 +429,16 @@ impl Settings {
                 .child(
                     div()
                         .flex_none()
+                        .relative()
+                        .top(px(-hop))
                         .size(px(if simple { 24.0 } else { 28.0 }))
                         .rounded(px(6.0))
-                        .bg(rgb(part.color()).opacity(if on { 0.13 } else { 0.06 }))
+                        .bg(rgb(part.color()).opacity(quiet + (1.0 - quiet) * lit))
+                        .when(pointed.is_some_and(|b| b.elapsed() < Duration::from_millis(500)), |d| d.child(bring_into_view(self.page_scroll.clone())))
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(icon(part.icon(), if simple { 14.0 } else { 16.0 }, if on { part.color() } else { th().muted })),
+                        .child(icon(part.icon(), if simple { 14.0 } else { 16.0 }, tone).text_color(mix(rgb(tone), rgb(th().bg_deep), lit))),
                 )
                 .child(
                     v_flex()
@@ -635,7 +681,9 @@ impl Settings {
                 .when(self.game_open, |d| d.min_h(px(GENERAL_H)))
                 .gap(px(10.0))
                 .child(self.game_card(false, cx))
-                .children(self.widget_cards(cfg, cx))
+                // They step back while the picker is open: it stands out without a line around it.
+                .child(v_flex().gap(px(10.0)).opacity(1.0 - 0.5 * self.game_fold.now()).children(self.widget_cards(cfg, cx)))
+                .children(self.game_open.then(|| shield("page-shield")))
                 .children(self.game_open.then(|| self.game_picker(cx))),
             Page::General => v_flex()
                 .gap(px(10.0))
@@ -663,8 +711,14 @@ impl Settings {
             .flex_1()
             .min_w(px(0.0))
             .h_full()
-            .child(div().flex_none().px(px(12.0)).pt(px(12.0)).child(self.overlay_card(cx)))
-            .child(self.tabs(slide, cx))
+            .child(
+                v_flex()
+                    .flex_none()
+                    .relative()
+                    .child(div().flex_none().px(px(12.0)).pt(px(12.0)).child(self.overlay_card(cx)))
+                    .child(self.tabs(slide, cx))
+                    .children(self.game_open.then(|| shield("top-shield"))),
+            )
             .child(
                 div()
                     .relative()

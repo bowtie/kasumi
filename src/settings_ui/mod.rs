@@ -60,8 +60,6 @@ const TITLEBAR_H: f32 = 38.0;
 /// The settings window's width.
 const INSPECTOR_W: f32 = 340.0;
 
-/// How long the game picker takes to close.
-const MODAL_OUT: Duration = Duration::from_millis(160);
 
 /// Corner radius of the cards and rows in the column.
 const RADIUS: f32 = 8.0;
@@ -236,6 +234,7 @@ struct Settings {
     /// Executables of the processes running now, refreshed while the game picker is open.
     running_exes: Vec<String>,
     game_anim: usize,
+    game_fold: games::Fold,
     /// Whether the Reset card is asking to confirm.
     confirm_reset: bool,
     /// The page the window came from while it slides to the current one, when it changed, and how
@@ -256,6 +255,8 @@ struct Settings {
     side: Side,
     /// True while the preview comes out or vanishes.
     sliding: bool,
+    /// The preview button's icon on its way.
+    panel_turn: std::cell::Cell<PanelTurn>,
     /// Its corner being dragged.
     pull: Option<Pull>,
     /// Where the preview was last drawn in its window.
@@ -294,6 +295,12 @@ struct Settings {
     update: Option<crate::update::Release>,
     /// The notice about it is showing; closing it leaves the title bar icon.
     update_toast: bool,
+    /// Whether it was showing when last drawn, and when that changed.
+    toast_turn: (bool, Option<std::time::Instant>),
+    /// When a click led to the update card, which lights up for it.
+    card_flash: Option<std::time::Instant>,
+    /// The widget clicked in the preview, and when: its card's icon does the same.
+    part_flash: Option<(Part, std::time::Instant)>,
     update_state: UpdateState,
     /// How full the update bar is drawn (0 to 1): it eases toward the real progress instead of jumping.
     bar_shown: f32,
@@ -353,9 +360,20 @@ impl Settings {
                 .await;
             let alive = this.update(cx, |t: &mut Settings, cx| {
                 if let Some(r) = found && t.update.as_ref() != Some(&r) {
+                    if !window_seen() {
+                        crate::update::announce(&r.version);
+                    }
                     t.update_toast = true;
                     t.update = Some(r);
                     cx.notify();
+                    // The toast rolls out once the window is seen; showing it does not draw it again by itself.
+                    cx.spawn(async move |this, cx| {
+                        while !window_seen() {
+                            cx.background_executor().timer(Duration::from_millis(300)).await;
+                        }
+                        let _ = this.update(cx, |_: &mut Settings, cx| cx.notify());
+                    })
+                    .detach();
                 }
             });
             if alive.is_err() {
@@ -397,6 +415,7 @@ impl Settings {
             game_open: cfg!(debug_assertions) && std::env::var("KASUMI_OPEN").is_ok_and(|v| v == "games"),
             running_exes: Vec::new(),
             game_anim: 0,
+            game_fold: games::Fold::new(cfg!(debug_assertions) && std::env::var("KASUMI_OPEN").is_ok_and(|v| v == "games")),
             confirm_reset: false,
             prev_page: None,
             revealed: false,
@@ -407,6 +426,7 @@ impl Settings {
             focus: cx.focus_handle(),
             side: Side::Right,
             sliding: false,
+            panel_turn: std::cell::Cell::new(PanelTurn::new(!Config::load().compact)),
             pull: None,
             stage_at: (0.0, 0.0),
             hooked: false,
@@ -424,6 +444,9 @@ impl Settings {
             _update_check: update_check,
             update: None,
             update_toast: false,
+            toast_turn: (false, None),
+            card_flash: None,
+            part_flash: None,
             update_state: UpdateState::Idle,
             bar_shown: 0.0,
             bar_full: false,
@@ -512,6 +535,11 @@ impl Render for Settings {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         set_recording_hotkey(self.recording.is_some());
         edge();
+        let turn = self.panel_turn.get().towards(!self.cfg.compact, self.side);
+        self.panel_turn.set(turn);
+        if turn.moving() || self.card_lit() || self.game_fold.moving() {
+            window.request_animation_frame();
+        }
         // The update bar follows the download, which runs on another thread.
         if matches!(self.update_state, UpdateState::Installing | UpdateState::Restarting) {
             window.request_animation_frame();
@@ -532,15 +560,21 @@ impl Render for Settings {
         }
         let content = v_flex()
             .size_full()
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|this: &mut Settings, ev: &KeyDownEvent, window, cx| this.record_key(ev, window, cx)))
+            .child(title_bar(self.update_button(cx), self.preview_toggle(cx)))
+            .child(div().flex_1().min_h(px(0.0)).w_full().overflow_hidden().child(self.page_view(cx)));
+        let notice = self.update_notice(window, cx);
+        // The font is the notice's too.
+        div()
+            .relative()
+            .size_full()
+            .bg(rgb(th().bg))
             .text_color(rgb(th().text))
             .text_size(px(13.0))
             .font_family(crate::fonts::INTER_FAMILY)
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(|this: &mut Settings, ev: &KeyDownEvent, window, cx| this.record_key(ev, window, cx)))
-            .child(title_bar(h_flex().h_full().flex_none().children(self.update_button()).child(self.preview_toggle(cx))))
-            .child(div().flex_1().min_h(px(0.0)).w_full().overflow_hidden().child(self.page_view(cx)));
-        let notice = self.update_notice(cx);
-        div().relative().size_full().bg(rgb(th().bg)).child(content).children(notice)
+            .child(content)
+            .children(notice)
     }
 }
 
@@ -585,6 +619,8 @@ pub fn run(hidden: bool) {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     // Shown once it has its height (see `Settings::revealed`).
                     show: false,
+                    // A click in the preview, which then has the focus, moves things here too.
+                    inactive_frame_interval: None,
                     window_min_size: Some(size(px(INSPECTOR_W), px(TITLEBAR_H + 120.0))),
                     // The title stays for the taskbar and Alt+Tab; the bar itself is drawn by title_bar().
                     titlebar: Some(TitlebarOptions {
@@ -620,6 +656,11 @@ pub fn run(hidden: bool) {
                                 // Nobody has seen the other page: nothing to slide from.
                                 if !settings_hwnd().is_some_and(|h| unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(h).as_bool() }) {
                                     s.prev_page = None;
+                                }
+                                // From the notification, or on the way past it: the card is right there, no toast needed.
+                                if s.update_toast {
+                                    s.update_toast = false;
+                                    s.point_at_card();
                                 }
                                 cx.notify();
                             });
@@ -747,6 +788,42 @@ mod tests {
     }
 
     #[gpui::test]
+    fn the_icon_beside_the_version_leads_to_the_update(cx: &mut TestAppContext) {
+        let _one_at_a_time = serial();
+        let (settings, cx) = open_settings(cx, SIZE, Page::Widgets);
+        assert!(cx.debug_bounds("update-button").is_none(), "nothing to update to yet");
+        settings.update(cx, |s, cx| {
+            s.update = Some(crate::update::Release { version: "9.9".into(), url: String::new(), exe_url: None, sha_url: None });
+            cx.notify();
+        });
+        draw(cx);
+        let at = |cx: &mut VisualTestContext, name: &'static str| cx.debug_bounds(name).expect(name);
+        let (version, button, preview, close) = (at(cx, "title-version"), at(cx, "update-button"), at(cx, "preview-toggle"), at(cx, "caption-close"));
+        assert!(version.right() <= button.left() && button.right() <= preview.left(), "{version:?} {button:?} {preview:?}");
+        assert!(button.size.width < preview.size.width && button.size.width < close.size.width, "it is smaller than the window's buttons");
+        click(cx, button);
+        assert_eq!(settings.read_with(cx, |s, _| s.page), Page::General);
+        // The notice drops out from under the title bar, and closing it takes it away.
+        settings.update(cx, |s, cx| {
+            s.update_toast = true;
+            cx.notify();
+        });
+        draw(cx);
+        std::thread::sleep(Duration::from_millis(1150));
+        draw(cx);
+        let (bar, notice) = (at(cx, "titlebar"), at(cx, "update-notice"));
+        assert_eq!(notice.top(), bar.bottom() + px(12.0));
+        settings.update(cx, |s, cx| {
+            s.update_toast = false;
+            cx.notify();
+        });
+        draw(cx);
+        std::thread::sleep(Duration::from_millis(700));
+        draw(cx);
+        assert!(cx.debug_bounds("update-notice").is_none(), "it stays after it was closed");
+    }
+
+    #[gpui::test]
     fn the_theme_page_is_as_tall_as_the_tabs_and_goes_back(cx: &mut TestAppContext) {
         let _one_at_a_time = serial();
         let (settings, cx) = open_settings(cx, SIZE, Page::General);
@@ -805,13 +882,21 @@ mod tests {
         let (settings, cx) = open_settings(cx, SIZE, Page::Widgets);
         let (card, tall) = (cx.debug_bounds("game-button").expect("the game's card"), settings.read_with(cx, |s, _| s.page_content_h.get()));
         click(cx, card);
+        // It folds out by the real clock.
+        std::thread::sleep(Duration::from_millis(420));
+        draw(cx);
         let picker = cx.debug_bounds("game-picker").expect("the picker");
         assert!(picker.origin == card.origin && picker.size.width == card.size.width && picker.bottom() > card.bottom(), "{picker:?} at {card:?}");
         assert_eq!(settings.read_with(cx, |s, _| s.page_content_h.get()), tall, "it lies over the cards");
         cx.simulate_click(point(card.center().x, px(WINDOW_H - 4.0)), gpui::Modifiers::none());
-        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.executor().advance_clock(Duration::from_millis(400));
         draw(cx);
         assert!(!settings.read_with(cx, |s, _| s.game_open), "a click elsewhere left it open");
+        // A click on something behind it only closes it.
+        click(cx, card);
+        let (switch, on) = (cx.debug_bounds("overlay-power").expect("the overlay's switch"), settings.read_with(cx, |s, _| s.cfg.enabled));
+        click(cx, switch);
+        assert!(settings.read_with(cx, |s, _| s.game_closing && s.cfg.enabled == on));
     }
 
     /// The bounds of a style's tile in the open picker.
@@ -969,8 +1054,13 @@ mod tests {
         // A click moves nothing.
         let before = settings.read_with(cx, |s, _| s.cfg.clone());
         let at = cx.debug_bounds("preview-panel").expect("the preview");
-        click(cx, at);
+        // Pressed, with the pointer not quite still, it is no drag yet; let go, its card says so.
+        cx.simulate_mouse_down(at.center(), MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_mouse_move(at.center() + point(px(1.0), px(1.0)), MouseButton::Left, gpui::Modifiers::none());
+        assert!(settings.read_with(cx, |s, _| s.drag.as_ref().is_some_and(|d| !d.moved)));
+        cx.simulate_mouse_up(at.center(), MouseButton::Left, gpui::Modifiers::none());
         assert_eq!(settings.read_with(cx, |s, _| s.cfg.clone()), before);
+        assert_eq!(settings.read_with(cx, |s, _| s.part_flash.map(|(p, _)| p)), Some(Part::Panel));
     }
 
     #[gpui::test]
@@ -1003,7 +1093,7 @@ mod tests {
     fn the_fps_row_picks_which_frame_rate_shows_in_both_shapes(cx: &mut TestAppContext) {
         let _one_at_a_time = serial();
         let (settings, cx) = open_settings(cx, SIZE, Page::Widgets);
-        for style in PanelStyle::ALL {
+        for style in [PanelStyle::Bar, PanelStyle::Card] {
             settings.update(cx, |s, cx| {
                 s.cfg.style = style;
                 cx.notify();

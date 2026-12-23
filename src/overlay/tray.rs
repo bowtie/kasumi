@@ -23,6 +23,8 @@ pub enum Command {
 /// The icon was right-clicked: the overlay's loop opens the menu.
 pub static TRAY_MENU: AtomicBool = AtomicBool::new(false);
 pub static TRAY_SETTINGS: AtomicBool = AtomicBool::new(false);
+/// The notification about a new version was clicked.
+pub static TRAY_UPDATE: AtomicBool = AtomicBool::new(false);
 pub static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
 pub struct TrayIcon {
@@ -97,6 +99,35 @@ pub unsafe fn refresh_tray_icon(hwnd: HWND) {
     let _ = Shell_NotifyIconW(NIM_MODIFY, &tray_data(hwnd));
 }
 
+/// Whether a notification would be in the way now: a game, a film or a presentation has the screen.
+pub fn screen_taken() -> bool {
+    use windows::Win32::UI::Shell::{QUNS_BUSY, QUNS_NOT_PRESENT, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
+    unsafe { SHQueryUserNotificationState() }
+        .is_ok_and(|s| [QUNS_BUSY, QUNS_NOT_PRESENT, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN].contains(&s))
+}
+
+/// Says in a Windows notification, from the tray icon, that `version` is out.
+pub unsafe fn notify_update(hwnd: HWND, version: &str) -> bool {
+    use windows::Win32::UI::Shell::{NIF_INFO, NIIF_LARGE_ICON, NIIF_RESPECT_QUIET_TIME, NIIF_USER, NIM_MODIFY, Shell_NotifyIconW};
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXICON};
+    fn put(dst: &mut [u16], text: &str) {
+        let room = dst.len() - 1;
+        for (d, ch) in dst[..room].iter_mut().zip(text.encode_utf16()) {
+            *d = ch;
+        }
+    }
+    let mut nid = tray_data(hwnd);
+    nid.uFlags |= NIF_INFO;
+    nid.dwInfoFlags = NIIF_RESPECT_QUIET_TIME;
+    if let Some(icon) = kasumi::icon::hicon(GetSystemMetrics(SM_CXICON)) {
+        nid.hBalloonIcon = icon;
+        nid.dwInfoFlags |= NIIF_USER | NIIF_LARGE_ICON;
+    }
+    put(&mut nid.szInfoTitle, &format!("Kasumi {version} is out"));
+    put(&mut nid.szInfo, "Click to see the update.");
+    Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool()
+}
+
 pub unsafe fn add_tray_icon(hwnd: HWND) -> bool {
     use windows::Win32::UI::Shell::{Shell_NotifyIconW, NIM_ADD};
     Shell_NotifyIconW(NIM_ADD, &tray_data(hwnd)).as_bool()
@@ -114,12 +145,14 @@ pub unsafe fn remove_tray_icon(hwnd: HWND) {
 }
 
 pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    use windows::Win32::UI::Shell::NIN_BALLOONUSERCLICK;
     use windows::Win32::UI::WindowsAndMessaging::{WM_CONTEXTMENU, WM_LBUTTONUP, WM_RBUTTONUP};
     match msg {
         WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
         WM_TRAY => {
             match (lparam.0 & 0xFFFF) as u32 {
                 WM_LBUTTONUP => TRAY_SETTINGS.store(true, Ordering::Relaxed),
+                NIN_BALLOONUSERCLICK => TRAY_UPDATE.store(true, Ordering::Relaxed),
                 WM_RBUTTONUP | WM_CONTEXTMENU => TRAY_MENU.store(true, Ordering::Relaxed),
                 _ => {}
             }

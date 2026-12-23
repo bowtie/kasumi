@@ -1747,6 +1747,7 @@ pub struct CpuStats {
 }
 
 /// One present as the frame log writes it. Times are in 100 ns units since 1601, durations in ms.
+#[cfg(any(debug_assertions, test))]
 pub struct LoggedFrame {
     pub start: i64,
     pub chain: u64,
@@ -2272,6 +2273,7 @@ impl Collector {
 
     /// The frames `pid` presented after `after`, oldest first, once each has had a second to reach the
     /// screen, for the frame log.
+    #[cfg(any(debug_assertions, test))]
     pub fn frames_since(&self, pid: u32, after: i64) -> Vec<LoggedFrame> {
         lock(&self.state).frames_since(pid, after)
     }
@@ -2478,6 +2480,7 @@ impl State {
         })
     }
 
+    #[cfg(any(debug_assertions, test))]
     fn frames_since(&self, pid: u32, after: i64) -> Vec<LoggedFrame> {
         let ms = |from: i64, to: i64| (to - from) as f64 / TICKS_PER_MS;
         let until = self.now - TICKS_PER_SEC;

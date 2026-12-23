@@ -163,6 +163,12 @@ pub(super) fn wait_for_tab() -> bool {
     }
 }
 
+/// Whether the window is on screen: neither hidden in the tray nor minimised.
+pub(super) fn window_seen() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
+    settings_hwnd().is_none_or(|h| unsafe { IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() })
+}
+
 /// Whether the window stays hidden, ready, until it is asked for.
 static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 

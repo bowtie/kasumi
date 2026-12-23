@@ -8,7 +8,45 @@ const GAME_CARD_H: f32 = 57.0;
 /// A game's row in the picker, the gap between two, and the room around them.
 const PICK_H: f32 = 46.0;
 const PICK_GAP: f32 = 2.0;
+/// The line that stands in for the games while there are none.
+const NO_GAMES_H: f32 = 34.0;
 const PICK_PAD: f32 = 6.0;
+
+/// How long the picker takes to fold out, and back in.
+const FOLD: (Duration, Duration) = (Duration::from_millis(380), Duration::from_millis(300));
+
+/// How far the picker is folded out (0 to 1). Turned round part way, it goes back from there.
+#[derive(Clone, Copy)]
+pub(super) struct Fold {
+    from: f32,
+    to: f32,
+    began: Option<std::time::Instant>,
+}
+
+impl Fold {
+    pub(super) fn new(open: bool) -> Self {
+        let at = open as u8 as f32;
+        Self { from: at, to: at, began: None }
+    }
+
+    fn takes(&self) -> Duration {
+        if self.to > 0.5 { FOLD.0 } else { FOLD.1 }
+    }
+
+    pub(super) fn moving(&self) -> bool {
+        // One draw past its end, so it settles there.
+        self.began.is_some_and(|b| b.elapsed() < self.takes() + Duration::from_millis(40))
+    }
+
+    pub(super) fn now(&self) -> f32 {
+        let t = self.began.map_or(1.0, |b| b.elapsed().as_secs_f32() / self.takes().as_secs_f32());
+        self.from + (self.to - self.from) * smooth(t)
+    }
+
+    fn turn(&mut self, open: bool) {
+        *self = Self { from: self.now(), to: open as u8 as f32, began: Some(std::time::Instant::now()) };
+    }
+}
 
 /// A program's icon from its executable, `size` px square, as a PNG; None when it has none.
 pub(super) fn exe_icon_png(path: &str, size: u32) -> Option<Vec<u8>> {
@@ -109,13 +147,37 @@ impl Settings {
         (!self.cfg.pinned_game.is_empty()).then_some(self.cfg.pinned_game.as_str())
     }
 
+    /// Looks up which games are running, so the picker opens with that known instead of changing on its way.
+    fn look_for_running(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let running = cx.background_executor().spawn(async { crate::process::running_exes() }).await;
+            let _ = this.update(cx, |t: &mut Settings, _| t.running_exes = running);
+        })
+        .detach();
+    }
+
+    /// The card's colour: lighter under the pointer.
+    fn game_card_bg(&self) -> Rgba {
+        mix(rgb(th().line_soft), rgb(th().surface), self.hovers.get("game-card").map_or(0.0, |h| h.level()))
+    }
+
     pub(super) fn open_games(&mut self, cx: &mut Context<Self>) {
-        self.game_open = true;
+        let looking = std::mem::replace(&mut self.game_open, true);
         self.game_closing = false;
         self.game_anim += 1;
+        self.game_fold.turn(true);
         cx.notify();
-        // Which listed games are running, looked up now and every couple of seconds while the picker is open.
-        cx.spawn(async move |this, cx| loop {
+        // Opened again while it closed: it still looks for running games.
+        if looking {
+            return;
+        }
+        // Which listed games are running, looked up every couple of seconds while the picker is open, and first once it is.
+        let known = !self.running_exes.is_empty();
+        cx.spawn(async move |this, cx| {
+            if known {
+                cx.background_executor().timer(FOLD.0).await;
+            }
+            loop {
             let running = cx.background_executor().spawn(async { crate::process::running_exes() }).await;
             let open = this.update(cx, |t: &mut Settings, cx| {
                 if t.running_exes != running {
@@ -128,6 +190,7 @@ impl Settings {
                 break;
             }
             cx.background_executor().timer(Duration::from_secs(2)).await;
+            }
         })
         .detach();
     }
@@ -138,10 +201,11 @@ impl Settings {
         }
         self.game_closing = true;
         self.game_anim += 1;
+        self.game_fold.turn(false);
         let stamp = self.game_anim;
         cx.notify();
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(MODAL_OUT).await;
+            cx.background_executor().timer(FOLD.1).await;
             let _ = this.update(cx, |this: &mut Settings, cx| {
                 if this.game_anim == stamp {
                     this.game_open = false;
@@ -158,14 +222,14 @@ impl Settings {
     pub(super) fn game_card(&self, open: bool, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let live = self.live.game.as_ref();
         let pinned = self.pinned();
+        let known = pinned.and_then(|p| self.live.recent.iter().find(|r| r.exe.eq_ignore_ascii_case(p)));
         let name: String = match (live, pinned) {
             (Some(g), _) => g.name.clone(),
+            (None, Some(_)) if known.is_some_and(|r| !r.name.is_empty()) => known.map(|r| r.name.clone()).unwrap_or_default(),
             (None, Some(exe)) => exe.strip_suffix(".exe").or(exe.strip_suffix(".EXE")).unwrap_or(exe).to_string(),
             (None, None) => "No game yet".into(),
         };
-        let path = live.map(|g| g.path.clone()).or_else(|| {
-            pinned.and_then(|p| self.live.recent.iter().find(|r| r.exe.eq_ignore_ascii_case(p)).map(|r| r.path.clone()))
-        });
+        let path = live.map(|g| g.path.clone()).or_else(|| known.map(|r| r.path.clone()));
         let how = match (live, pinned) {
             (_, Some(_)) => h_flex().gap(px(4.0)).items_center().text_color(rgb(th().accent)).child(icon("pin", 11.0, th().accent)).child("Pinned"),
             (Some(_), None) => h_flex().text_color(rgb(th().muted)).child("Picked automatically"),
@@ -182,8 +246,17 @@ impl Settings {
             .items_center()
             .rounded(px(RADIUS))
             .cursor_pointer()
-            .bg(rgb(th().line_soft))
-            .hover(|s| s.bg(rgb(th().surface)))
+            // Open, the picker is the card: its colour and corners are that one's.
+            .when(!open, |d| d.bg(self.game_card_bg()))
+            .when(open == self.game_open, |d| {
+                d.on_hover(cx.listener(|this: &mut Settings, over: &bool, _, cx| {
+                    this.hovers.insert("game-card", Hover::turned(this.hovers.get("game-card").copied(), *over));
+                    if *over && !this.game_open {
+                        this.look_for_running(cx);
+                    }
+                    cx.notify();
+                }))
+            })
             .child(self.game_icon(path.as_deref().unwrap_or_default(), 28.0))
             .child(
                 v_flex()
@@ -192,9 +265,9 @@ impl Settings {
                     .child(line().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(if live.is_some() { th().text } else { th().muted })).child(name))
                     .child(how.text_size(px(11.5))),
             )
-            .child(icon(if open { "chevron_up" } else { "chevron_down" }, 14.0, th().muted))
+            .child(icon("chevron_down", 14.0, th().muted).with_transformation(gpui::Transformation::rotate(gpui::radians(if open { self.game_fold.now() * std::f32::consts::PI } else { 0.0 }))))
             .on_click(cx.listener(move |this: &mut Settings, _: &ClickEvent, _, cx| {
-                if open {
+                if open && !this.game_closing {
                     this.close_games(cx);
                 } else {
                     this.open_games(cx);
@@ -202,50 +275,45 @@ impl Settings {
             }))
     }
 
+    fn picker_bg(&self) -> Rgba {
+        mix(self.game_card_bg(), rgb(th().surface), self.game_fold.now())
+    }
+
     /// The game picker, folded out under the game's card: follow whichever game is in front, or pin one of the recent games
     /// so the overlay follows only it. A click anywhere else closes it.
     pub(super) fn game_picker(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let pinned = self.pinned().map(str::to_string);
         let running = self.live.game.as_ref().map(|g| g.exe.clone());
-        let row = |id: usize, art: gpui::AnyElement, title: String, sub: String, on: bool, pick: Option<String>, faded: bool| {
+        let row = |id: usize, art: gpui::AnyElement, title: String, sub: &'static str, on: bool, pick: Option<String>, faded: bool| {
             let running = pick.is_some() && !faded;
+            // A game that is not running is quieter, unless it is the picked one.
+            let faded = faded && !on;
+            let group = gpui::SharedString::from(format!("game-row-{id}"));
             h_flex()
                 .id(("game-row", id))
+                .group(group.clone())
                 .debug_selector(move || format!("game-row-{id}"))
                 .flex_none()
                 .w_full()
                 .h(px(PICK_H))
-                .px(px(8.0))
+                // Its icon stands under the card's own.
+                .px(px(12.0 - PICK_PAD))
                 .gap(px(10.0))
                 .items_center()
                 .rounded(px(6.0))
                 .cursor_pointer()
-                // A game that is not running is faded: it is only here to pin.
-                .when(faded, |d| d.opacity(0.5))
                 .when(on, |d| d.bg(rgb(th().accent).opacity(0.12)))
                 .when(!on, |d| d.hover(|s| s.bg(rgb(th().line))))
-                .child(art)
+                .child(div().flex_none().opacity(if faded { 0.55 } else { 1.0 }).child(art))
                 .child(
                     v_flex()
                         .flex_1()
                         .min_w(px(0.0))
-                        .child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(th().text)).child(title))
-                        .child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(11.0)).text_color(rgb(th().muted)).child(sub)),
+                        .child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(if faded { th().text_2 } else { th().text })).child(title))
+                        .child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(11.0)).when(running, |d| d.font_weight(FontWeight::MEDIUM)).text_color(rgb(if running { th().green } else { th().muted })).child(sub)),
                 )
-                .when(running, |d| {
-                    d.child(
-                        div()
-                            .flex_none()
-                            .px(px(7.0))
-                            .py(px(2.0))
-                            .rounded(px(6.0))
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(th().green))
-                            .bg(rgb(th().green).opacity(0.16))
-                            .child("Running"),
-                    )
-                })
+                // What a click does, under the pointer only.
+                .when(!on && pick.is_some(), |d| d.child(div().flex_none().invisible().group_hover(group, |s| s.visible()).child(icon("pin", 14.0, th().text_2))))
                 .when(on, |d| d.child(icon("check", 16.0, th().accent)))
                 .on_click(cx.listener(move |this: &mut Settings, _: &ClickEvent, _, cx| {
                     this.cfg.pinned_game = pick.clone().unwrap_or_default();
@@ -257,7 +325,7 @@ impl Settings {
             0,
             chip("game", th().accent).into_any_element(),
             "Automatic".into(),
-            "Follows whichever game is in front".into(),
+            "Follows whichever game is in front",
             pinned.is_none(),
             None,
             false,
@@ -269,26 +337,38 @@ impl Settings {
         };
         let mut listed: Vec<&crate::status::RecentGame> = self.live.recent.iter().filter(|g| !g.path.is_empty()).take(crate::status::RECENT_MAX).collect();
         listed.sort_by_key(|g| !is_running(g));
+        let none = listed.is_empty();
         for (i, g) in listed.into_iter().enumerate() {
             let on = pinned.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(&g.exe));
-            let now = running.as_deref().is_some_and(|r| r.eq_ignore_ascii_case(&g.exe)) || self.running_exes.contains(&g.exe.to_ascii_lowercase());
-            rows.push(row(i + 1, self.game_icon(&g.path, 28.0), g.name.clone(), g.exe.clone(), on, Some(g.exe.clone()), !now).into_any_element());
+            let now = is_running(g);
+            rows.push(row(i + 1, self.game_icon(&g.path, 28.0), g.name.clone(), if now { "Running now" } else { "Not running" }, on, Some(g.exe.clone()), !now).into_any_element());
         }
-        if self.live.recent.is_empty() {
+        if none {
             rows.push(
-                div()
-                    .h(px(PICK_H))
-                    .px(px(8.0))
+                h_flex()
+                    .h(px(NO_GAMES_H))
+                    .items_center()
+                    .px(px(12.0 - PICK_PAD))
                     .text_size(px(12.0))
                     .text_color(rgb(th().muted))
-                    .child("Games show up here once Kasumi has followed them.")
+                    .child("Games you play show up here")
                     .into_any_element(),
             );
         }
-        let (n, closing) = (rows.len() as f32, self.game_closing);
-        let tall = GAME_CARD_H + 2.0 * PICK_PAD + n * PICK_H + (n - 1.0) * PICK_GAP;
-        // A line around it, drawn over its content, so the card at its top doesn't move.
-        let line = div().absolute().inset_0().rounded(px(RADIUS)).border_1().border_color(rgb(th().accent));
+        let (n, k) = (rows.len() as f32, self.game_fold.now());
+        let short = if none { PICK_H - NO_GAMES_H } else { 0.0 };
+        let tall = GAME_CARD_H + 2.0 * PICK_PAD + n * PICK_H + (n - 1.0) * PICK_GAP - short;
+        // The card itself grows, corners and all. A row shows only once the card has room for all of it, so its edge never
+        // cuts through one.
+        let (list_h, edge) = (tall - GAME_CARD_H, ((tall - GAME_CARD_H) * k).round());
+        let rows = rows.into_iter().enumerate().map(move |(i, row)| {
+            let end = PICK_PAD + i as f32 * (PICK_H + PICK_GAP) + PICK_H - if i > 0 { short } else { 0.0 };
+            div().flex_none().opacity(((edge - end) / (list_h - end).min(40.0)).clamp(0.0, 1.0)).child(row)
+        });
+        // It is as light as the open card it grows over, so its shadow is what shows its edge and corners: there from the first
+        // few pixels on.
+        let dark = (edge / 24.0).min(1.0);
+        let shadow = |alpha: f32, y: f32, blur: f32| gpui::BoxShadow { color: gpui::black().opacity(alpha * dark), offset: point(px(0.0), px(y)), blur_radius: px(blur), spread_radius: px(0.0), inset: false };
         div()
             .id("game-picker")
             .debug_selector(|| "game-picker".to_string())
@@ -299,15 +379,11 @@ impl Settings {
             .right_0()
             .overflow_hidden()
             .rounded(px(RADIUS))
-            .bg(rgb(th().line_soft))
-            .shadow_lg()
+            .bg(self.picker_bg())
+            .shadow(vec![shadow(0.35, 8.0, 22.0), shadow(0.3, 2.0, 6.0)])
+            .h(px(GAME_CARD_H + edge))
             .child(self.game_card(true, cx))
             .child(v_flex().p(px(PICK_PAD)).gap(px(PICK_GAP)).children(rows))
-            .child(line)
             .on_mouse_down_out(cx.listener(|this: &mut Settings, _: &MouseDownEvent, _, cx| this.close_games(cx)))
-            .with_animation(("game-picker", self.game_anim), Animation::new(if closing { MODAL_OUT } else { Duration::from_millis(200) }).with_easing(ease_out_quint()), move |d, t| {
-                let k = if closing { 1.0 - t } else { t };
-                d.h(px(GAME_CARD_H + (tall - GAME_CARD_H) * k))
-            })
     }
 }

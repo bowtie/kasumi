@@ -74,8 +74,6 @@ pub enum PanelStyle {
 }
 
 impl PanelStyle {
-    pub const ALL: [PanelStyle; 2] = [PanelStyle::Bar, PanelStyle::Card];
-
     pub fn name(self) -> &'static str {
         match self {
             PanelStyle::Bar => "Bar",
@@ -1088,7 +1086,7 @@ mod tests {
 
     #[test]
     fn the_card_and_the_bar_keep_their_own_ticks() {
-        for style in PanelStyle::ALL {
+        for style in [PanelStyle::Bar, PanelStyle::Card] {
             let mut c = Config { style, ..Config::default() };
             for g in c.group_list() {
                 let before = c.clone();

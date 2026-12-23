@@ -111,9 +111,9 @@ pub(super) fn caption_button(id: &'static str, name: &'static str, area: WindowC
         .child(icon(name, glyph, th().muted).group_hover(id, move |s| s.text_color(rgb(if close { WHITE } else { th().text }))))
 }
 
-/// The title bar: the name is the drag area, caption buttons on the right. The drag area never
-/// overlaps the buttons, because GPUI uses the first control area hit.
-pub(super) fn title_bar(extra: impl IntoElement) -> Div {
+/// The title bar: the name and the space after it are the drag area, `beside` goes between them, and `extra` before the
+/// caption buttons on the right. The drag area never overlaps a button, because GPUI uses the first control area hit.
+pub(super) fn title_bar(beside: Option<impl IntoElement>, extra: impl IntoElement) -> Div {
     let cap_w = 46.0;
     let logo_px = 20.0;
     h_flex()
@@ -128,11 +128,10 @@ pub(super) fn title_bar(extra: impl IntoElement) -> Div {
             h_flex()
                 .id("title-drag")
                 .debug_selector(|| "title-drag".to_string())
-                .flex_1()
-                .min_w(px(0.0))
+                .flex_none()
                 .h_full()
-                .overflow_hidden()
-                .px(px(16.0))
+                .pl(px(16.0))
+                .pr(px(6.0))
                 .items_center()
                 .window_control_area(WindowControlArea::Drag)
                 .gap(px(10.0))
@@ -160,6 +159,8 @@ pub(super) fn title_bar(extra: impl IntoElement) -> Div {
                         .child(concat!(env!("CARGO_PKG_VERSION_MAJOR"), ".", env!("CARGO_PKG_VERSION_MINOR"), " alpha")),
             ),
         )
+        .children(beside)
+        .child(div().id("title-drag-rest").flex_1().min_w(px(0.0)).h_full().window_control_area(WindowControlArea::Drag))
         .child(extra)
         .child(caption_button("caption-min", "minimize", WindowControlArea::Min, false, cap_w))
         .child(caption_button("caption-close", "close", WindowControlArea::Close, true, cap_w))
@@ -224,10 +225,10 @@ macro_rules! lucide {
 
 pub(super) const ICON_FILES: &[(&str, &[u8])] = lucide![
     "layout-dashboard", "sliders-horizontal", "chart-line", "activity", "timer", "droplet", "palette",
-    "keyboard", "monitor", "rotate-ccw", "panel-right-open", "panel-right-close", "panel-left-open", "panel-left-close", "power", "chevron-up",
+    "keyboard", "rotate-ccw", "download", "power",
     "chevron-down", "chevron-right", "chevron-left", "check", "minus", "x", "grip-vertical", "gamepad-2", "pin", "square", "server", "package", "package-plus", "package-x", "package-open", "package-question-mark", "refresh-cw",
     // Kasumi's own, drawn like the others.
-    "shape-card", "shape-bar", "resize-right", "resize-left",
+    "shape-card", "shape-bar", "resize-right", "resize-left", "panel-frame", "panel-divider", "panel-arrow", "panel-drawer",
 ];
 
 impl gpui::AssetSource for Icons {
@@ -251,14 +252,13 @@ pub(super) fn icon_path(name: &'static str) -> &'static str {
         "opacity" => "icons/droplet.svg",
         "palette" => "icons/palette.svg",
         "keyboard" => "icons/keyboard.svg",
-        "desktop_windows" => "icons/monitor.svg",
         "restart_alt" | "reset" => "icons/rotate-ccw.svg",
-        "right_panel_open" => "icons/panel-right-open.svg",
-        "right_panel_close" => "icons/panel-right-close.svg",
-        "left_panel_open" => "icons/panel-left-open.svg",
-        "left_panel_close" => "icons/panel-left-close.svg",
+        "download" => "icons/download.svg",
+        "panel-frame" => "icons/panel-frame.svg",
+        "panel-divider" => "icons/panel-divider.svg",
+        "panel-arrow" => "icons/panel-arrow.svg",
+        "panel-drawer" => "icons/panel-drawer.svg",
         "power" => "icons/power.svg",
-        "chevron_up" => "icons/chevron-up.svg",
         "chevron_down" => "icons/chevron-down.svg",
         "chevron_left" => "icons/chevron-left.svg",
         "chevron_right" => "icons/chevron-right.svg",
@@ -534,29 +534,4 @@ pub(super) fn measure_top(cell: std::rc::Rc<std::cell::Cell<f32>>) -> gpui::Canv
     .top_0()
     .left_0()
     .size_full()
-}
-
-impl Settings {
-    /// A close button: a faint square that fills in and brightens its cross while the pointer is over it.
-    pub(super) fn x_button(&self, id: &'static str, size: f32, glyph: f32, hot: Rgba, cx: &mut Context<Self>, click: fn(&mut Settings, &mut Context<Settings>)) -> gpui::AnyElement {
-        let state = self.hovers.get(id).copied();
-        let cross = hover_fade(icon("close", glyph, th().muted), state, rgb(th().muted), rgb(th().text), |s, c| s.text_color(c));
-        let button = h_flex()
-            .id(id)
-            .debug_selector(move || id.to_string())
-            .flex_none()
-            .size(px(size))
-            .justify_center()
-            .items_center()
-            .rounded(px(6.0))
-            .cursor_pointer()
-            .active(|s| s.bg(rgb(th().line_soft)))
-            .child(cross)
-            .on_hover(cx.listener(move |this: &mut Settings, over: &bool, _, cx| {
-                this.hovers.insert(id, Hover::turned(this.hovers.get(id).copied(), *over));
-                cx.notify();
-            }))
-            .on_click(cx.listener(move |this: &mut Settings, _: &ClickEvent, _, cx| click(this, cx)));
-        hover_fade(button, state, hot.opacity(0.45), hot, |e, c| e.bg(c))
-    }
 }

@@ -33,7 +33,7 @@ use crate::overlay::latency::{draw_latency, draw_latency_graph, latency_graph_re
 use crate::overlay::pacing::{draw_pacing, draw_pacing_graph, pacing_plot};
 use crate::overlay::settings_process::{ask_for_settings_tab, open_or_focus_settings, preload_settings, SettingsProcess};
 use crate::overlay::surface::{refresh_hz, Surface};
-use crate::overlay::tray::{refresh_tray_icon, Command, TASKBAR_CREATED, TRAY_MENU, TRAY_SETTINGS, TrayIcon, wndproc};
+use crate::overlay::tray::{refresh_tray_icon, Command, TASKBAR_CREATED, TRAY_MENU, TRAY_SETTINGS, TRAY_UPDATE, notify_update, screen_taken, TrayIcon, wndproc};
 use crate::overlay::tray_menu::TrayMenu;
 use crate::overlay::turn::{draw_turn, Slide, Stage, Turn};
 use crate::overlay::widget::frame_gen_label;
@@ -135,6 +135,7 @@ pub unsafe fn run(text: &Mutex<(u64, String, Frames)>, settings: &mut Option<Set
     let mut refresh_count = 0u32;
     let mut menu: Option<TrayMenu> = None;
     let (started, mut preload) = (Instant::now(), true);
+    let mut news_checked = Instant::now();
     loop {
         if quit.as_ref().is_some_and(|q| q.requested()) {
             kasumi::collector::startup_log("overlay", "quit requested, stopping");
@@ -161,6 +162,21 @@ pub unsafe fn run(text: &Mutex<(u64, String, Frames)>, settings: &mut Option<Set
             }
             if !open {
                 menu = None;
+            }
+        }
+        if TRAY_UPDATE.swap(false, Ordering::Relaxed) {
+            ask_for_settings_tab();
+            open_or_focus_settings(settings);
+        }
+        // A new version, found by the settings window while it was hidden. It waits until nothing has the screen.
+        if news_checked.elapsed() >= Duration::from_secs(2) {
+            news_checked = Instant::now();
+            if !overlay.game_in_front
+                && let Some(version) = kasumi::update::to_announce()
+                && !screen_taken()
+                && notify_update(overlay.panel.hwnd, &version)
+            {
+                kasumi::update::told(&version);
             }
         }
         if TRAY_SETTINGS.swap(false, Ordering::Relaxed) {
