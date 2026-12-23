@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.1
+
+### New
+- **AMD and Intel graphics cards.** GPU usage and VRAM now show on these too, and the temperature if the driver reports it. Power, GPU limits and G-Sync status still need an NVIDIA card. Not tested on a real AMD or Intel card yet, so tell us if something looks wrong.
+
+### Fixed
+- Kasumi no longer takes its own window for a game when its file has another name, like *Kasumi (1).exe*.
+- No more black box around the preview after updating from 0.2.
+
 ## 0.3
 
 ### New

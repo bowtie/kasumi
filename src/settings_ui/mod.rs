@@ -585,6 +585,9 @@ impl Render for Settings {
 
 /// Opens the settings window. `hidden`: only gets it ready, to be shown when `SHOW_EVENT` is set.
 pub fn run(hidden: bool) {
+    // Kasumi 0.2 set this for its own window, and a copy it starts after an update inherits it. With it the preview's
+    // window can't be see-through: it gets a black edge. Nothing else runs yet that could read the environment.
+    unsafe { std::env::remove_var("GPUI_DISABLE_DIRECT_COMPOSITION") };
     if hidden {
         hold_window();
     }

@@ -1,5 +1,5 @@
 //! Hardware readouts for the overlay: GPU usage, temperature, power and memory through NVIDIA's NVML
-//! (nvml.dll, installed with the driver, loaded at run time), and CPU usage, RAM and the render API of a
+//! (nvml.dll, installed with the driver, loaded at run time; `gpu` reads other makers' cards), and CPU usage, RAM and the render API of a
 //! process through ordinary Windows calls. Nothing here touches the game's memory or code: the API is
 //! read from the list of modules the game has loaded.
 
@@ -18,7 +18,7 @@ use windows::Win32::System::Threading::{
     PROCESS_VM_READ,
 };
 
-const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+pub const GB: f64 = 1024.0 * 1024.0 * 1024.0;
 
 #[derive(Default, Clone)]
 pub struct GpuReadout {
@@ -631,76 +631,6 @@ fn loaded_modules(pid: u32) -> Option<(Vec<String>, Vec<(usize, usize)>)> {
         }
         let _ = CloseHandle(h);
         ok.then_some((names, ranges))
-    }
-}
-
-/// A process's dedicated VRAM from Windows' GPU performance counters ("GPU Process Memory", the source
-/// Task Manager uses). NVML cannot report per-process memory under Windows' driver model.
-pub struct GpuProcessMemory {
-    query: windows::Win32::System::Performance::PDH_HQUERY,
-    counter: windows::Win32::System::Performance::PDH_HCOUNTER,
-}
-
-// The PDH handles are only used from the thread that owns the value.
-unsafe impl Send for GpuProcessMemory {}
-
-impl GpuProcessMemory {
-    pub fn open() -> Option<GpuProcessMemory> {
-        use windows::Win32::System::Performance::{PdhAddEnglishCounterW, PdhCloseQuery, PdhOpenQueryW, PDH_HCOUNTER, PDH_HQUERY};
-        unsafe {
-            let mut query = PDH_HQUERY::default();
-            if PdhOpenQueryW(windows::core::PCWSTR::null(), 0, &mut query) != 0 {
-                return None;
-            }
-            let mut counter = PDH_HCOUNTER::default();
-            if PdhAddEnglishCounterW(query, w!("\\GPU Process Memory(*)\\Dedicated Usage"), 0, &mut counter) != 0 {
-                PdhCloseQuery(query);
-                return None;
-            }
-            Some(GpuProcessMemory { query, counter })
-        }
-    }
-
-    /// Dedicated VRAM of `pid` in GB (summed over its adapters), or None if the counter has no data.
-    pub fn read(&self, pid: u32) -> Option<f64> {
-        use windows::Win32::System::Performance::{
-            PdhCollectQueryData, PdhGetFormattedCounterArrayW, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_LARGE, PDH_MORE_DATA,
-        };
-        unsafe {
-            if PdhCollectQueryData(self.query) != 0 {
-                return None;
-            }
-            let (mut size, mut count) = (0u32, 0u32);
-            if PdhGetFormattedCounterArrayW(self.counter, PDH_FMT_LARGE, &mut size, &mut count, None) != PDH_MORE_DATA {
-                return None;
-            }
-            // The items are followed by their name strings in the same buffer; keep it 8-byte aligned.
-            let mut buf = vec![0u64; (size as usize).div_ceil(8)];
-            let items = buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
-            if PdhGetFormattedCounterArrayW(self.counter, PDH_FMT_LARGE, &mut size, &mut count, Some(items)) != 0 {
-                return None;
-            }
-            // Instance names look like "pid_1234_luid_0x00000000_0x0000D1F3_phys_0".
-            let prefix = format!("pid_{pid}_");
-            let mut total = 0i64;
-            let mut found = false;
-            for item in std::slice::from_raw_parts(items, count as usize) {
-                let name = item.szName.to_string().unwrap_or_default();
-                if name.starts_with(&prefix) && item.FmtValue.CStatus <= 1 {
-                    total += item.FmtValue.Anonymous.largeValue;
-                    found = true;
-                }
-            }
-            found.then(|| total as f64 / GB)
-        }
-    }
-}
-
-impl Drop for GpuProcessMemory {
-    fn drop(&mut self) {
-        unsafe {
-            windows::Win32::System::Performance::PdhCloseQuery(self.query);
-        }
     }
 }
 

@@ -7,6 +7,7 @@ pub mod capture;
 pub mod config;
 pub mod frame_test;
 pub mod fonts;
+pub mod gpu;
 pub mod hw;
 pub mod icon;
 pub mod process;

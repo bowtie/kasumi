@@ -203,7 +203,7 @@ impl<T: Copy + PartialEq> Steady<T> {
 /// that one thread after the move.
 struct HwWorker {
     nvml: Option<crate::hw::Nvml>,
-    gpu_mem: Option<crate::hw::GpuProcessMemory>,
+    windows_gpu: Option<crate::gpu::WindowsGpu>,
     system: crate::hw::System,
     slowdowns: crate::hw::Slowdowns,
     vrr: Option<crate::vrr::Vrr>,
@@ -233,10 +233,10 @@ pub fn run(stop: &AtomicBool, on_line: &mut dyn FnMut(&str, Frames) -> bool) -> 
     let nvml = crate::hw::Nvml::open();
     crate::collector::startup_log("collector", "NVML ready");
     if nvml.is_none() {
-        eprintln!("[collector] NVML (nvml.dll) not available: no GPU usage, temperature, power or VRAM");
+        eprintln!("[collector] NVML (nvml.dll) not available: the GPU's usage, temperature and VRAM come from Windows, no power");
     }
-    let gpu_mem = crate::hw::GpuProcessMemory::open();
-    crate::collector::startup_log("collector", "GPU memory counters ready");
+    let windows_gpu = crate::gpu::WindowsGpu::open(nvml.is_none());
+    crate::collector::startup_log("collector", "GPU counters ready");
     let mut first_record = true;
     let system = crate::hw::System::default();
     let mut apis = crate::hw::ApiDetector::default();
@@ -248,7 +248,7 @@ pub fn run(stop: &AtomicBool, on_line: &mut dyn FnMut(&str, Frames) -> bool) -> 
     let hw_stop = HwStop(Arc::new(AtomicBool::new(false)));
     {
         let (fields, pid_cell, stop_flag) = (hw_fields.clone(), hw_pid.clone(), hw_stop.0.clone());
-        let worker = HwWorker { nvml, gpu_mem, system, slowdowns: Default::default(), vrr: crate::vrr::Vrr::open() };
+        let worker = HwWorker { nvml, windows_gpu, system, slowdowns: Default::default(), vrr: crate::vrr::Vrr::open() };
         let window_cell = hw_window.clone();
         std::thread::spawn(move || {
             crate::thread_cpu::name_current("hardware");
@@ -257,11 +257,13 @@ pub fn run(stop: &AtomicBool, on_line: &mut dyn FnMut(&str, Frames) -> bool) -> 
                 let game_pid = Some(pid_cell.load(Ordering::Relaxed)).filter(|&p| p != 0);
                 // The game's own VRAM comes from Windows' GPU counters; NVML's per-process list is
                 // only asked when they have nothing.
-                let game_vram = game_pid.zip(worker.gpu_mem.as_ref()).and_then(|(pid, pm)| pm.read(pid));
+                let from_windows = worker.windows_gpu.as_mut().map(|w| w.read(game_pid));
+                let game_vram = from_windows.as_ref().and_then(|g| g.vram_game_gb);
                 let mut gpu = worker.nvml.as_ref().map(|n| n.read(if game_vram.is_some() { None } else { game_pid }));
                 if let (Some(g), Some(v)) = (gpu.as_mut(), game_vram) {
                     g.vram_game_gb = Some(v);
                 }
+                let mut gpu = gpu.or(from_windows);
                 if let Some(g) = gpu.as_mut() {
                     g.slowdown = worker.slowdowns.add(g.slowdown);
                 }
@@ -449,14 +451,18 @@ const NOT_GAMES: &[&str] = &[
     "collector", "frametest",
 ];
 
+/// Kasumi goes by what its file says it is: people run it as "Kasumi (1).exe" or "Kasumi 0.2.exe" too.
+fn never_a_game(pid: u32) -> bool {
+    let name = process_name(pid).unwrap_or_default().to_lowercase();
+    NOT_GAMES.contains(&strip_exe(&name)) || crate::process::process_path(pid).is_some_and(|p| crate::status::is_kasumi(&p))
+}
+
 /// Whether a process looks like a game: it sends Reflex markers, or it presents at least 30 fps
 /// through a direct flip mode (desktop apps are almost always composed by DWM), and it is not a
 /// known non-game.
 fn is_game(pid: u32, stats: Option<&Stats>) -> bool {
     let Some(st) = stats else { return false };
-    let name = process_name(pid).unwrap_or_default().to_lowercase();
-    let name = strip_exe(&name);
-    if NOT_GAMES.contains(&name) {
+    if never_a_game(pid) {
         return false;
     }
     let direct_flip = st
@@ -475,9 +481,7 @@ fn is_unfocused_game(pid: u32, stats: Option<&Stats>) -> bool {
     if !stats.is_some_and(|s| s.presented_fps >= 30) {
         return false;
     }
-    let name = process_name(pid).unwrap_or_default().to_lowercase();
-    let name = strip_exe(&name);
-    !NOT_GAMES.contains(&name) && crate::process::covers_monitor(pid)
+    !never_a_game(pid) && crate::process::covers_monitor(pid)
 }
 
 fn waiting() -> String {

@@ -55,7 +55,10 @@ impl Live {
 
     /// The last saved state, or an empty one.
     pub fn load() -> Live {
-        std::fs::read_to_string(Self::path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+        let mut live: Live = std::fs::read_to_string(Self::path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        // Kasumi 0.3 could take its own window for a game when its file had another name.
+        live.recent.retain(|g| g.name != KASUMI);
+        live
     }
 
     /// Writes it whole, through a temporary file, so a reader never sees half of it.
@@ -84,6 +87,14 @@ impl Live {
         self.recent.insert(0, game);
         self.recent.truncate(RECENT_MAX);
     }
+}
+
+/// The product name in Kasumi's own file.
+const KASUMI: &str = "Kasumi";
+
+/// Whether a program's file is a copy of Kasumi, whatever it is called.
+pub fn is_kasumi(path: &str) -> bool {
+    display_name(path, "") == KASUMI
 }
 
 /// What a game is called for people: the product name in its file's version information
