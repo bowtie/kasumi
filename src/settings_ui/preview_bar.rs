@@ -11,20 +11,24 @@ fn stat_chip(cfg: &Config, group: BarGroup) -> Div {
     // In the sample the CPU limits the frame rate.
     let lit = group == BarGroup::Cpu && cfg.marks_limit();
     let text = |t: &'static str, size: f32, weight: FontWeight, c: u32| div().flex_none().whitespace_nowrap().text_size(sp(size)).font_weight(weight).text_color(rgb(c)).child(t);
+    // Text comes out up to a pixel wider here than its letters add up to: the chip keeps its width, and the value stays in
+    // the middle of what the name leaves.
     let value = h_flex()
+        .flex_1()
+        .min_w(px(0.0))
+        .justify_center()
         .items_baseline()
-        .px(sp(CHIP_PAD))
         .child(text(value, NUM_PX, FontWeight::SEMIBOLD, bright()))
         .when(!unit_text.is_empty(), |d| d.child(text(unit_text, TINY_PX, FontWeight::MEDIUM, unit()).ml(sp(UNIT_GAP))));
     h_flex()
         .relative()
-        .flex_none()
+        .w_full()
         .h(sp(CHIP.0))
         .items_center()
         .rounded(sp(CHIP.1))
-        .overflow_hidden()
         .bg(rgb(color).opacity(if lit { CHIP_FILL.2 } else { CHIP_FILL.1 }))
-        .child(h_flex().h_full().flex_none().items_center().px(sp(CHIP_PAD)).bg(rgb(color).opacity(CHIP_FILL.0)).child(text(name, TAG_PX, FontWeight::SEMIBOLD, on_chip())))
+        // Its corners are its own: the chip doesn't cut them.
+        .child(h_flex().h_full().flex_none().items_center().px(sp(CHIP_PAD)).rounded_l(sp(CHIP.1)).when(matches!(group, BarGroup::Api), |d| d.w_full().justify_center().rounded_r(sp(CHIP.1))).bg(rgb(color).opacity(CHIP_FILL.0)).child(text(name, TAG_PX, FontWeight::SEMIBOLD, on_chip())))
         .when(!matches!(group, BarGroup::Api), |d| d.child(value))
         .when(lit, |d| d.child(div().absolute().left_0().top_0().size_full().rounded(sp(CHIP.1)).border_1().border_color(rgb(color))))
 }
@@ -46,25 +50,25 @@ pub(super) fn bar_places(cfg: &Config) -> Vec<(BarGroup, f32)> {
 /// to new places.
 pub(super) fn preview_bar(cfg: &Config, slides: &Slides<BarGroup>) -> Div {
     let (groups, sizes) = (cfg.bar_groups(), sizes(cfg.bar_notch));
+    let wide = width(&groups, cfg.bar_notch, cfg);
     let shell = div()
         .relative()
+        .w(sp(wide))
         .h(sp(sizes.height))
         .shadow_lg()
         .font_family("Maple Mono NF")
         .bg(rgb(th().panel).opacity(cfg.opacity.clamp(OPACITY_RANGE.0, OPACITY_RANGE.1)));
     let shell = round_free_corners(shell, cfg.attached(), sp(sizes.radius));
-    let mut row = h_flex().relative().top(sp(lift(cfg.notch_edge()))).h_full().px(sp(sizes.pad)).items_center();
+    let top = lift(cfg.notch_edge()) + (sizes.height - CHIP.0) / 2.0;
     let lead = slides.lead();
     let span = |g: BarGroup| slides.at(g).map(|x| (x, group_width(g, cfg)));
-    for (i, &group) in groups.iter().enumerate() {
-        if i > 0 {
-            row = row.child(div().flex_none().w(sp(gap(groups[i - 1], group))));
-        }
+    // Each at its own place: side by side, what rounding each to whole pixels takes or adds would build up.
+    let chips = bar_places(cfg).into_iter().map(|(group, x)| {
         let seen = lead.filter(|l| *l != group).and_then(span).zip(span(group)).map_or(1.0, |(l, own)| beneath(l, own));
-        // Exactly as wide as the stage takes it to be.
-        row = row.child(h_flex().flex_none().relative().left(sp(slides.offset(group))).opacity(seen).w(sp(group_width(group, cfg))).child(stat_chip(cfg, group)));
-    }
-    shell.child(row)
+        let chip = div().absolute().left(sp(sizes.pad + x + slides.offset(group))).top(sp(top)).w(sp(group_width(group, cfg)));
+        chip.opacity(seen).child(stat_chip(cfg, group))
+    });
+    shell.children(chips)
 }
 
 /// Rounds the corners of `shape` that are away from the screen's edges it is `attached` to (see `Config::attached`).

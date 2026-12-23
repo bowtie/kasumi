@@ -598,6 +598,7 @@ pub unsafe fn note_live(rec: &Record, game_win: Option<HWND>, live: &mut kasumi:
             Some(LiveGame {
                 name,
                 exe,
+                pid,
                 path,
                 api: rec.s("api").unwrap_or("").into(),
                 mode: rec.s("mode").unwrap_or("").into(),

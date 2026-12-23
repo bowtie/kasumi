@@ -1,11 +1,13 @@
 //! Kasumi's settings window, drawn with GPUI. It runs in its own process, started by `Kasumi.exe`
 //! with `--settings` (or directly with `Kasumi.exe --settings`).
 //!
-//! Layout: a stage on the left shows the overlay panel with sample data where it will sit on the
-//! game's monitor; the inspector on the right holds the settings. Changes are written to the shared
-//! config file as soon as they are made, and the running overlay applies them live.
+//! The window holds the settings. Beside it, in a window of its own that moves with it (see `dock`), a preview shows the
+//! overlay with sample data where it will sit on the game's monitor. Changes are written to the shared config file as soon
+//! as they are made, and the running overlay applies them live.
 
+mod backdrop;
 mod controls;
+mod dock;
 mod games;
 mod pages;
 mod preview;
@@ -35,12 +37,13 @@ use crate::config::{
     PANEL_WIDTH, PanelStyle,
 };
 use crate::slides::Slides;
+use backdrop::Behind;
 use controls::*;
+use dock::*;
 use pages::*;
 use preview::*;
 use preview_bar::*;
 use stage::*;
-use themes::*;
 use updates::*;
 use window::*;
 pub use window::{RECORDING_EVENT, SHOW_EVENT, TAB_EVENT};
@@ -54,41 +57,20 @@ const OPACITY_RANGE: (f32, f32) = (crate::config::TRANSPARENT, 1.0);
 const PREVIEW_W: f32 = PANEL_WIDTH;
 const TITLEBAR_H: f32 = 38.0;
 
-/// Width of the settings column (tabs on top, the open page below).
+/// The settings window's width.
 const INSPECTOR_W: f32 = 340.0;
 
-/// Gap between the mock game screen and the stage edges.
-const STAGE_MARGIN: f32 = 12.0;
-
-/// The preview's top bar, level with the tabs beside it: it holds the overlay switch.
-const STAGE_BAR_H: f32 = 50.0;
-
-/// The theme picker's margin from the window's edges and its own padding.
-const MODAL_MARGIN: f32 = 16.0;
-
-const MODAL_PAD: f32 = 14.0;
-
-/// The picker's header row (icon, title, close button) and the gap under it.
-const MODAL_HEAD_H: f32 = 28.0;
-
-const MODAL_HEAD_GAP: f32 = 12.0;
-
-/// How long a picker takes to fade out when it closes.
+/// How long the game picker takes to close.
 const MODAL_OUT: Duration = Duration::from_millis(160);
 
 /// Corner radius of the cards and rows in the column.
 const RADIUS: f32 = 8.0;
 
-/// The full layout's width (it is fixed: the window can't be resized) and its first height.
-const WINDOW_SIZE: (f32, f32) = (1280.0, 780.0);
+/// The window's first height.
+const WINDOW_H: f32 = TITLEBAR_H + 107.0 + GENERAL_H + 32.0;
 
-/// The full layout is at least as tall as it takes to show the preview's 16:9 screen at its width.
-const FULL_MIN_H: f32 = TITLEBAR_H + 1.0 + STAGE_BAR_H + STAGE_MARGIN + (WINDOW_SIZE.0 - COMPACT_W - 2.0 * STAGE_MARGIN) * SCREEN.1 / SCREEN.0;
-
-const WINDOW_MIN_SIZE: (f32, f32) = (COMPACT_W, TITLEBAR_H + 120.0);
-
-/// Window width without the preview stage.
-const COMPACT_W: f32 = INSPECTOR_W + 1.0;
+/// How tall the Settings tab's content is, the taller of the two (a test holds it to that).
+const GENERAL_H: f32 = 633.0;
 
 /// The settings column's pages, picked with the tabs on top.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,20 +79,23 @@ enum Page {
     Widgets,
     /// Opacity, hotkeys and app behaviour.
     General,
+    /// The colour themes, opened from General: it has no tab of its own.
+    Themes,
 }
 
 impl Page {
-    const ALL: [Page; 2] = [Page::Widgets, Page::General];
+    /// Those with a tab.
+    const TABS: [Page; 2] = [Page::Widgets, Page::General];
 
-    /// Where its tab is, from the left.
-    fn index(self) -> f32 {
-        Page::ALL.iter().position(|q| *q == self).unwrap_or(0) as f32
+    /// The tab that is lit while it shows.
+    fn of_tab(self) -> Page {
+        if self == Page::Themes { Page::General } else { self }
     }
 
     fn tab(self) -> &'static str {
         match self {
             Page::Widgets => "Widgets",
-            Page::General => "Settings",
+            Page::General | Page::Themes => "Settings",
         }
     }
 
@@ -118,7 +103,7 @@ impl Page {
     fn icon(self) -> &'static str {
         match self {
             Page::Widgets => "dashboard",
-            Page::General => "tune",
+            Page::General | Page::Themes => "tune",
         }
     }
 }
@@ -240,18 +225,13 @@ struct Settings {
     error: Option<String>,
     /// The hotkey being recorded: the next key combination pressed becomes its key.
     recording: Option<HotkeyAction>,
-    /// Whether the theme picker is open.
-    theme_open: bool,
-    /// How many times the theme list has opened or closed (0: never, so it doesn't slide).
-    theme_anim: usize,
-    /// The pickers are fading out: still drawn (and open) until the exit animation ends.
-    theme_closing: bool,
+    /// The game picker is folding up: still drawn (and open) until it has.
     game_closing: bool,
     /// What the overlay follows now and lately (see `crate::status`), read twice a second.
     live: crate::status::Live,
     /// Programs' icons by executable path, loaded once each; None when there is none.
     exe_icons: std::collections::HashMap<String, Option<std::sync::Arc<gpui::Image>>>,
-    /// The game picker, over the window like the theme picker.
+    /// Whether the game picker is open, under the game's card.
     game_open: bool,
     /// Executables of the processes running now, refreshed while the game picker is open.
     running_exes: Vec<String>,
@@ -269,37 +249,47 @@ struct Settings {
     /// Each switch's last state and when it changed: a switch animates only for a moment after it
     /// flips, not when the window or a page first draws it.
     switch_seen: std::cell::RefCell<std::collections::HashMap<(&'static str, usize), (bool, std::time::Instant)>>,
-    /// Scroll position of the theme list, kept so the arrow keys can bring the chosen row into view.
-    theme_scroll: gpui::ScrollHandle,
     /// Scroll position of the open page.
     page_scroll: gpui::ScrollHandle,
     focus: FocusHandle,
-    /// Stage width while the preview shows, kept so it slides back in at the same size.
-    stage_w: f32,
-    /// True while the window slides between compact and full.
+    /// The side the preview is on, or would come out on.
+    side: Side,
+    /// True while the preview comes out or vanishes.
     sliding: bool,
+    /// Its corner being dragged.
+    pull: Option<Pull>,
+    /// Where the preview was last drawn in its window.
+    stage_at: (f32, f32),
+    /// Whether the preview's window is hooked to this one yet (see `hook_preview`).
+    hooked: bool,
     /// Whether the window's size rules are hooked in yet (see `install_size_rules`).
     size_rules: bool,
     /// Where the page area starts down the window, and the height of what is in it, as last laid
-    /// out: compact, the window takes the height its page needs. The page's top doesn't move with
+    /// out: the window takes the height its tallest page needs. The page's top doesn't move with
     /// the window's height, so the height aimed for doesn't chase the window's own resizes.
     page_top: std::rc::Rc<std::cell::Cell<f32>>,
     page_content_h: std::rc::Rc<std::cell::Cell<f32>>,
     /// Each page's content height when last shown.
-    page_heights: [f32; 2],
+    page_heights: [f32; 3],
     /// The page the measured content height belongs to: the height read at a render was laid out in
     /// the one before, so it counts for the page shown then.
     measured_page: usize,
-    /// The compact height last asked of the window, so it is asked once.
+    /// The height last asked of the window, so it is asked once.
     fit_h: f32,
     _slide: Option<gpui::Task<()>>,
     /// The window easing to a new height.
     _fit: Option<gpui::Task<()>>,
-    /// Tiles to a row in the theme picker, as last drawn: 2 compact, 4 with the preview.
-    theme_cols: usize,
     _subs: Vec<Subscription>,
     _poll: gpui::Task<()>,
     _update_check: gpui::Task<()>,
+    _follow_wallpaper: gpui::Task<()>,
+    _follow_game: gpui::Task<()>,
+    /// The desktop's wallpaper, on the preview's screen; None leaves that plain and dark.
+    wallpaper: Option<std::sync::Arc<gpui::Image>>,
+    /// A picture of the followed game, there instead, and its process.
+    game_picture: Option<(u32, std::sync::Arc<gpui::Image>)>,
+    /// The one that shows, and the one it fades in over.
+    behind: Behind,
     /// A newer release than this build, once the check found one.
     update: Option<crate::update::Release>,
     /// The notice about it is showing; closing it leaves the title bar icon.
@@ -375,13 +365,19 @@ impl Settings {
         });
         Settings {
             cfg,
+            _follow_wallpaper: Self::follow_wallpaper(cx),
+            _follow_game: Self::follow_game(cx),
+            wallpaper: None,
+            game_picture: None,
+            behind: Behind::default(),
             path: Config::path(),
             selected: Part::Panel,
             open: Some(Part::Panel),
             card_anim: [0; 3],
             body_h: Default::default(),
             switch_moved: [false; 4],
-            page: Page::Widgets,
+            // KASUMI_OPEN=themes or games opens that picker at launch (development builds only).
+            page: if cfg!(debug_assertions) && std::env::var("KASUMI_OPEN").is_ok_and(|v| v == "themes") { Page::Themes } else { Page::Widgets },
             drag: None,
             glides: [None; 3],
             landing_glide: None,
@@ -395,10 +391,6 @@ impl Settings {
             screen: ScreenRect::default(),
             error: None,
             recording: None,
-            // KASUMI_OPEN=themes or games opens that picker at launch (development builds only).
-            theme_open: cfg!(debug_assertions) && std::env::var("KASUMI_OPEN").is_ok_and(|v| v == "themes"),
-            theme_anim: 0,
-            theme_closing: false,
             game_closing: false,
             live: crate::status::Live::load(),
             exe_icons: Default::default(),
@@ -411,20 +403,22 @@ impl Settings {
             switch_seen: Default::default(),
             page_changed: std::time::Instant::now(),
             page_turn: 0,
-            theme_scroll: gpui::ScrollHandle::new(),
             page_scroll: gpui::ScrollHandle::new(),
             focus: cx.focus_handle(),
-            stage_w: WINDOW_SIZE.0 - INSPECTOR_W - 1.0,
+            side: Side::Right,
             sliding: false,
+            pull: None,
+            stage_at: (0.0, 0.0),
+            hooked: false,
             size_rules: false,
             page_top: Default::default(),
             page_content_h: Default::default(),
-            page_heights: [0.0; 2],
+            // The window opens as tall as its tallest tab needs, rather than growing the first time that is looked at.
+            page_heights: [0.0, GENERAL_H, 0.0],
             measured_page: 0,
             fit_h: 0.0,
             _slide: None,
             _fit: None,
-            theme_cols: 2,
             _subs: Vec::new(),
             _poll: poll,
             _update_check: update_check,
@@ -465,28 +459,27 @@ impl Settings {
         self.error = self.cfg.save_to(&self.path).err().map(|e| format!("Couldn't save settings: {e}"));
     }
 
-    fn reset(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        let compact = self.cfg.compact;
-        self.cfg = Config::default();
-        self.cfg.compact = compact;
+    fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cfg = Config { compact: self.cfg.compact, ..Config::default() };
         crate::theme::set("");
         style_scrollbar(cx);
         self.save();
+        self.settle_preview(window, cx);
         cx.notify();
     }
 
-    /// Takes a key press: the open theme picker's keys, or while a hotkey is being recorded, Esc
+    /// Takes a key press: the theme page's keys, or while a hotkey is being recorded, Esc
     /// cancels, Backspace or Delete clears the key, a combination that can be a hotkey becomes it.
-    fn record_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+    fn record_key(&mut self, ev: &KeyDownEvent, window: &Window, cx: &mut Context<Self>) {
         if self.game_open && ev.keystroke.key == "escape" {
             self.close_games(cx);
             cx.stop_propagation();
             return;
         }
-        if self.recording.is_none() && self.theme_open {
+        if self.recording.is_none() && self.page == Page::Themes {
             let k = &ev.keystroke;
             let plain = !(k.modifiers.control || k.modifiers.alt || k.modifiers.platform);
-            if plain && self.theme_key(k.key.as_str(), cx) {
+            if plain && self.theme_key(k.key.as_str(), window, cx) {
                 cx.stop_propagation();
                 return;
             }
@@ -518,6 +511,7 @@ impl Settings {
 impl Render for Settings {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         set_recording_hotkey(self.recording.is_some());
+        edge();
         // The update bar follows the download, which runs on another thread.
         if matches!(self.update_state, UpdateState::Installing | UpdateState::Restarting) {
             window.request_animation_frame();
@@ -527,49 +521,26 @@ impl Render for Settings {
             window.request_animation_frame();
         }
         let viewport = window.viewport_size();
-        // Compact: only the settings column, on the left, shows (the window is its width). A maximised window always
-        // shows everything.
         if !self.size_rules {
             self.size_rules = install_size_rules();
         }
-        let compact_view = self.cfg.compact && !self.sliding && !window.is_maximized();
-        // The theme picker's tiles to a row: 2 in the column alone, 4 with the preview beside it.
-        self.theme_cols = if compact_view { 2 } else { 4 };
-        self.fit_to_page(compact_view, viewport, window, cx);
+        self.hook_preview(window, cx);
+        self.fit_to_page(viewport, window, cx);
         self.step_slides();
-        let stage = (!compact_view).then(|| self.stage_column(viewport, cx));
-        if self.shape_turning() || self.flips.moving() || self.bar_slides.moving() || self.row_slides.moving() || self.glides.iter().chain([&self.landing_glide]).flatten().any(Glide::moving) {
+        if self.shape_turning() || self.flips.moving() || self.row_slides.moving() {
             window.request_animation_frame();
         }
-        let inspector = v_flex()
-            // The same in both modes (the 1 px border is part of COMPACT_W), so the column never changes size.
-            .w(px(INSPECTOR_W))
-            .flex_none()
-            .border_r_1()
-            // Compact, the window's own border is the column's edge: the line would double it.
-            .border_color(if compact_view { rgb(th().line_soft).opacity(0.0) } else { rgb(th().line_soft).opacity(1.0) })
-            .h_full()
-            .bg(rgb(th().bg))
-            .child(self.page_view(compact_view, cx));
-
         let content = v_flex()
             .size_full()
-            .bg(rgb(th().bg_deep))
             .text_color(rgb(th().text))
             .text_size(px(13.0))
             .font_family(crate::fonts::INTER_FAMILY)
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(|this: &mut Settings, ev: &KeyDownEvent, _, cx| this.record_key(ev, cx)))
-            .child(title_bar(h_flex().h_full().flex_none().children(self.update_button()).child(self.preview_toggle(compact_view, cx))))
-            .child(h_flex().flex_1().min_h(px(0.0)).w_full().overflow_hidden().child(inspector).children(stage));
-        // The pickers open over everything but the title bar, centred: half the window wide
-        // with the preview, the column's width without it.
-        let modal_max_h = viewport.height.as_f32() - TITLEBAR_H - 2.0 * MODAL_MARGIN;
-        let modal_max_w = (viewport.width.as_f32() / 2.0).max(COMPACT_W - 2.0 * MODAL_MARGIN);
-        let modal = self.theme_open.then(|| self.theme_modal(self.theme_cols, modal_max_w, modal_max_h, cx));
-        let games = self.game_open.then(|| self.game_modal(modal_max_w, modal_max_h, cx));
+            .on_key_down(cx.listener(|this: &mut Settings, ev: &KeyDownEvent, window, cx| this.record_key(ev, window, cx)))
+            .child(title_bar(h_flex().h_full().flex_none().children(self.update_button()).child(self.preview_toggle(cx))))
+            .child(div().flex_1().min_h(px(0.0)).w_full().overflow_hidden().child(self.page_view(cx)));
         let notice = self.update_notice(cx);
-        div().relative().size_full().bg(rgb(th().bg)).child(content).children(modal).children(games).children(notice)
+        div().relative().size_full().bg(rgb(th().bg)).child(content).children(notice)
     }
 }
 
@@ -578,11 +549,6 @@ pub fn run(hidden: bool) {
     if hidden {
         hold_window();
     }
-    // Draw straight to the window rather than through a composition swap chain: that one stretches
-    // its last frame to a new window size until the next is drawn, which made the compact slide
-    // jitter; this one leaves it where it was (see `set_compact`). Set before any other thread starts.
-    // SAFETY: no other thread exists yet to read the environment.
-    unsafe { std::env::set_var("GPUI_DISABLE_DIRECT_COMPOSITION", "1") };
     // `Kasumi.exe --quit` closes the settings window too.
     if let Some(quit) = crate::quit::QuitSignal::listen() {
         std::thread::spawn(move || {
@@ -608,18 +574,18 @@ pub fn run(hidden: bool) {
             }
             crate::collector::startup_log("settings", "fonts added");
             Theme::change(ThemeMode::Dark, None, cx);
-            // Where the full layout would sit, centred; left compact, just its left part, the
-            // settings column, so widening grows to the right into that place.
-            let mut bounds = Bounds::centered(None, size(px(WINDOW_SIZE.0), px(WINDOW_SIZE.1)), cx);
-            if Config::load().compact {
-                bounds.size.width = px(COMPACT_W);
-            }
+            // Where it and the preview beside it are in the middle of the screen together.
+            let mut bounds = Bounds::centered(None, size(px(INSPECTOR_W + 720.0), px(WINDOW_H)), cx);
+            bounds.size.width = px(INSPECTOR_W);
+            let view = cx.new(Settings::new);
+            crate::collector::startup_log("settings", "view built");
+            let settings = view.clone();
             cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     // Shown once it has its height (see `Settings::revealed`).
                     show: false,
-                    window_min_size: Some(size(px(WINDOW_MIN_SIZE.0), px(WINDOW_MIN_SIZE.1))),
+                    window_min_size: Some(size(px(INSPECTOR_W), px(TITLEBAR_H + 120.0))),
                     // The title stays for the taskbar and Alt+Tab; the bar itself is drawn by title_bar().
                     titlebar: Some(TitlebarOptions {
                         title: Some("Kasumi".into()),
@@ -630,10 +596,12 @@ pub fn run(hidden: bool) {
                 },
                 |window, cx| {
                     // Closing quits the overlay too when the config says so.
-                    window.on_window_should_close(cx, |_, _| {
+                    window.on_window_should_close(cx, |_, cx| {
                         if Config::load().quits_on_close() {
                             save_window_position();
                             crate::quit::ask_all();
+                            // The preview's window would keep it running.
+                            cx.quit();
                             return true;
                         }
                         // Kept running, hidden: opening it again from the tray is then instant.
@@ -641,8 +609,6 @@ pub fn run(hidden: bool) {
                         false
                     });
                     crate::collector::startup_log("settings", "window opening");
-                    let view = cx.new(Settings::new);
-                    crate::collector::startup_log("settings", "view built");
                     let tab = view.downgrade();
                     cx.spawn(async move |cx| {
                         while cx.background_executor().spawn(async { wait_for_tab() }).await {
@@ -691,6 +657,7 @@ pub fn run(hidden: bool) {
                 },
             )
             .detach_and_log_err(cx);
+            open_preview(settings, cx);
             if !window_held() {
                 cx.activate(true);
             }
@@ -701,6 +668,7 @@ pub fn run(hidden: bool) {
 #[cfg(all(test, debug_assertions))]
 mod tests {
     use super::*;
+    use super::dock::tests::preview_window;
     use gpui::{ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point, size};
 
     /// The tests share one environment variable (the config path), so they run one at a time.
@@ -716,13 +684,13 @@ mod tests {
         });
     }
 
+    const SIZE: (f32, f32) = (INSPECTOR_W, WINDOW_H);
+
     /// Opens the real settings view at `size_px`, with a fresh default config.
     fn open_settings(
         cx: &mut TestAppContext,
         size_px: (f32, f32),
-        compact: bool,
         page: Page,
-        theme_open: bool,
     ) -> (gpui::Entity<Settings>, &mut VisualTestContext) {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -733,10 +701,8 @@ mod tests {
         let view = cx.update(|cx| cx.new(Settings::new));
         view.update(cx, |s: &mut Settings, cx| {
             s.cfg = Config::default();
-            s.cfg.compact = compact;
             s.cfg.theme = String::new();
             s.page = page;
-            s.theme_open = theme_open;
             s.recording = None;
             cx.notify();
         });
@@ -766,7 +732,7 @@ mod tests {
         // A made-up release, so the check does not reach for the network.
         // SAFETY: the test holds `serial()`.
         unsafe { std::env::set_var("KASUMI_FAKE_UPDATE", "9.9.9") };
-        let (settings, cx) = open_settings(cx, (1280.0, 780.0), false, Page::General, false);
+        let (settings, cx) = open_settings(cx, SIZE, Page::General);
         let button = cx.debug_bounds("update-action").expect("the update button");
         // The pointer arrives first, which starts the hover fade and redraws the button.
         cx.simulate_mouse_move(button.center(), None, gpui::Modifiers::none());
@@ -779,33 +745,73 @@ mod tests {
         assert_eq!(state, UpdateState::Checking, "clicking Check now did not start a check");
         unsafe { std::env::remove_var("KASUMI_FAKE_UPDATE") };
     }
+
     #[gpui::test]
-    fn theme_picker_shows_every_theme_with_the_preview(cx: &mut TestAppContext) {
+    fn the_theme_page_is_as_tall_as_the_tabs_and_goes_back(cx: &mut TestAppContext) {
         let _one_at_a_time = serial();
-        let (_settings, cx) = open_settings(cx, (1280.0, 780.0), false, Page::General, true);
-        let modal = cx.debug_bounds("theme-modal").expect("the theme picker");
-        assert!(modal.bottom() <= px(780.0), "the picker runs past the window: {modal:?}");
+        let (settings, cx) = open_settings(cx, SIZE, Page::General);
+        let at = cx.debug_bounds("theme-button").expect("the theme row");
+        click(cx, at);
+        std::thread::sleep(Duration::from_millis(400));
+        draw(cx);
+        assert_eq!(settings.read_with(cx, |s, _| (s.page, s.page_content_h.get())), (Page::Themes, GENERAL_H));
+        let page = cx.debug_bounds("theme-page").expect("the themes");
         let n = crate::theme::list().len();
-        assert_eq!(n % 4, 0, "the last row of four is not full");
-        let last = cx.debug_bounds(Box::leak(format!("theme-row-{}", n - 1).into_boxed_str())).expect("the last theme");
-        assert!(last.bottom() <= modal.bottom(), "the last theme is cut off: {last:?} in {modal:?}");
-        // Four to a row.
-        let (a, b) = (cx.debug_bounds("theme-row-0").unwrap(), cx.debug_bounds("theme-row-4").unwrap());
-        assert!(b.top() > a.top() && cx.debug_bounds("theme-row-3").unwrap().top() == a.top(), "not four to a row");
+        let last = tile(cx, &format!("theme-row-{}", n - 1));
+        assert!(last.bottom() <= page.bottom() - px(11.0) && page.bottom() <= px(WINDOW_H), "the last theme is cut off: {last:?} in {page:?}");
+        let [a, b, c] = [0, 1, 2].map(|i| tile(cx, &format!("theme-row-{i}")));
+        assert!(a.top() == b.top() && c.top() > a.top(), "not two to a row");
+        // Picking one leaves it open; the way back and Esc don't.
+        click(cx, b);
+        assert_eq!(settings.read_with(cx, |s, _| (s.page, s.cfg.theme.clone())), (Page::Themes, crate::theme::list()[1].0.to_string()));
+        cx.simulate_keystrokes("escape");
+        assert_eq!(settings.read_with(cx, |s, _| s.page), Page::General);
+        settings.update(cx, |s, cx| {
+            s.set_page(Page::Themes);
+            cx.notify();
+        });
+        draw(cx);
+        // Once it has slid in.
+        cx.executor().advance_clock(Duration::from_millis(400));
+        std::thread::sleep(Duration::from_millis(400));
+        draw(cx);
+        let back = cx.debug_bounds("theme-back").expect("the way back");
+        click(cx, back);
+        assert_eq!(settings.read_with(cx, |s, _| s.page), Page::General);
+        crate::theme::set("");
     }
 
     #[gpui::test]
-    fn theme_picker_scrolls_when_the_window_is_short(cx: &mut TestAppContext) {
+    fn the_theme_page_scrolls_when_the_window_is_short(cx: &mut TestAppContext) {
         let _one_at_a_time = serial();
-        let (settings, cx) = open_settings(cx, (341.0, 420.0), true, Page::General, true);
-        let modal = cx.debug_bounds("theme-modal").expect("the theme picker");
-        assert!(modal.bottom() <= px(420.0), "the picker runs past the window: {modal:?}");
-        let first = cx.debug_bounds("theme-row-0").expect("the first theme");
+        let (settings, cx) = open_settings(cx, (INSPECTOR_W, 420.0), Page::Themes);
+        let first = tile(cx, "theme-row-0");
         scroll_at(cx, first.center(), -40.0);
-        let first_after = cx.debug_bounds("theme-row-0").expect("the first theme");
-        assert!(first_after.top() < first.top(), "the theme grid did not scroll");
-        let offset = cx.read(|cx| settings.read(cx).theme_scroll.offset());
-        assert!(offset.y < px(0.0), "the theme grid scroll position did not change: {offset:?}");
+        assert!(tile(cx, "theme-row-0").top() < first.top(), "the themes did not scroll");
+        // The arrow keys keep the picked one in sight.
+        cx.update(|window, cx| settings.update(cx, |s, cx| window.focus(&s.focus, cx)));
+        for _ in 0..8 {
+            cx.simulate_keystrokes("down");
+            draw(cx);
+        }
+        let at = tile(cx, "theme-row-16");
+        assert!(at.top() >= px(0.0) && at.bottom() <= px(420.0), "{at:?}");
+        crate::theme::set("");
+    }
+
+    #[gpui::test]
+    fn the_game_picker_opens_under_the_card_and_closes_on_a_click_elsewhere(cx: &mut TestAppContext) {
+        let _one_at_a_time = serial();
+        let (settings, cx) = open_settings(cx, SIZE, Page::Widgets);
+        let (card, tall) = (cx.debug_bounds("game-button").expect("the game's card"), settings.read_with(cx, |s, _| s.page_content_h.get()));
+        click(cx, card);
+        let picker = cx.debug_bounds("game-picker").expect("the picker");
+        assert!(picker.origin == card.origin && picker.size.width == card.size.width && picker.bottom() > card.bottom(), "{picker:?} at {card:?}");
+        assert_eq!(settings.read_with(cx, |s, _| s.page_content_h.get()), tall, "it lies over the cards");
+        cx.simulate_click(point(card.center().x, px(WINDOW_H - 4.0)), gpui::Modifiers::none());
+        cx.executor().advance_clock(Duration::from_millis(200));
+        draw(cx);
+        assert!(!settings.read_with(cx, |s, _| s.game_open), "a click elsewhere left it open");
     }
 
     /// The bounds of a style's tile in the open picker.
@@ -823,7 +829,8 @@ mod tests {
     #[gpui::test]
     fn the_shapes_can_be_picked_and_the_preview_is_as_big_as_the_stage_takes_it_to_be(cx: &mut TestAppContext) {
         let _one_at_a_time = serial();
-        let (settings, cx) = open_settings(cx, (1280.0, 900.0), false, Page::Widgets, false);
+        let (settings, cx) = open_settings(cx, SIZE, Page::Widgets);
+        let mut beside = preview_window(&settings, 900.0, cx);
         let tiles = |cx: &mut VisualTestContext| ["shape-card", "shape-bar"].map(|name| tile(cx, name));
         let first = tiles(cx);
         assert!(first[0].right() <= first[1].left() && first[0].top() == first[1].top(), "{first:?}");
@@ -832,10 +839,11 @@ mod tests {
             // The change runs by the real clock.
             std::thread::sleep(Duration::from_millis(340));
             draw(cx);
+            draw(&mut beside);
             let (cfg, k) = settings.read_with(cx, |s, _| (s.cfg.clone(), s.screen.k));
             assert_eq!(cfg.style, style);
             assert_eq!(tiles(cx), first, "the tiles stay put");
-            let shown = cx.debug_bounds("preview-panel").expect("the preview").size;
+            let shown = beside.debug_bounds("preview-panel").expect("the preview").size;
             let (w, h) = cfg.panel_size();
             assert!((shown.height.as_f32() - h * k).abs() < 1.5 && (shown.width.as_f32() - w * k).abs() < 1.5, "{style:?}: {shown:?}, {w} x {h} at {k}");
         }
@@ -844,7 +852,7 @@ mod tests {
     #[gpui::test]
     fn a_dragged_row_moves_in_the_list_and_the_others_make_way(cx: &mut TestAppContext) {
         let _serial = serial();
-        let (settings, cx) = open_settings(cx, WINDOW_SIZE, false, Page::Widgets, false);
+        let (settings, cx) = open_settings(cx, SIZE, Page::Widgets);
         settings.update(cx, |s: &mut Settings, cx| {
             s.cfg.style = PanelStyle::Bar;
             cx.notify();
@@ -886,10 +894,9 @@ mod tests {
     /// screen) and drops it there.
     fn drag_panel(settings: &gpui::Entity<Settings>, cx: &mut VisualTestContext, hold: f32, to: (f32, f32)) -> Config {
         let (from, to) = settings.read_with(cx, |s, _| {
-            let (sc, (w, h)) = (s.screen, s.cfg.panel_size());
+            let (sc, (ox, oy), (w, h)) = (s.screen, s.stage_at, s.cfg.panel_size());
             let (x, y) = sc.origin(Part::Panel, &s.cfg);
-            // The stage is beside the settings column.
-            let at = |x: f32, y: f32| point(px(COMPACT_W + sc.left + x * sc.k), px(sc.top + y * sc.k));
+            let at = |x: f32, y: f32| point(px(ox + sc.left + x * sc.k), px(oy + sc.top + y * sc.k));
             (at(x + hold * w, y + h / 2.0), at(to.0, to.1))
         });
         cx.simulate_mouse_down(from, MouseButton::Left, gpui::Modifiers::none());
@@ -907,7 +914,10 @@ mod tests {
     #[gpui::test]
     fn a_bar_dragged_to_an_edge_becomes_a_notch_and_comes_off_again(cx: &mut TestAppContext) {
         let _one_at_a_time = serial();
-        let (settings, cx) = open_settings(cx, (1280.0, 900.0), false, Page::Widgets, false);
+        let (settings, cx) = open_settings(cx, SIZE, Page::Widgets);
+        let mut beside = preview_window(&settings, 900.0, cx);
+        let cx = &mut beside;
+        draw(cx);
         settings.update(cx, |s, cx| {
             (s.cfg.style, s.cfg.bar_y) = (PanelStyle::Bar, 0.5);
             cx.notify();
@@ -922,8 +932,8 @@ mod tests {
         let corner = drag_panel(&settings, cx, 0.9, (1590.0, 890.0));
         assert_eq!((corner.notched(), corner.panel_spot()), (true, (1.0, 1.0)));
         let shown = cx.debug_bounds("preview-panel").expect("the preview");
-        let sc = settings.read_with(cx, |s, _| s.screen);
-        assert!((shown.right().as_f32() - (COMPACT_W + sc.left + sc.w * sc.k)).abs() < 1.5 && (shown.bottom().as_f32() - (sc.top + sc.h * sc.k)).abs() < 1.5, "{shown:?} is not in the corner");
+        let (sc, (ox, oy)) = settings.read_with(cx, |s, _| (s.screen, s.stage_at));
+        assert!((shown.right().as_f32() - (ox + sc.left + sc.w * sc.k)).abs() < 1.5 && (shown.bottom().as_f32() - (oy + sc.top + sc.h * sc.k)).abs() < 1.5, "{shown:?} is not in the corner");
         let off = drag_panel(&settings, cx, 0.5, (800.0, 450.0));
         assert_eq!((off.notched(), off.panel_spot()), (false, (0.5, 0.5)));
         assert_eq!((off.notch_x, off.notch_bottom), (1.0, true), "the Notch keeps its own spot");
@@ -932,7 +942,10 @@ mod tests {
     #[gpui::test]
     fn widgets_swap_places_or_make_room_when_one_is_dropped_on_them(cx: &mut TestAppContext) {
         let _one_at_a_time = serial();
-        let (settings, cx) = open_settings(cx, (1280.0, 900.0), false, Page::Widgets, false);
+        let (settings, cx) = open_settings(cx, SIZE, Page::Widgets);
+        let mut beside = preview_window(&settings, 900.0, cx);
+        let cx = &mut beside;
+        draw(cx);
         settings.update(cx, |s, cx| {
             (s.cfg.pacing.shown, s.cfg.latency.shown) = (true, true);
             cx.notify();
@@ -963,7 +976,7 @@ mod tests {
     #[gpui::test]
     fn the_list_of_figures_stays_put_as_the_shape_changes(cx: &mut TestAppContext) {
         let _one_at_a_time = serial();
-        let (settings, cx) = open_settings(cx, (341.0, 1000.0), true, Page::Widgets, false);
+        let (settings, cx) = open_settings(cx, SIZE, Page::Widgets);
         let mut rows = |style: PanelStyle| {
             let list = settings.update(cx, |s, cx| {
                 s.cfg.style = style;
@@ -989,7 +1002,7 @@ mod tests {
     #[gpui::test]
     fn the_fps_row_picks_which_frame_rate_shows_in_both_shapes(cx: &mut TestAppContext) {
         let _one_at_a_time = serial();
-        let (settings, cx) = open_settings(cx, (341.0, 1000.0), true, Page::Widgets, false);
+        let (settings, cx) = open_settings(cx, SIZE, Page::Widgets);
         for style in PanelStyle::ALL {
             settings.update(cx, |s, cx| {
                 s.cfg.style = style;
@@ -1007,7 +1020,7 @@ mod tests {
     #[gpui::test]
     fn the_window_keeps_its_height_while_the_shape_changes(cx: &mut TestAppContext) {
         let _one_at_a_time = serial();
-        let (settings, cx) = open_settings(cx, (1280.0, 900.0), false, Page::Widgets, false);
+        let (settings, cx) = open_settings(cx, SIZE, Page::Widgets);
         let before = settings.read_with(cx, |s, _| s.page_content_h.get());
         for name in ["shape-bar", "shape-card"] {
             let at = tile(cx, name);
@@ -1023,7 +1036,10 @@ mod tests {
     #[gpui::test]
     fn a_dragged_widget_jumps_onto_a_spot_and_comes_loose_again(cx: &mut TestAppContext) {
         let _one_at_a_time = serial();
-        let (settings, cx) = open_settings(cx, (1280.0, 900.0), false, Page::Widgets, false);
+        let (settings, cx) = open_settings(cx, SIZE, Page::Widgets);
+        let mut beside = preview_window(&settings, 900.0, cx);
+        let cx = &mut beside;
+        draw(cx);
         let (screen, cfg) = settings.read_with(cx, |s, _| (s.screen, s.cfg.clone()));
         let there = Config { pos_x: 1.0, pos_y: 0.0, ..cfg };
         let (x, y) = screen.origin(Part::Panel, &there);
@@ -1047,7 +1063,7 @@ mod tests {
     #[gpui::test]
     fn a_figures_box_changes_what_it_counts_and_shows_only_while_the_figure_does(cx: &mut TestAppContext) {
         let _one_at_a_time = serial();
-        let (settings, cx) = open_settings(cx, (341.0, 800.0), true, Page::Widgets, false);
+        let (settings, cx) = open_settings(cx, SIZE, Page::Widgets);
         settings.update(cx, |s, cx| {
             (s.cfg.style, s.cfg.bar_notch) = (PanelStyle::Bar, false);
             cx.notify();
@@ -1058,7 +1074,27 @@ mod tests {
         let cfg = settings.read_with(cx, |s, _| s.cfg.clone());
         assert!(cfg.bar_vram_system, "the box did not change what VRAM counts");
         assert_eq!(cfg.bar_group_on(BarGroup::Vram), Some(true), "the click went through to the row");
+        // On the way to the Card they fade; there they are gone.
+        let boxes = ["frame-kind", "vram-kind", "ram-kind"];
         settings.update(cx, |s, cx| {
+            s.cfg.style = PanelStyle::Card;
+            s.shape_since = Some(std::time::Instant::now());
+            cx.notify();
+        });
+        draw(cx);
+        for name in boxes {
+            assert!(cx.debug_bounds(name).is_some(), "{name} vanished at once");
+        }
+        settings.update(cx, |s, cx| {
+            s.shape_since = None;
+            cx.notify();
+        });
+        draw(cx);
+        for name in boxes {
+            assert!(cx.debug_bounds(name).is_none(), "the Card still has {name}");
+        }
+        settings.update(cx, |s, cx| {
+            s.cfg.style = PanelStyle::Bar;
             s.cfg.toggle_bar_group(BarGroup::Vram);
             cx.notify();
         });
@@ -1067,9 +1103,9 @@ mod tests {
     }
 
     #[gpui::test]
-    fn compact_title_bar_fits_the_column_without_overlap(cx: &mut TestAppContext) {
+    fn the_title_bar_fits_the_window_without_overlap(cx: &mut TestAppContext) {
         let _one_at_a_time = serial();
-        let (_settings, cx) = open_settings(cx, (341.0, 780.0), true, Page::Widgets, false);
+        let (_settings, cx) = open_settings(cx, SIZE, Page::Widgets);
         let bar = cx.debug_bounds("titlebar").expect("the title bar");
         let drag = cx.debug_bounds("title-drag").expect("the title drag area");
         let logo = cx.debug_bounds("title-logo").expect("the logo");
@@ -1080,7 +1116,7 @@ mod tests {
         assert_eq!(bar.size.height, px(TITLEBAR_H), "the title bar is not the normal height");
         assert_eq!(TITLEBAR_H, 38.0, "the title bar height is not the standard 38 px");
         assert!(bar.left() >= px(0.0) && bar.right() <= px(341.0), "the title bar is not in the 341 px column");
-        // The compact bar keeps the version and full-size buttons; all of it fits the column.
+        // The version and full-size buttons all fit.
         let version = cx.debug_bounds("title-version").expect("the version");
         assert!(version.right() <= drag.right(), "the version spills past the drag area");
         assert!(logo.size.width <= px(20.0) && logo.size.height <= px(20.0), "the logo is bigger than 20 px: {:?}", logo.size);
@@ -1093,8 +1129,60 @@ mod tests {
             assert!(pair[0].right() <= pair[1].left(), "{} overlaps {}: {:?} then {:?}", "title bar piece", "the next piece", pair[0], pair[1]);
         }
         assert!(close.right() <= px(341.0), "the close button spills past the 341 px column");
-        // With the preview closed, the overlay switch sits at the top of the column, under the bar.
+        // The overlay's switch sits right under the bar.
         let power = cx.debug_bounds("overlay-power").expect("the overlay switch");
         assert!(power.top() >= bar.bottom() && power.right() <= px(341.0), "the overlay switch is not in the column: {power:?}");
+    }
+
+    #[gpui::test]
+    fn the_window_opens_as_tall_as_the_settings_tab_needs(cx: &mut TestAppContext) {
+        let _one_at_a_time = serial();
+        let (settings, cx) = open_settings(cx, SIZE, Page::General);
+        draw(cx);
+        assert_eq!(settings.read_with(cx, |s, _| s.page_content_h.get()), GENERAL_H);
+    }
+
+    #[gpui::test]
+    fn both_tabs_are_as_tall(cx: &mut TestAppContext) {
+        let _one_at_a_time = serial();
+        let (settings, cx) = open_settings(cx, SIZE, Page::Widgets);
+        draw(cx);
+        assert_eq!(settings.read_with(cx, |s, _| s.page_content_h.get()), GENERAL_H, "Widgets against Settings");
+    }
+
+    #[gpui::test]
+    fn the_corner_drags_the_preview_to_another_size(cx: &mut TestAppContext) {
+        let _one_at_a_time = serial();
+        let (settings, cx) = open_settings(cx, SIZE, Page::Widgets);
+        let mut beside = preview_window(&settings, 1400.0, cx);
+        let cx = &mut beside;
+        draw(cx);
+        let from = cx.debug_bounds("preview-corner").expect("the corner").center();
+        cx.simulate_mouse_down(from, MouseButton::Left, gpui::Modifiers::none());
+        for (dx, want) in [(100.0, 812.0), (250.0, 962.0), (-600.0, 420.0), (88.0, 800.0)] {
+            cx.simulate_mouse_move(from + point(px(dx), px(-300.0)), MouseButton::Left, gpui::Modifiers::none());
+            draw(cx);
+            assert_eq!(settings.read_with(cx, |s, _| s.cfg.preview_w), want);
+        }
+        cx.simulate_mouse_up(from, MouseButton::Left, gpui::Modifiers::none());
+        assert_eq!(Config::load().preview_w, 800.0);
+        // Let go, it stays as it is.
+        cx.simulate_mouse_move(from, None, gpui::Modifiers::none());
+        assert_eq!(settings.read_with(cx, |s, _| s.cfg.preview_w), 800.0);
+        // Reset brings back the size it comes with, and leaves the preview open or closed.
+        settings.update_in(cx, |s, window, cx| s.reset(window, cx));
+        let cfg = Config::load();
+        assert_eq!((cfg.preview_w, cfg.compact), (Config::default().preview_w, false));
+    }
+
+    #[gpui::test]
+    fn the_switch_at_the_top_switches_the_overlay(cx: &mut TestAppContext) {
+        let _one_at_a_time = serial();
+        let (settings, cx) = open_settings(cx, SIZE, Page::Widgets);
+        for want in [false, true] {
+            let at = cx.debug_bounds("overlay-power").expect("the overlay's switch");
+            click(cx, at);
+            assert_eq!(settings.read_with(cx, |s, _| s.cfg.enabled), want);
+        }
     }
 }

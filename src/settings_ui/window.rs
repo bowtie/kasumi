@@ -48,31 +48,38 @@ pub(super) fn apply_window_icon() {
     }
 }
 
-/// The settings window's handle. It is the active window when the user is using it; otherwise it is
-/// found among this thread's windows by its title.
+/// The settings window's handle, once it is made.
 pub(super) fn settings_hwnd() -> Option<windows::Win32::Foundation::HWND> {
+    use windows::Win32::Foundation::HWND;
+    thread_local! {
+        static FOUND: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+    }
+    if FOUND.get() == 0 {
+        FOUND.set(find("Kasumi").map_or(0, |h| h.0 as isize));
+    }
+    (FOUND.get() != 0).then(|| HWND(FOUND.get() as *mut _))
+}
+
+/// This thread's window with the title `name`.
+pub(super) fn find(name: &'static str) -> Option<windows::Win32::Foundation::HWND> {
     use windows::core::BOOL;
     use windows::Win32::Foundation::{HWND, LPARAM};
     use windows::Win32::System::Threading::GetCurrentThreadId;
-    use windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
     use windows::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, GetWindowTextW};
     unsafe {
-        let active = GetActiveWindow();
-        if !active.0.is_null() {
-            return Some(active);
-        }
         unsafe extern "system" fn each(hwnd: HWND, found: LPARAM) -> BOOL {
-            let mut title = [0u16; 16];
+            let (name, at) = unsafe { &mut *(found.0 as *mut (&str, isize)) };
+            let mut title = [0u16; 32];
             let n = unsafe { GetWindowTextW(hwnd, &mut title) } as usize;
-            if String::from_utf16_lossy(&title[..n]) == "Kasumi" {
-                unsafe { *(found.0 as *mut isize) = hwnd.0 as isize };
+            if String::from_utf16_lossy(&title[..n]) == *name {
+                *at = hwnd.0 as isize;
                 return BOOL(0);
             }
             BOOL(1)
         }
-        let mut found: isize = 0;
-        let _ = EnumThreadWindows(GetCurrentThreadId(), Some(each), LPARAM(&mut found as *mut isize as isize));
-        (found != 0).then_some(HWND(found as *mut _))
+        let mut found = (name, 0isize);
+        let _ = EnumThreadWindows(GetCurrentThreadId(), Some(each), LPARAM(&raw mut found as isize));
+        (found.1 != 0).then_some(HWND(found.1 as *mut _))
     }
 }
 
@@ -130,8 +137,12 @@ pub(super) fn restore_window_position() {
         resizing(|| {
             let _ = SetWindowPos(hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         });
+        PLACED.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }
+
+/// Whether the window has its place from last time. GPUI puts it where it was made as it first shows; it stays put then.
+static PLACED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The name of the event that has a settings window started ahead of time (`--hidden`) show itself.
 pub const SHOW_EVENT: windows::core::PCWSTR = windows::core::w!("Local\\Kasumi.Settings.Show");
@@ -245,30 +256,6 @@ pub(super) fn fit_window(width: i32) {
     }
 }
 
-/// Before the window widens to `width` client pixels: moves it left, once, if its right edge would
-/// end up past the screen's work area. Moving it at every step of the slide would twitch the column.
-pub(super) fn make_room(width: i32) {
-    use windows::Win32::Foundation::RECT;
-    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
-    use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowRect, IsIconic, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos};
-    unsafe {
-        let Some(hwnd) = settings_hwnd() else { return };
-        let (mut win, mut client) = (RECT::default(), RECT::default());
-        if IsIconic(hwnd).as_bool() || GetWindowRect(hwnd, &mut win).is_err() || GetClientRect(hwnd, &mut client).is_err() {
-            return;
-        }
-        let outer = (win.right - win.left) - client.right + width;
-        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-        if !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info).as_bool() {
-            return;
-        }
-        let left = win.left.min(info.rcWork.right - outer).max(info.rcWork.left);
-        if left != win.left {
-            let _ = SetWindowPos(hwnd, None, left, win.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-        }
-    }
-}
-
 /// Set while Kasumi itself resizes the settings window: any other change of its size (a snap, a
 /// maximise, Windows' own resize handling) is refused, since the window's size follows its content.
 pub(super) static RESIZING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -308,7 +295,7 @@ pub(super) unsafe extern "system" fn size_rules(
     use windows::Win32::Foundation::{LRESULT, RECT};
     use windows::Win32::UI::Shell::DefSubclassProc;
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetWindowRect, HTBORDER, HTBOTTOMRIGHT, HTLEFT, IsIconic, SC_MAXIMIZE, SET_WINDOW_POS_FLAGS, SWP_NOSIZE, WINDOWPOS,
+        GetWindowRect, HTBORDER, HTBOTTOMRIGHT, HTLEFT, IsIconic, SC_MAXIMIZE, IsWindowVisible, SET_WINDOW_POS_FLAGS, SWP_NOMOVE, SWP_NOSIZE, WINDOWPOS,
         WM_NCHITTEST, WM_SYSCHAR, WM_SYSCOMMAND, WM_WINDOWPOSCHANGING,
     };
     // Set by Windows while the window is minimised, maximised or restored.
@@ -319,6 +306,9 @@ pub(super) unsafe extern "system" fn size_rules(
         WM_SYSCHAR if wparam.0 != 0x20 => return LRESULT(0),
         WM_WINDOWPOSCHANGING if lparam.0 != 0 && !RESIZING.load(std::sync::atomic::Ordering::Relaxed) => {
             let pos = unsafe { &mut *(lparam.0 as *mut WINDOWPOS) };
+            if PLACED.load(std::sync::atomic::Ordering::Relaxed) && !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+                pos.flags |= SWP_NOMOVE;
+            }
             // Minimising and restoring change the size on their own terms.
             let mut now = RECT::default();
             if !pos.flags.contains(SWP_NOSIZE)
@@ -332,6 +322,13 @@ pub(super) unsafe extern "system" fn size_rules(
         }
         _ => {}
     }
+    if msg == WM_WINDOWPOSCHANGING && lparam.0 != 0 {
+        let result = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+        move_both(hwnd, unsafe { &mut *(lparam.0 as *mut WINDOWPOS) });
+        return result;
+    }
+    // The preview first: what GPUI does with the message takes a few milliseconds, and the two would be seen apart.
+    follow(msg);
     let result = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
     match msg {
         WM_NCHITTEST if (HTLEFT as isize..=HTBOTTOMRIGHT as isize).contains(&result.0) => LRESULT(HTBORDER as isize),
@@ -372,151 +369,65 @@ pub(super) fn fit_height(height: i32) {
 }
 
 impl Settings {
-    /// Slides the preview stage out (compact: only the settings column) or back in. The window
-    /// narrows or widens at its right edge; the settings column on the left stays still.
-    pub(super) fn set_compact(&mut self, compact: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.cfg.compact == compact || self.sliding {
+    /// The window is as tall as its tallest page needs (up to the screen's work area), so it stays put between them: it ends
+    /// where that page's content does, plus its padding.
+    pub(super) fn fit_to_page(&mut self, viewport: gpui::Size<gpui::Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let (top, content_h) = (self.page_top.get(), self.page_content_h.get());
+        // The height read now was laid out in the last frame. Right after a page change that is the old page's: keep it for
+        // that page and wait a frame.
+        let switched = self.measured_page != self.page as usize;
+        if content_h > 0.0 {
+            self.page_heights[self.measured_page] = content_h;
+        }
+        self.measured_page = self.page as usize;
+        if top <= 0.0 || content_h <= 0.0 || switched {
             return;
         }
-        self.cfg.compact = compact;
-        self.save();
-        if window.is_maximized() {
-            cx.notify();
+        let now = viewport.height.as_f32();
+        // The page's 16 px padding above and below its content.
+        let want = (top + self.page_heights.iter().copied().fold(content_h, f32::max) + 32.0).round();
+        let fits = (want - now).abs() <= 1.0 || (want - self.fit_h).abs() <= 0.5;
+        let first = !self.revealed;
+        if fits && !first {
             return;
         }
-        // A real resize at the window's right edge; the settings column on the left stays put. Windows
-        // keeps its rounded corners, shadow and border the whole way. Each step resizes the window and
-        // is drawn at its new size before Windows shows it (see `fit_window`); the stage keeps its full
-        // width pinned against the column, and the right edge uncovers or covers it. (With the column
-        // on the right the window's left edge would have to move every step, and Windows shows a moved
-        // window with its previous frame for a moment: the column twitched.)
-        let full = WINDOW_SIZE.0;
-        let (from, to) = if compact { (full, COMPACT_W) } else { (COMPACT_W, full) };
+        self.fit_h = want;
         let scale = window.scale_factor();
-        // Both layouts are as tall as the page needs; the full one at least as tall as its preview
-        // needs, so widening grows to that first.
-        let now_h = window.viewport_size().height.as_f32();
-        let restore = (!compact && now_h < FULL_MIN_H).then(|| (FULL_MIN_H * scale).round() as i32);
-        self.fit_h = 0.0;
-        self.sliding = true;
-        cx.notify();
-        // The window calls below run outside cx.update: the window procedure runs inside them and
-        // needs the app free.
-        self._slide = Some(cx.spawn_in(window, async move |this, cx| {
-            if let Some(h) = restore {
-                fit_height(h);
-            }
-            if to > from {
-                make_room((to * scale).round() as i32);
-            }
-            let began = std::time::Instant::now();
-            let mut last = i32::MIN;
-            loop {
-                // About 4 ms a step: each step resizes and repaints the window, so a 1 ms timer only spun.
-                cx.background_executor().timer(std::time::Duration::from_millis(4)).await;
-                let (w, over) = slide_at(began, from, to);
-                let px = (w * scale).round() as i32;
-                if px != last {
-                    last = px;
-                    fit_window(px);
-                }
-                if over {
-                    break;
-                }
-            }
-            let _ = cx.update(|_, app| {
-                let _ = this.update(app, |this, cx| {
-                    this.sliding = false;
-                    cx.notify();
-                });
-            });
-        }));
-    }
-
-    /// The window is as tall as its page needs (up to the screen's work area): it ends where the
-    /// page's content does, plus its padding. With the preview it is at least as tall as the
-    /// preview needs, and with the theme picker open, as tall as the picker.
-    pub(super) fn fit_to_page(&mut self, compact_view: bool, viewport: gpui::Size<gpui::Pixels>, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.sliding && !window.is_maximized() {
-            let (top, content_h) = (self.page_top.get(), self.page_content_h.get());
-            // The height read now was laid out in the last frame. Right after a tab switch that is
-            // the old page's: keep it for that page and wait a frame, or the window would size to
-            // the wrong page and jump back.
-            let switched = self.measured_page != self.page as usize;
-            if content_h > 0.0 {
-                self.page_heights[self.measured_page] = content_h;
-            }
-            self.measured_page = self.page as usize;
-            if top > 0.0 && content_h > 0.0 && !switched {
-                let now = viewport.height.as_f32();
-                // The page's 16 px padding above and below its content.
-                // With the preview the window keeps the tallest page's height, so it stays put between
-                // tabs; alone, the column fits each page.
-                let tallest = if compact_view { content_h } else { self.page_heights.iter().copied().fold(content_h, f32::max) };
-                let mut want = top + tallest + 32.0;
-                if !compact_view {
-                    want = want.max(FULL_MIN_H);
-                }
-                if self.theme_open {
-                    want = want.max(TITLEBAR_H + 2.0 * MODAL_MARGIN + theme_modal_h(self.theme_cols));
-                }
-                let want = want.round();
-                if (want - now).abs() > 1.0 && (want - self.fit_h).abs() > 0.5 {
-                    self.fit_h = want;
-                    let scale = window.scale_factor();
-                    // A small change follows what drives it (a card sliding open) frame by frame; a
-                    // jump (the picker opening, another tab) eases there. Outside the render: the
-                    // window procedure runs inside the resize and needs the app free.
-                    let jump = self.revealed && (want - now).abs() > 40.0;
-                    let first = !self.revealed;
-                    if first { crate::collector::startup_log("settings", "first render, revealing"); }
-                    self.revealed = true;
-                    apply_window_icon();
-                    let first_w = (if compact_view { COMPACT_W } else { WINDOW_SIZE.0 } * scale).round() as i32;
-                    self._fit = Some(cx.spawn_in(window, async move |_, cx| {
-                        // A window that opened hidden has its saved width to take first.
-                        if first {
-                            restore_window_position();
-                            fit_window(first_w);
-                        }
-                        if jump {
-                            let began = std::time::Instant::now();
-                            let mut last = i32::MIN;
-                            loop {
-                                cx.background_executor().timer(Duration::from_millis(4)).await;
-                                let (h, over) = slide_at(began, now, want);
-                                let px = (h * scale).round() as i32;
-                                if px != last {
-                                    last = px;
-                                    fit_height(px);
-                                }
-                                if over {
-                                    break;
-                                }
-                            }
-                        } else {
-                            fit_height((want * scale).round() as i32);
-                        }
-                        if first {
-                            let _ = cx.update(|window, _| show_window(window));
-                        }
-                    }));
-                } else if !self.revealed {
-                    self.revealed = true;
-                    apply_window_icon();
-                    let first_w = (if compact_view { COMPACT_W } else { WINDOW_SIZE.0 } * window.scale_factor()).round() as i32;
-                    self._fit = Some(cx.spawn_in(window, async move |_, cx| {
-                        restore_window_position();
-                        fit_window(first_w);
-                        let _ = cx.update(|window, _| show_window(window));
-                    }));
-                }
-            }
-        } else if !self.revealed {
-            // Maximised, or mid-slide: there is no height to fit, show it as it is.
+        if first {
+            crate::collector::startup_log("settings", "first render, revealing");
             self.revealed = true;
             apply_window_icon();
-            show_window(window);
         }
+        // A small change follows what drives it (a card sliding open) frame by frame; a jump eases there. Outside the
+        // render: the window procedure runs inside the resize and needs the app free.
+        let jump = !first && (want - now).abs() > 40.0;
+        let preview = (!self.cfg.compact).then_some(self.cfg.preview_w);
+        self._fit = Some(cx.spawn_in(window, async move |this, cx| {
+            if jump {
+                let began = std::time::Instant::now();
+                loop {
+                    cx.background_executor().timer(Duration::from_millis(4)).await;
+                    let (h, over) = slide_at(began, now, want);
+                    fit_height((h * scale).round() as i32);
+                    if over {
+                        break;
+                    }
+                }
+                return;
+            }
+            // It opened hidden, and has its place and width to take first.
+            if first {
+                restore_window_position();
+                fit_window((INSPECTOR_W * scale).round() as i32);
+            }
+            fit_height((want * scale).round() as i32);
+            if first {
+                if let Some(width) = preview {
+                    start_open(width);
+                }
+                let _ = this.update(cx, |this: &mut Settings, _| this.side = dock().side);
+                let _ = cx.update(|window, _| show_window(window));
+            }
+        }));
     }
 }

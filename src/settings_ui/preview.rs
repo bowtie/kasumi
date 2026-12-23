@@ -411,6 +411,7 @@ pub(super) fn preview_panel(cfg: &Config) -> Div {
                     .child(
                         div()
                             .w(sp(30.0))
+                            .whitespace_nowrap()
                             .text_size(sp(14.0))
                             .font_weight(medium)
                             .text_color(rgb(soft()))

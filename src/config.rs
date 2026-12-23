@@ -454,8 +454,10 @@ pub struct Config {
     pub latency: Widget,
     /// Global hotkeys.
     pub hotkeys: Hotkeys,
-    /// The settings window without the preview stage (only the settings column).
+    /// The settings window without the preview beside it.
     pub compact: bool,
+    /// How wide the preview beside the settings window is (96-dpi units).
+    pub preview_w: f32,
     /// Whether closing the settings window quits Kasumi (the overlay too) instead of leaving it in
     /// the tray.
     pub close_quits: bool,
@@ -507,6 +509,7 @@ impl Default for Config {
             style: PanelStyle::Card,
             hotkeys: Hotkeys::default(),
             compact: false,
+            preview_w: 712.0,
             close_quits: false,
             check_updates: false,
             start_in_tray: true,
@@ -602,6 +605,7 @@ impl Config {
         self.bar_y = finite(self.bar_y, 0.0).clamp(0.0, 1.0);
         // A notch is centred or in a corner, never in between.
         self.notch_x = (finite(self.notch_x, 0.5).clamp(0.0, 1.0) * 2.0).round() / 2.0;
+        self.preview_w = finite(self.preview_w, 712.0).clamp(420.0, 8000.0);
         self.pacing.sanitize();
         self.latency.sanitize();
         if !crate::theme::exists(&self.theme) {

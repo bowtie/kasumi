@@ -13,7 +13,7 @@ pub fn foreground_pid() -> u32 {
 }
 
 /// The largest visible, non-minimized top-level window of a process.
-fn main_window(pid: u32) -> Option<(HWND, RECT)> {
+pub fn main_window(pid: u32) -> Option<(HWND, RECT)> {
     use windows::core::BOOL;
     use windows::Win32::Foundation::{HWND, LPARAM, RECT};
     use windows::Win32::UI::WindowsAndMessaging::{

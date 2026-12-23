@@ -39,7 +39,7 @@ impl Drag {
     }
 }
 
-/// Where the mock game screen sits, its left from the stage's and its top from the window's, its scale (window pixels
+/// Where the mock game screen sits in the preview, its scale (window pixels
 /// per 96-dpi unit), and its size in those units.
 #[derive(Clone, Copy, Default)]
 pub(super) struct ScreenRect {
@@ -51,9 +51,9 @@ pub(super) struct ScreenRect {
 }
 
 impl ScreenRect {
-    /// A point of the window in units on the screen. The stage is beside the settings column.
+    /// A point of the preview in units on the screen.
     fn units(self, at: gpui::Point<gpui::Pixels>) -> (f32, f32) {
-        ((at.x.as_f32() - COMPACT_W - self.left) / self.k, (at.y.as_f32() - self.top) / self.k)
+        ((at.x.as_f32() - self.left) / self.k, (at.y.as_f32() - self.top) / self.k)
     }
 
     /// Top-left of `part` on the screen, in units.
@@ -169,7 +169,7 @@ fn spot_marks(screen: ScreenRect, landing: Option<(f32, f32)>) -> Vec<Div> {
     SPOTS
         .iter()
         .map(|&(fx, fy)| {
-            let (x, y) = (screen.left + (m + fx * (screen.w - 2.0 * m)) * screen.k, screen.top - TITLEBAR_H + (m + fy * (screen.h - 2.0 * m)) * screen.k);
+            let (x, y) = (screen.left + (m + fx * (screen.w - 2.0 * m)) * screen.k, screen.top + (m + fy * (screen.h - 2.0 * m)) * screen.k);
             let color: gpui::Hsla = if landing == Some((fx, fy)) { rgb(th().accent).into() } else { rgb(th().muted).opacity(0.55).into() };
             let (across, down) = (fx == 0.5, fy == 0.5);
             let (w, h) = match (across, down) {
@@ -192,39 +192,18 @@ fn spot_marks(screen: ScreenRect, landing: Option<(f32, f32)>) -> Vec<Div> {
 /// The screen's top and bottom edges, which a Bar can be attached to: `on` is the one it is on.
 fn magnet_edges(screen: ScreenRect, on: Option<bool>) -> [Div; 2] {
     [false, true].map(|bottom| {
-        let y = screen.top - TITLEBAR_H + if bottom { screen.h * screen.k - 3.0 } else { 0.0 };
+        let y = screen.top + if bottom { screen.h * screen.k - 3.0 } else { 0.0 };
         // Inside the screen's round corners.
         let edge = div().absolute().left(px(screen.left + 10.0)).w(px(screen.w * screen.k - 20.0)).top(px(y)).h(px(3.0)).rounded(px(1.5));
         edge.bg(rgb(th().accent).opacity(if on == Some(bottom) { 0.9 } else { 0.35 }))
     })
 }
 
-/// A faint dot grid for the stage background.
-pub(super) fn dot_grid() -> gpui::AnyElement {
-    canvas(
-        |_, _, _| (),
-        |bounds, _, window, _| {
-            const STEP: f32 = 22.0;
-            let color = rgb(th().line);
-            let (ox, oy) = (bounds.origin.x.as_f32(), bounds.origin.y.as_f32());
-            let (w, h) = (bounds.size.width.as_f32(), bounds.size.height.as_f32());
-            let mut y = STEP / 2.0;
-            while y < h {
-                let mut x = STEP / 2.0;
-                while x < w {
-                    let dot = Bounds::new(point(px(ox + x), px(oy + y)), size(px(1.5), px(1.5)));
-                    window.paint_quad(gpui::fill(dot, color));
-                    x += STEP;
-                }
-                y += STEP;
-            }
-        },
-    )
-    .absolute()
-    .top_0()
-    .left_0()
-    .size_full()
-    .into_any_element()
+/// The largest 16:9 screen (left, top, width, height) that fits a stage of this size, in the middle of it.
+fn screen_on(w: f32, h: f32) -> [f32; 4] {
+    let k = ((w - 2.0 * PAD).max(100.0) / SCREEN.0).min((h - 2.0 * PAD).max(56.0) / SCREEN.1);
+    let (sw, sh) = (SCREEN.0 * k, SCREEN.1 * k);
+    [(w - sw) / 2.0, (h - sh) / 2.0, sw, sh]
 }
 
 impl Settings {
@@ -232,14 +211,9 @@ impl Settings {
     /// part to move it; it snaps to the nearest of the nine spots when dropped. A Bar dragged onto the top or bottom edge
     /// is a Notch there, and a Notch pulled off it a Bar.
     pub(super) fn stage(&mut self, stage_w: f32, stage_h: f32, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
-        // A 16:9 screen as large as fits under the top bar, centred in the rest.
-        let avail_w = (stage_w - 2.0 * STAGE_MARGIN).max(100.0);
-        let avail_h = (stage_h - STAGE_BAR_H - STAGE_MARGIN).max(100.0);
-        let k = (avail_w / SCREEN.0).min(avail_h / SCREEN.1);
-        let (sw, sh) = (SCREEN.0 * k, SCREEN.1 * k);
-        // Stage coordinates; the stage starts under the title bar in the window.
-        let (sl, st) = ((stage_w - sw) / 2.0, STAGE_BAR_H + (avail_h - sh) / 2.0);
-        self.screen = ScreenRect { left: sl, top: TITLEBAR_H + st, k, w: SCREEN.0, h: SCREEN.1 };
+        let [sl, st, sw, sh] = screen_on(stage_w, stage_h);
+        let k = sw / SCREEN.0;
+        self.screen = ScreenRect { left: sl, top: st, k, w: SCREEN.0, h: SCREEN.1 };
         let screen = self.screen;
         // While a part is dragged, everything shows as it will be once it is dropped.
         let cfg = self.drag.as_ref().map_or_else(|| self.cfg.clone(), |d| self.landing(d));
@@ -267,7 +241,7 @@ impl Settings {
             let old = Config { style: if cfg.style == PanelStyle::Card { PanelStyle::Bar } else { PanelStyle::Card }, ..cfg.clone() };
             let on_stage = |c: &Config| {
                 let ((x, y), (w, h)) = (screen.origin(Part::Panel, c), c.panel_size());
-                [screen.left + x * k, screen.top - TITLEBAR_H + y * k, w * k, h * k]
+                [screen.left + x * k, screen.top + y * k, w * k, h * k]
             };
             let (from, to, t) = (on_stage(&old), on_stage(&cfg), smooth(clock));
             let [x, y, w, h]: [f32; 4] = std::array::from_fn(|i| from[i] + (to[i] - from[i]) * t);
@@ -293,7 +267,7 @@ impl Settings {
         // From a widget's middle to its top-left on the stage.
         let place = |part: Part, (x, y): (f32, f32)| {
             let (w, h) = part.size(&cfg);
-            (px(screen.left + (x - w / 2.0) * k), px(screen.top - TITLEBAR_H + (y - h / 2.0) * k))
+            (px(screen.left + (x - w / 2.0) * k), px(screen.top + (y - h / 2.0) * k))
         };
         let heading = |part: Part, held: bool| Heading { style: if part == Part::Panel { cfg.style } else { PanelStyle::Card }, attached: part == Part::Panel && cfg.notched(), spot: (!held).then(|| part.spot(&cfg)) };
         // The part that follows the pointer: not one held by an edge or a spot.
@@ -347,12 +321,13 @@ impl Settings {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this: &mut Settings, ev: &MouseDownEvent, _, cx| {
+                            this.close_games(cx);
                             this.selected = part;
                             this.set_page(Page::Widgets);
                             if part == Part::Panel && this.open != Some(part) {
                                 this.toggle_card(part);
                             }
-                            this.pick_up(part, this.screen.units(ev.position));
+                            this.pick_up(part, this.on_screen(ev.position));
                             cx.stop_propagation();
                             cx.notify();
                         }),
@@ -361,68 +336,31 @@ impl Settings {
             );
         }
 
-        // The game screen: a dark rounded outline on a faint dot grid.
-        let backdrop = div()
-            .absolute()
-            .left(px(sl))
-            .top(px(st))
-            .w(px(sw))
-            .h(px(sh))
-            .rounded(px(10.0))
-            .bg(rgb(th().bg_deep));
-
-        let pill = self.overlay_pill(false, cx);
-        let game = self.game_button(cx);
-        let status = self.status_chips();
+        // The game screen: dark, with the game or the wallpaper faded on it.
+        let backdrop = div().absolute().left(px(sl)).top(px(st)).w(px(sw)).h(px(sh)).rounded(px(10.0)).bg(rgb(th().bg_deep)).children(self.behind());
         div()
             .id("stage")
-            .flex_1()
-            .min_w(px(0.0))
-            .h_full()
-            .relative()
             .overflow_hidden()
-            .bg(rgb(th().bg))
-            .child(dot_grid())
             .child(backdrop)
             .children(parts)
+            .on_mouse_down(MouseButton::Left, cx.listener(|this: &mut Settings, _: &MouseDownEvent, _, cx| this.close_games(cx)))
             .on_mouse_move(cx.listener(|this: &mut Settings, ev: &MouseMoveEvent, _, cx| {
                 if this.drag.is_some() {
-                    this.drag_to(this.screen.units(ev.position));
+                    this.drag_to(this.on_screen(ev.position));
                     cx.notify();
                 }
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(|this: &mut Settings, _: &MouseUpEvent, _, cx| this.drop_drag(cx)))
             .on_mouse_up_out(MouseButton::Left, cx.listener(|this: &mut Settings, _: &MouseUpEvent, _, cx| this.drop_drag(cx)))
-            // The top bar: the overlay switch on the right, over the screen's right edge and level
-            // with the tabs in the column.
-            .child(
-                h_flex()
-                    .absolute()
-                    .top_0()
-                    .left(px(sl))
-                    .right(px(sl))
-                    .h(px(STAGE_BAR_H))
-                    .pt(px(12.0))
-                    .pb(px(4.0))
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(game)
-                    .child(status)
-                    .child(div().flex_1())
-                    .child(pill),
-            )
     }
 
-    /// The overlay's on/off switch, the same as the show/hide hotkey: green while the overlay
-    /// shows, red while it is off. It sits in the preview's footer, or at the top of
-    /// the column when the preview is closed (`wide` then stretches it across).
-    pub(super) fn overlay_pill(&self, wide: bool, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+    /// The overlay's on/off switch at the top of the window, the same as the show/hide hotkey: green while the overlay shows,
+    /// red while it is off.
+    pub(super) fn overlay_card(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let enabled = self.cfg.enabled;
-        // Green while the overlay shows, red while it is off.
         let tone = if enabled { th().green } else { th().red };
         let label = if enabled { "Overlay on" } else { "Overlay off" };
-        let base = h_flex()
+        h_flex()
             .id("overlay-power")
             .debug_selector(|| "overlay-power".to_string())
             .flex_none()
@@ -433,30 +371,22 @@ impl Settings {
                 this.cfg.enabled = !this.cfg.enabled;
                 this.save();
                 cx.notify();
-            }));
-        if wide {
-            // Compact, at the top of the column: a card like the widget rows.
-            base.w_full()
-                .px(px(12.0))
-                .py(px(8.0))
-                .gap(px(10.0))
-                .bg(rgb(tone).opacity(0.08))
-                .hover(move |s| s.bg(rgb(tone).opacity(0.14)))
-                .child(chip("power", tone))
-                .child(div().flex_1().min_w(px(0.0)).text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(th().text)).child(label))
-                .child(switch_in("enabled", 0, enabled, th().green, self.switch_moving("enabled", 0, enabled)))
-        } else {
-            // In the preview's top bar: a slim pill.
-            base.h(px(28.0))
-                .pl(px(10.0))
-                .pr(px(4.0))
-                .gap(px(7.0))
-                .bg(rgb(tone).opacity(0.13))
-                .hover(move |s| s.bg(rgb(tone).opacity(0.2)))
-                .child(icon("power", 14.0, tone))
-                .child(div().text_size(px(12.0)).font_weight(FontWeight::MEDIUM).text_color(rgb(tone)).child(label))
-                .child(switch_in("enabled", 0, enabled, th().green, self.switch_moving("enabled", 0, enabled)))
-        }
+            }))
+            .w_full()
+            .px(px(12.0))
+            .py(px(8.0))
+            .gap(px(10.0))
+            .bg(rgb(tone).opacity(0.08))
+            .hover(move |s| s.bg(rgb(tone).opacity(0.14)))
+            .child(chip("power", tone))
+            .child(div().flex_1().min_w(px(0.0)).text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(th().text)).child(label))
+            .child(switch_in("enabled", 0, enabled, th().green, self.switch_moving("enabled", 0, enabled)))
+    }
+
+    /// A point of the preview's window in units on the mock screen.
+    fn on_screen(&self, at: gpui::Point<gpui::Pixels>) -> (f32, f32) {
+        let (x, y) = self.stage_at;
+        self.screen.units(at - point(px(x), px(y)))
     }
 
     /// Opens a widget card, or closes it if it is open; the one open before closes.
@@ -542,25 +472,5 @@ impl Settings {
             }
             cx.notify();
         }
-    }
-
-    /// At rest the stage fills the rest of the window; while sliding it keeps its full width,
-    /// pinned against the settings column, and the window's right edge cuts it off, so nothing in
-    /// it moves.
-    pub(super) fn stage_column(&mut self, viewport: gpui::Size<gpui::Pixels>, cx: &mut Context<Self>) -> Div {
-        let fill_w = (viewport.width.as_f32() - COMPACT_W).max(0.0);
-        if !self.sliding {
-            self.stage_w = fill_w;
-        }
-        let stage_h = viewport.height.as_f32() - TITLEBAR_H - 1.0;
-        let stage_w = if self.sliding { self.stage_w.max(fill_w) } else { fill_w };
-        div()
-            .relative()
-            .flex_none()
-            .w(px(fill_w))
-            .bg(rgb(th().bg))
-            .h_full()
-            .overflow_hidden()
-            .child(self.stage(stage_w, stage_h, cx).absolute().top_0().left_0().w(px(stage_w)))
     }
 }

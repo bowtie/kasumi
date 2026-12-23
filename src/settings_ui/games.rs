@@ -2,6 +2,14 @@
 
 use super::*;
 
+/// How tall the game's card is: with it the Widgets tab ends where the Settings tab does.
+const GAME_CARD_H: f32 = 57.0;
+
+/// A game's row in the picker, the gap between two, and the room around them.
+const PICK_H: f32 = 46.0;
+const PICK_GAP: f32 = 2.0;
+const PICK_PAD: f32 = 6.0;
+
 /// A program's icon from its executable, `size` px square, as a PNG; None when it has none.
 pub(super) fn exe_icon_png(path: &str, size: u32) -> Option<Vec<u8>> {
     use windows::core::PCWSTR;
@@ -145,9 +153,9 @@ impl Settings {
         .detach();
     }
 
-    /// The preview's top-left: the game the overlay follows, with its icon, and whether Kasumi
-    /// picks it or it is pinned. Opens the game picker.
-    pub(super) fn game_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+    /// The game the overlay follows, with its icon, and whether Kasumi picks it or it is pinned: a card that opens the game
+    /// picker. `open`: the same as the top of that.
+    pub(super) fn game_card(&self, open: bool, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let live = self.live.game.as_ref();
         let pinned = self.pinned();
         let name: String = match (live, pinned) {
@@ -158,44 +166,35 @@ impl Settings {
         let path = live.map(|g| g.path.clone()).or_else(|| {
             pinned.and_then(|p| self.live.recent.iter().find(|r| r.exe.eq_ignore_ascii_case(p)).map(|r| r.path.clone()))
         });
-        let tag = if pinned.is_some() {
-            h_flex().gap(px(4.0)).items_center().child(icon("pin", 12.0, th().accent)).child(div().text_color(rgb(th().accent)).child("Pinned"))
-        } else {
-            h_flex().child(div().text_color(rgb(th().muted)).child("Auto"))
+        let how = match (live, pinned) {
+            (_, Some(_)) => h_flex().gap(px(4.0)).items_center().text_color(rgb(th().accent)).child(icon("pin", 11.0, th().accent)).child("Pinned"),
+            (Some(_), None) => h_flex().text_color(rgb(th().muted)).child("Picked automatically"),
+            (None, None) => h_flex().text_color(rgb(th().muted)).child("Follows the one in front"),
         };
+        let line = || div().overflow_hidden().whitespace_nowrap().text_ellipsis();
         h_flex()
-            .id("game-button")
-            .debug_selector(|| "game-button".to_string())
+            .id(if open { "game-button-open" } else { "game-button" })
+            .when(!open, |d| d.debug_selector(|| "game-button".to_string()))
             .flex_none()
-            .h(px(32.0))
-            .pl(px(5.0))
-            .pr(px(8.0))
-            .gap(px(8.0))
+            .h(px(GAME_CARD_H))
+            .px(px(12.0))
+            .gap(px(10.0))
             .items_center()
             .rounded(px(RADIUS))
             .cursor_pointer()
-            .bg(rgb(th().surface))
-            .border_1()
-            .border_color(rgb(if self.game_open { th().accent } else { th().surface }))
-            .child(match &path {
-                Some(p) => self.game_icon(p, 22.0),
-                None => self.game_icon("", 22.0),
-            })
+            .bg(rgb(th().line_soft))
+            .hover(|s| s.bg(rgb(th().surface)))
+            .child(self.game_icon(path.as_deref().unwrap_or_default(), 28.0))
             .child(
-                div()
-                    .max_w(px(220.0))
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .text_size(px(13.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(if live.is_some() { th().text } else { th().muted }))
-                    .child(name),
+                v_flex()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(line().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(if live.is_some() { th().text } else { th().muted })).child(name))
+                    .child(how.text_size(px(11.5))),
             )
-            .child(tag.text_size(px(11.0)).font_weight(FontWeight::MEDIUM))
-            .child(icon("chevron_down", 14.0, th().muted))
-            .on_click(cx.listener(|this: &mut Settings, _: &ClickEvent, _, cx| {
-                if this.game_open {
+            .child(icon(if open { "chevron_up" } else { "chevron_down" }, 14.0, th().muted))
+            .on_click(cx.listener(move |this: &mut Settings, _: &ClickEvent, _, cx| {
+                if open {
                     this.close_games(cx);
                 } else {
                     this.open_games(cx);
@@ -203,9 +202,9 @@ impl Settings {
             }))
     }
 
-    /// The game picker: follow whichever game is in front, or pin one of the recent games so the
-    /// overlay follows only it.
-    pub(super) fn game_modal(&self, max_w: f32, max_h: f32, cx: &mut Context<Self>) -> Div {
+    /// The game picker, folded out under the game's card: follow whichever game is in front, or pin one of the recent games
+    /// so the overlay follows only it. A click anywhere else closes it.
+    pub(super) fn game_picker(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let pinned = self.pinned().map(str::to_string);
         let running = self.live.game.as_ref().map(|g| g.exe.clone());
         let row = |id: usize, art: gpui::AnyElement, title: String, sub: String, on: bool, pick: Option<String>, faded: bool| {
@@ -215,11 +214,11 @@ impl Settings {
                 .debug_selector(move || format!("game-row-{id}"))
                 .flex_none()
                 .w_full()
-                .px(px(10.0))
-                .py(px(8.0))
-                .gap(px(12.0))
+                .h(px(PICK_H))
+                .px(px(8.0))
+                .gap(px(10.0))
                 .items_center()
-                .rounded(px(8.0))
+                .rounded(px(6.0))
                 .cursor_pointer()
                 // A game that is not running is faded: it is only here to pin.
                 .when(faded, |d| d.opacity(0.5))
@@ -278,65 +277,37 @@ impl Settings {
         if self.live.recent.is_empty() {
             rows.push(
                 div()
-                    .px(px(10.0))
-                    .py(px(8.0))
+                    .h(px(PICK_H))
+                    .px(px(8.0))
                     .text_size(px(12.0))
                     .text_color(rgb(th().muted))
                     .child("Games show up here once Kasumi has followed them.")
                     .into_any_element(),
             );
         }
-        self.dialog(
-            Dialog {
-                id: "game-modal",
-                close_id: "game-close",
-                symbol: "pin",
-                title: "Game",
-                size: (max_w.min(440.0), max_h),
-                anim: self.game_anim,
-                closing: self.game_closing,
-                close: |this, cx| this.close_games(cx),
-            },
-            v_flex().id("game-rows").flex_1().min_h(px(0.0)).overflow_y_scroll().gap(px(2.0)).children(rows),
-            cx,
-        )
-    }
-
-    /// Beside the game button: what Kasumi detects about the game it follows, as slim chips. A
-    /// direct present path and Reflex in green; a composed one in orange. Empty with no game.
-    pub(super) fn status_chips(&self) -> Div {
-        let mut row = h_flex().flex_none().gap(px(6.0)).items_center();
-        let Some(g) = self.live.game.as_ref() else { return row };
-        let chip = |text: String, color: u32| {
-            div()
-                .flex_none()
-                .h(px(22.0))
-                .flex()
-                .items_center()
-                .px(px(7.0))
-                .rounded(px(6.0))
-                .text_size(px(11.0))
-                .line_height(px(14.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(color))
-                .bg(rgb(color).opacity(0.16))
-                .child(text)
-        };
-        if !g.api.is_empty() {
-            row = row.child(chip(g.api.replace("Direct3D ", "DX"), th().blue));
-        }
-        if let Some((w, h)) = g.size {
-            row = row.child(chip(format!("{w}×{h}"), th().teal));
-        }
-        if !g.mode.is_empty() {
-            row = row.child(chip(g.mode.clone(), if g.mode_ok { th().green } else { th().orange }));
-        }
-        if let Some(fg) = &g.frame_gen {
-            row = row.child(chip(fg.clone(), th().magenta));
-        }
-        if g.reflex {
-            row = row.child(chip("Reflex".into(), th().yellow));
-        }
-        row
+        let (n, closing) = (rows.len() as f32, self.game_closing);
+        let tall = GAME_CARD_H + 2.0 * PICK_PAD + n * PICK_H + (n - 1.0) * PICK_GAP;
+        // A line around it, drawn over its content, so the card at its top doesn't move.
+        let line = div().absolute().inset_0().rounded(px(RADIUS)).border_1().border_color(rgb(th().accent));
+        div()
+            .id("game-picker")
+            .debug_selector(|| "game-picker".to_string())
+            .occlude()
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .overflow_hidden()
+            .rounded(px(RADIUS))
+            .bg(rgb(th().line_soft))
+            .shadow_lg()
+            .child(self.game_card(true, cx))
+            .child(v_flex().p(px(PICK_PAD)).gap(px(PICK_GAP)).children(rows))
+            .child(line)
+            .on_mouse_down_out(cx.listener(|this: &mut Settings, _: &MouseDownEvent, _, cx| this.close_games(cx)))
+            .with_animation(("game-picker", self.game_anim), Animation::new(if closing { MODAL_OUT } else { Duration::from_millis(200) }).with_easing(ease_out_quint()), move |d, t| {
+                let k = if closing { 1.0 - t } else { t };
+                d.h(px(GAME_CARD_H + (tall - GAME_CARD_H) * k))
+            })
     }
 }

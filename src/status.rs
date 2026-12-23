@@ -24,6 +24,8 @@ pub struct LiveGame {
     pub name: String,
     /// Its file name ("Client-Win64-Shipping.exe"), what pinning matches.
     pub exe: String,
+    /// Its process.
+    pub pid: u32,
     /// Its full path, for its icon; empty when Windows won't say (some anti-cheats).
     pub path: String,
     pub api: String,

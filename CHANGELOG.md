@@ -13,6 +13,8 @@
 - **A new Bar.** Its names sit on solid colour, figures that belong together stand closer, and an outline marks what limits the frame rate. It replaces the old look.
 - **One FPS figure.** Without frame generation it reads *FPS 100*; while it runs, *DLSS 199 / 98*: the frames on screen, then the ones the game renders itself. A box on its row in the settings picks both, only the screen's or only the real ones, for the Card and the Bar. It replaces the separate *Frame gen* figure.
 - **The Notch is now the Bar at an edge.** Drag the Bar against the top or bottom edge in the preview and it snaps on, in the middle or in a corner; pull it away and it floats again. Its figures and their order stay the same. If you used the Notch before, the Bar takes over its figures.
+- **Your game in the preview.** The preview shows a faded picture of the game Kasumi follows, or your wallpaper when there is none, so you can see how the widgets read over it. Pictures are only taken while the settings window is in front. The followed game has a card at the top of the widgets.
+- **A preview beside the window.** The preview is a piece of its own that comes out of the settings, fades into them again, and moves along with them, on the right or, without room there, on the left, also while you drag them. Drag its outer corner to make it bigger or smaller; it keeps its shape and remembers its size. Resetting the settings brings its first size back. The settings look the same with and without it, with the overlay's switch at the top.
 - **A livelier preview.** Dragging a widget shows the spots it can snap to, and it glides into place. A widget dropped on another swaps places with it, or the other moves to the nearest free spot.
 
 ### Changed
@@ -20,6 +22,7 @@
 - **A tray menu of its own.** A right click on the tray icon opens a small menu in the settings window's look, with the overlay and each widget to switch on or off in its own colour, and the overlay no longer stands still while it is open.
 - **Settings open at once.** The window is made ready in the background after Kasumi starts, so the first click on the tray icon no longer waits for it.
 - **Changes you can follow.** Switching between Card and Bar turns the panel from one into the other, in the preview and over the game. Widgets you move glide to their new place over the game too, and in the preview they jump onto a spot as soon as you drag them near one, with the overlay following along. The ticks and small boxes in the settings move when clicked.
+- **Pickers without pop-ups.** The themes open in the window itself, two to a row with a way back, and the game picker folds out under the game's card.
 - **A tidier settings window.** The stats panel is a Card or a Bar, picked at the top of its options. Both list their figures in the same order, each with its own ticks, and the graphics API, frame time and bottleneck have switches in both. *Game / System* and *Live / Hitch* are one small box on the figure's row, and starting and closing have a card of their own.
 - **Panels that are easier to read over a game.** Text in the Card and the widgets loses the dark outline that filled its small letters, and is brighter; names and units are a size larger.
 - **A Bar that is easier to read.** Its letters lose their dark outline, the numbers are brighter and the units larger, and the frame time has two decimals below 10 ms. A figure glides to its new width as soon as its number gains or loses a digit.
@@ -40,6 +43,7 @@
 - **Less CPU while a game runs.** Readouts and the latency widget's numbers redraw only when their clock ticks, and the collector no longer gathers per-frame averages nothing displays.
 
 ### Fixed
+- **The settings window opens where you left it.** It went back to the middle of the screen each time Kasumi started.
 - **No more false spikes with frame generation.** A real frame that comes a little late holds up one of the short times between generated frames, which then looked like a spike. What counts now is the delay against the time of a real frame.
 - **Loading screens and shader compiling no longer wipe the overlay.** When a game stops drawing, the last figures and graphs stay, the frame rate reads 0 and the panel says how long it has been, instead of "no frames yet". Below 8 fps the figures cover up to 3 seconds, so they hold still, and a game crawling through a load is no longer called "vsync".
 - **Tabbing out and menus no longer start the lows over.** With frame generation, the average, the lows and the time they cover now wait while the game is in the background, or switches frame generation off, and go on afterwards. If it stays off, they change to figures of their own once there are 10 seconds of them. A switch is also noticed within a fraction of a second, so the slower frames of a menu no longer pull the lows down.

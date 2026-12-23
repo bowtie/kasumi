@@ -165,7 +165,7 @@ pub(super) fn title_bar(extra: impl IntoElement) -> Div {
         .child(caption_button("caption-close", "close", WindowControlArea::Close, true, cap_w))
 }
 
-/// How long the stage takes to slide in or out.
+/// How long the preview takes to slide in or out.
 pub(super) const SLIDE: Duration = Duration::from_millis(260);
 
 /// A pill switch in `color`. Flipped, the knob slides across and the track's colour fades in or
@@ -224,10 +224,10 @@ macro_rules! lucide {
 
 pub(super) const ICON_FILES: &[(&str, &[u8])] = lucide![
     "layout-dashboard", "sliders-horizontal", "chart-line", "activity", "timer", "droplet", "palette",
-    "keyboard", "monitor", "rotate-ccw", "panel-right-open", "panel-right-close", "power", "chevron-up",
-    "chevron-down", "chevron-right", "check", "minus", "x", "grip-vertical", "gamepad-2", "pin", "square", "server", "package", "package-plus", "package-x", "package-open", "package-question-mark", "refresh-cw",
+    "keyboard", "monitor", "rotate-ccw", "panel-right-open", "panel-right-close", "panel-left-open", "panel-left-close", "power", "chevron-up",
+    "chevron-down", "chevron-right", "chevron-left", "check", "minus", "x", "grip-vertical", "gamepad-2", "pin", "square", "server", "package", "package-plus", "package-x", "package-open", "package-question-mark", "refresh-cw",
     // Kasumi's own, drawn like the others.
-    "shape-card", "shape-bar",
+    "shape-card", "shape-bar", "resize-right", "resize-left",
 ];
 
 impl gpui::AssetSource for Icons {
@@ -255,9 +255,12 @@ pub(super) fn icon_path(name: &'static str) -> &'static str {
         "restart_alt" | "reset" => "icons/rotate-ccw.svg",
         "right_panel_open" => "icons/panel-right-open.svg",
         "right_panel_close" => "icons/panel-right-close.svg",
+        "left_panel_open" => "icons/panel-left-open.svg",
+        "left_panel_close" => "icons/panel-left-close.svg",
         "power" => "icons/power.svg",
         "chevron_up" => "icons/chevron-up.svg",
         "chevron_down" => "icons/chevron-down.svg",
+        "chevron_left" => "icons/chevron-left.svg",
         "chevron_right" => "icons/chevron-right.svg",
         "square" => "icons/square.svg",
         "check" => "icons/check.svg",
@@ -275,6 +278,8 @@ pub(super) fn icon_path(name: &'static str) -> &'static str {
         "server" => "icons/server.svg",
         "shape-card" => "icons/shape-card.svg",
         "shape-bar" => "icons/shape-bar.svg",
+        "resize-right" => "icons/resize-right.svg",
+        "resize-left" => "icons/resize-left.svg",
         _ => "icons/chart-line.svg",
     }
 }
@@ -473,84 +478,6 @@ pub(super) fn value_box(id: &'static str, value: &'static str, hex: u32, flip: f
 /// "Change" and an arrow, at the right of what opens a picker.
 pub(super) fn change_link() -> Div {
     h_flex().flex_none().gap(px(2.0)).items_center().text_size(px(11.5)).text_color(rgb(th().muted)).child("Change").child(icon("chevron_right", 13.0, th().muted))
-}
-
-/// A picker over the window (see `Settings::dialog`).
-pub(super) struct Dialog {
-    pub(super) id: &'static str,
-    pub(super) close_id: &'static str,
-    pub(super) symbol: &'static str,
-    pub(super) title: &'static str,
-    /// The most it takes of the window.
-    pub(super) size: (f32, f32),
-    /// How many times it has opened or closed, and whether it is closing.
-    pub(super) anim: usize,
-    pub(super) closing: bool,
-    pub(super) close: fn(&mut Settings, &mut Context<Settings>),
-}
-
-impl Settings {
-    /// A panel over the whole window but the title bar, centred, with its icon, title and close button over
-    /// `body`. The window behind is dimmed; a click there closes it.
-    pub(super) fn dialog(&self, d: Dialog, body: impl IntoElement, cx: &mut Context<Self>) -> Div {
-        let Dialog { id, close_id, symbol, title, size: (max_w, max_h), anim, closing, close } = d;
-        let part = |name: &str| gpui::ElementId::Name(format!("{id}-{name}").into());
-        let time = || Animation::new(if closing { MODAL_OUT } else { Duration::from_millis(220) });
-        let panel = v_flex()
-            .id(id)
-            .debug_selector(move || id.to_string())
-            .occlude()
-            .w_full()
-            .max_w(px(max_w))
-            .max_h(px(max_h))
-            .p(px(MODAL_PAD))
-            .gap(px(MODAL_HEAD_GAP))
-            .rounded(px(RADIUS + 2.0))
-            // Darker than the window behind it, so it reads as sunk in front of the dimmed page.
-            .bg(rgb(th().bg_deep))
-            .shadow_lg()
-            .child(
-                h_flex()
-                    .flex_none()
-                    .h(px(MODAL_HEAD_H))
-                    .gap(px(10.0))
-                    .items_center()
-                    .child(chip(symbol, th().blue))
-                    .child(div().flex_1().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(th().text)).child(title))
-                    .child(self.x_button(close_id, 28.0, 16.0, rgb(th().line), cx, close)),
-            )
-            .child(body);
-        div()
-            .absolute()
-            .top(px(TITLEBAR_H))
-            .left_0()
-            .right_0()
-            .bottom_0()
-            .child(
-                div()
-                    .id(part("backdrop"))
-                    .occlude()
-                    .absolute()
-                    .inset_0()
-                    .bg(rgb(0x000000).opacity(0.62))
-                    .on_click(cx.listener(move |this: &mut Settings, _: &ClickEvent, _, cx| close(this, cx)))
-                    .with_animation(part(&format!("backdrop-in-{anim}")), time(), move |d, t| d.opacity(if closing { 1.0 - t } else { t })),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .p(px(MODAL_MARGIN))
-                    .flex()
-                    .justify_center()
-                    .items_center()
-                    .child(v_flex().w_full().max_w(px(max_w)).child(panel))
-                    .with_animation(part(&format!("in-{anim}")), time().with_easing(ease_out_quint()), move |d, t| {
-                        let k = if closing { 1.0 - t } else { t };
-                        d.opacity(k).mt(px((1.0 - k) * 12.0))
-                    }),
-            )
-    }
 }
 
 /// Inter's even-width digits, so a number that changes keeps its width.

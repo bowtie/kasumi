@@ -3,6 +3,7 @@
 pub mod design;
 pub mod collector;
 pub mod collector_loop;
+pub mod capture;
 pub mod config;
 pub mod frame_test;
 pub mod fonts;

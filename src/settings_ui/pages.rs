@@ -3,7 +3,7 @@
 use super::*;
 
 /// The width of an open widget card's options.
-pub(super) const OPTIONS_W: f32 = INSPECTOR_W - 1.0 - 16.0 - PAGE_PAD_RIGHT - 24.0;
+pub(super) const OPTIONS_W: f32 = INSPECTOR_W - 16.0 - PAGE_PAD_RIGHT - 24.0;
 
 /// The height of a row in the list of figures, and from one to the next.
 const ROW_H: f32 = 32.0;
@@ -91,10 +91,15 @@ pub(super) fn section_toggles(settings: &Settings, cfg: &Config, cx: &mut Contex
             }))
             // Which frame rate it is while the game generates frames.
             .when(g == BarGroup::Fps, |row| row.child(value_box("fps-kind", cfg.fps_shown.name(), th().green, |c| c.fps_shown = c.fps_shown.next(), flips, cx)))
-            // What it counts, picked on the row itself while the figure shows. The Card has room for both.
-            .when(movable && cfg.group_on(g) == Some(true), |row| match g {
+            // What it counts, picked on the row itself while the figure shows. The Card has room for both: there the box fades
+            // out as the list changes, and in again on the way back.
+            .when(barred > 0.0 && bar.group_on(g) == Some(true), |row| match g {
                 // Whether a recent hitch turns it red, or it only shows the current frame time.
-                BarGroup::Frame => row.child(value_box("frame-kind", if cfg.bar_frame_hitch { "Hitch" } else { "Live" }, th().yellow, |c| c.bar_frame_hitch = !c.bar_frame_hitch, flips, cx).opacity(barred)),
+                BarGroup::Frame => {
+                    let kind = value_box("frame-kind", if cfg.bar_frame_hitch { "Hitch" } else { "Live" }, th().yellow, |c| c.bar_frame_hitch = !c.bar_frame_hitch, flips, cx);
+                    // This row gets narrower for the one beside it: the box closes too, and leaves the name its room.
+                    row.child(div().flex_none().overflow_hidden().w(px(62.0 * barred)).ml(px(-9.0 * (1.0 - barred))).opacity(barred).child(kind))
+                }
                 BarGroup::Vram => row.child(value_box("vram-kind", if cfg.bar_vram_system { "System" } else { "Game" }, th().blue, |c| c.bar_vram_system = !c.bar_vram_system, flips, cx).opacity(barred)),
                 BarGroup::Ram => row.child(value_box("ram-kind", if cfg.bar_ram_system { "System" } else { "Game" }, th().magenta, |c| c.bar_ram_system = !c.bar_ram_system, flips, cx).opacity(barred)),
                 _ => row,
@@ -270,10 +275,19 @@ impl Settings {
             }))
     }
 
-    /// Slides the preview stage out or back in.
-    pub(super) fn preview_toggle(&self, compact: bool, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+    /// Slides the preview out or back in.
+    pub(super) fn preview_toggle(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        let compact = self.cfg.compact;
+        // The window with the preview's side marked, and an arrow the way that would go.
+        let symbol = match (self.side, compact) {
+            (Side::Right, true) => "left_panel_open",
+            (Side::Right, false) => "left_panel_close",
+            (Side::Left, true) => "right_panel_open",
+            (Side::Left, false) => "right_panel_close",
+        };
         div()
-            .id("preview-toggle")
+            // Another button once it is clicked, so its tooltip doesn't stay with the old words.
+            .id(if compact { "preview-show" } else { "preview-hide" })
             .debug_selector(|| "preview-toggle".to_string())
             .flex_none()
             .w(px(40.0))
@@ -283,8 +297,8 @@ impl Settings {
             .justify_center()
             .cursor_pointer()
             .hover(|s| s.bg(rgb(th().surface)).text_color(rgb(th().text)))
-            // The preview stage is on the right of the column: open or close it.
-            .child(icon(if compact { "right_panel_close" } else { "right_panel_open" }, 16.0, th().muted))
+            .child(icon(symbol, 16.0, th().muted))
+            .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(if compact { "Show preview" } else { "Hide preview" }).build(window, cx))
             .on_click(cx.listener(move |this: &mut Settings, _: &ClickEvent, window, cx| {
                 this.set_compact(!compact, window, cx);
             }))
@@ -301,8 +315,8 @@ impl Settings {
     /// Tabs across the top: a dark pill with the chosen page filled in the accent.
     pub(super) fn tabs(&self, slide: Option<Page>, cx: &mut Context<Self>) -> Div {
         let page = self.page;
-        let tab_w = 1.0 / Page::ALL.len() as f32;
-        let (tab_from, tab_to) = (slide.unwrap_or(page).index() * tab_w, page.index() * tab_w);
+        let tab_w = 1.0 / Page::TABS.len() as f32;
+        let (tab_from, tab_to) = (slide.unwrap_or(page).of_tab() as u8 as f32 * tab_w, page.of_tab() as u8 as f32 * tab_w);
         let tab_mark = div().absolute().top_0().bottom_0().w(gpui::relative(tab_w)).rounded(px(6.0)).bg(rgb(th().primary));
         let tab_mark = if slide.is_some() {
             tab_mark
@@ -322,8 +336,8 @@ impl Settings {
                 .p(px(3.0))
                 .rounded(px(RADIUS))
                 .bg(rgb(th().bg_deep))
-                .child(div().relative().size_full().child(tab_mark).child(h_flex().relative().size_full().children(Page::ALL.into_iter().enumerate().map(|(i, p)| {
-                    let active = page == p;
+                .child(div().relative().size_full().child(tab_mark).child(h_flex().relative().size_full().children(Page::TABS.into_iter().enumerate().map(|(i, p)| {
+                    let active = page.of_tab() == p;
                     h_flex()
                         .id(("tab", i))
                         .flex_1()
@@ -539,7 +553,6 @@ impl Settings {
     /// See-through or solid, shared by every widget.
     pub(super) fn general_card(&self, cfg: &Config, cx: &mut Context<Self>) -> Div {
         let solid = cfg.opacity >= (crate::config::TRANSPARENT + crate::config::OPAQUE) / 2.0;
-        let theme_open = self.theme_open;
         let cur_name = crate::theme::list().iter().find(|t| t.0 == cfg.theme).map_or("Kasumi", |t| t.1);
         let theme_header = v_flex()
             .id("theme-button")
@@ -550,7 +563,7 @@ impl Settings {
             .gap(px(12.0))
             .cursor_pointer()
             .rounded_t(px(RADIUS))
-            .bg(rgb(th().line).opacity(if theme_open { 0.9 } else { 0.5 }))
+            .bg(rgb(th().line).opacity(0.5))
             .hover(|s| s.bg(rgb(th().line).opacity(0.8)))
             .child(
                 h_flex()
@@ -613,39 +626,44 @@ impl Settings {
     ///
     /// Both pages are built (each from its own pieces) so the old one can slide out while the new
     /// one slides in.
-    pub(super) fn page_view(&mut self, compact_view: bool, cx: &mut Context<Self>) -> Div {
+    fn page_body(&mut self, page: Page, cx: &mut Context<Self>) -> Div {
         let cfg = &self.cfg.clone();
-        let (page, turn) = (self.page, self.page_turn);
-        let slide = self.page_sliding_out();
-        let mut widgets_body = Some(v_flex().gap(px(10.0)).children(self.widget_cards(cfg, cx)));
-        let mut general_body = Some(
-            v_flex()
+        match page {
+            // The game picker lies over the cards. With those closed the page still has to be tall enough for it.
+            Page::Widgets => v_flex()
+                .relative()
+                .when(self.game_open, |d| d.min_h(px(GENERAL_H)))
+                .gap(px(10.0))
+                .child(self.game_card(false, cx))
+                .children(self.widget_cards(cfg, cx))
+                .children(self.game_open.then(|| self.game_picker(cx))),
+            Page::General => v_flex()
                 .gap(px(10.0))
                 .child(self.general_card(cfg, cx))
                 .child(group("keyboard", th().teal, "Hotkeys", self.hotkey_rows(cfg, cx)))
                 .child(group("power", th().orange, "Start and close", self.start_rows(cfg, cx)))
                 .child(self.update_card(cx))
                 .child(self.reset_row(cx)),
-        );
-        let mut take = |p: Page| match p {
-            Page::Widgets => widgets_body.take().unwrap_or_else(v_flex),
-            Page::General => general_body.take().unwrap_or_else(v_flex),
-        };
-        let body = take(page);
-        let old_body = slide.map(&mut take);
-        // Later tabs enter from the right and the earlier page leaves to the left, and the other way back.
+            Page::Themes => self.theme_page(cx),
+        }
+    }
+
+    pub(super) fn page_view(&mut self, cx: &mut Context<Self>) -> Div {
+        let (page, turn) = (self.page, self.page_turn);
+        let slide = self.page_sliding_out();
+        let body = self.page_body(page, cx);
+        let old_body = slide.map(|p| self.page_body(p, cx));
+        // Later pages enter from the right and the earlier page leaves to the left, and the other way back.
         let dir = match slide {
-            Some(old) if old.index() > page.index() => -1.0,
+            Some(old) if old as u8 > page as u8 => -1.0,
             _ => 1.0,
         };
         let travel = INSPECTOR_W;
-        // With the preview closed, the overlay switch leaves its footer for the top of the column.
-        let top_pill = compact_view.then(|| div().flex_none().px(px(12.0)).pt(px(12.0)).child(self.overlay_pill(true, cx)));
         v_flex()
             .flex_1()
             .min_w(px(0.0))
             .h_full()
-            .children(top_pill)
+            .child(div().flex_none().px(px(12.0)).pt(px(12.0)).child(self.overlay_card(cx)))
             .child(self.tabs(slide, cx))
             .child(
                 div()
