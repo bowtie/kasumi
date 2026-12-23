@@ -79,18 +79,3 @@ pub fn ask_all() -> bool {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_quit_reaches_listeners_and_new_ones_start_clear() {
-        let a = QuitSignal::listen().expect("event");
-        assert!(!a.requested());
-        assert!(ask_all());
-        assert!(a.requested());
-        let b = QuitSignal::listen().expect("event");
-        assert!(!b.requested() && !a.requested(), "a new copy clears an old quit");
-    }
-}

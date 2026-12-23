@@ -732,89 +732,47 @@ fn strip_exe(name: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
-    #[test]
-    fn what_limits_holds_steady() {
-        let mut c = FrameCursors::default();
-        let start = Instant::now();
-        let mut tick = 0;
-        // Ten answers a second: how often what is shown changes, and what it is in the end.
-        let mut run = |c: &mut FrameCursors, n: u32, answer: &dyn Fn(u32) -> (&'static str, Option<f64>)| {
-            let (mut changes, mut last) = (0, c.verdict.shown.flatten());
-            for i in 0..n {
-                let (verdict, cap) = answer(i);
-                let shown = c.verdict(Some(verdict), cap, start + Duration::from_millis(100 * tick)).0;
-                changes += (last.is_some() && shown != last) as u32;
-                last = shown;
-                tick += 1;
+    proptest! {
+        #![proptest_config(ProptestConfig { failure_persistence: None, ..Default::default() })]
+
+        /// The collector reports the last second over and over: each frame goes out once, in order.
+        #[test]
+        fn a_frame_in_overlapping_windows_is_sent_once(gaps in proptest::collection::vec(1..500_000i64, 1..400), steps in proptest::collection::vec(1..30usize, 1..200)) {
+            let mut t = 0;
+            let all: Vec<(i64, f64)> = gaps.iter().map(|g| { t += g; (t, *g as f64) }).collect();
+            let (mut cursor, mut sent, mut end) = (i64::MIN, Vec::new(), 0);
+            for step in steps {
+                end = (end + step).min(all.len());
+                send_new(&all[end.saturating_sub(30)..end], &mut cursor, &mut sent);
             }
-            (changes, last, c.cap.shown.flatten())
-        };
-        assert_eq!(run(&mut c, 1, &|_| ("GPU bound", None)), (0, Some("GPU bound"), None), "the first shows at once");
-        // On the line between two answers, whichever way it leans a little: nothing moves.
-        assert_eq!(run(&mut c, 600, &|i| (if i % 2 == 0 { "GPU bound" } else { "balanced" }, None)), (0, Some("GPU bound"), None));
-        assert_eq!(run(&mut c, 600, &|i| (if i % 4 == 0 { "GPU bound" } else { "CPU bound" }, None)), (0, Some("GPU bound"), None));
-        // A real change shows within the span, once.
-        assert_eq!(run(&mut c, 50, &|_| ("CPU bound", None)), (1, Some("CPU bound"), None));
-        // A cap comes with its rate, which stays while single ticks miss it.
-        assert_eq!(run(&mut c, 60, &|i| ("frame cap", (i % 5 != 0).then_some(60.0))), (1, Some("frame cap"), Some(60.0)));
-        assert_eq!(run(&mut c, 1, &|_| ("CPU bound", None)), (0, Some("frame cap"), Some(60.0)));
-        // The rate goes with it.
-        assert_eq!(run(&mut c, 60, &|_| ("GPU bound", None)), (1, Some("GPU bound"), None));
-        // Another game starts over.
-        c.reset();
-        assert_eq!(run(&mut c, 1, &|_| ("vsync", Some(144.0))), (0, Some("vsync"), Some(144.0)));
-    }
-
-    #[test]
-    fn frame_generation_is_judged_by_its_screen_times() {
-        // (frame generation, shown, focused, settled, lost)
-        assert_eq!(source_of(false, false, false, false, false), Source::Present);
-        assert_eq!(source_of(true, true, true, true, false), Source::Screen);
-        assert_eq!(source_of(true, true, false, true, false), Source::Away, "without focus screen times go missing");
-        assert_eq!(source_of(true, true, false, false, true), Source::Away, "without focus, events lost");
-        assert_eq!(source_of(true, true, true, false, false), Source::Away, "just focused");
-        assert_eq!(source_of(true, false, true, true, false), Source::Unsteady, "composed: few screen times");
-        assert_eq!(source_of(false, true, true, true, true), Source::Unsteady, "events lost");
-        // It goes on at once, unless markers may be missing, and off only in front of the player.
-        let mut c = FrameCursors::default();
-        assert!(!c.frame_gen(Some((true, 5)), true, true));
-        assert!(c.frame_gen(Some((true, 5)), true, false));
-        assert!(c.frame_gen(None, true, false), "no telling: as it was");
-        assert!(c.frame_gen(Some((false, 7)), false, false));
-        assert_eq!(c.frame_gen.1, Some(5));
-        assert!(!c.frame_gen(Some((false, 9)), true, false), "switched off in the game");
-        assert_eq!(c.frame_gen.1, Some(9));
-    }
-
-    #[test]
-    fn a_halted_game_keeps_its_figures() {
-        let last = format!("name=game{SEP}api=Direct3D 12{SEP}fps=60{SEP}pms=16.7{SEP}lat=9.1");
-        let line = halted(&last, Duration::from_secs(4));
-        let last_of = |key: &str| line.split(SEP).filter_map(|f| f.split_once('=')).rfind(|f| f.0 == key).map(|f| f.1);
-        assert_eq!(last_of("fps"), Some("0"));
-        assert_eq!(last_of("pms"), Some(""));
-        assert_eq!(last_of("lat"), Some("9.1"));
-        assert_eq!(last_of("api"), Some("Direct3D 12"));
-        assert_eq!(last_of("halt"), Some("7"));
-    }
-
-    #[test]
-    fn a_frame_in_overlapping_windows_is_sent_once() {
-        // Uneven frame times, seen through a window that slides on every tick.
-        let mut t = 0;
-        let all: Vec<(i64, f64)> = (0..600i64)
-            .map(|i| {
-                let gap = 166_667 + (i * 7919) % 3001;
-                t += gap;
-                (t, gap as f64 / 10_000.0)
-            })
-            .collect();
-        let (mut cursor, mut sent) = (i64::MIN, Vec::new());
-        for end in (60..=all.len()).step_by(2) {
-            send_new(&all[end - 60..end], &mut cursor, &mut sent);
+            prop_assert_eq!(sent, all[..end].iter().map(|f| (f.0, f.1 as f32)).collect::<Vec<_>>());
         }
-        let times: Vec<i64> = sent.iter().map(|s| s.0).collect();
-        assert_eq!(times, all.iter().map(|a| a.0).collect::<Vec<_>>());
+
+        /// What limits the frame rate never blinks: another answer shows only once it was the one for most of the last five
+        /// seconds, and always when it was the only one.
+        #[test]
+        fn what_limits_holds_steady(runs in proptest::collection::vec((0..3usize, 1..70usize), 1..30)) {
+            const ANSWERS: [&str; 3] = ["GPU bound", "CPU bound", "frame cap"];
+            let (mut c, start) = (FrameCursors::default(), Instant::now());
+            let mut said: Vec<usize> = Vec::new();
+            let mut last = None;
+            for (answer, n) in runs {
+                for _ in 0..n {
+                    let shown = c.verdict(Some(ANSWERS[answer]), None, start + Duration::from_millis(100 * said.len() as u64)).0;
+                    said.push(answer);
+                    let recent = &said[said.len().saturating_sub(50)..];
+                    if last.is_some() && shown != last {
+                        let times = recent.iter().filter(|a| Some(ANSWERS[**a]) == shown).count();
+                        prop_assert!(recent.len() > 40 && times * 5 >= recent.len() * 4 - 5, "{:?} after only {} of {}", shown, times, recent.len());
+                    }
+                    if recent.len() == 50 && recent.iter().all(|a| *a == answer) {
+                        prop_assert_eq!(shown, Some(ANSWERS[answer]));
+                    }
+                    last = shown;
+                }
+            }
+        }
     }
 }

@@ -514,85 +514,79 @@ pub fn open(url: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     #[test]
-    fn newer_versions_compare_by_number_not_text() {
-        assert!(is_newer("v0.2.0", "0.1.0"));
-        assert!(is_newer("0.10.0", "0.9.9"));
-        assert!(is_newer("1.0", "0.9.9"));
-        assert!(!is_newer("0.1.0", "0.1"));
-        assert!(!is_newer("0.1.0", "0.1.0"));
-        assert!(!is_newer("0.0.9", "0.1.0"));
-        assert!(!is_newer("nightly", "0.1.0"));
-    }
-
-    #[test]
-    fn a_release_reply_gives_its_version_and_page() {
-        let body = r#"{"tag_name":"v0.2.0","html_url":"https://github.com/o/r/releases/tag/v0.2.0","draft":false}"#;
-        assert_eq!(parse_release(body), Some(Release { version: "0.2.0".into(), url: "https://github.com/o/r/releases/tag/v0.2.0".into(), exe_url: None, sha_url: None }));
-    }
-
-
-    #[test]
-    fn a_release_lists_its_program_and_checksum_downloads() {
-        let body = r#"{"tag_name":"v0.2.0","html_url":"https://github.com/o/r/releases/tag/v0.2.0","assets":[
-            {"name":"Kasumi.exe","browser_download_url":"https://github.com/o/r/releases/download/v0.2.0/Kasumi.exe"},
-            {"name":"Kasumi.exe.sha256","browser_download_url":"https://github.com/o/r/releases/download/v0.2.0/Kasumi.exe.sha256"}]}"#;
-        let r = parse_release(body).unwrap();
-        assert_eq!(r.exe_url.as_deref(), Some("https://github.com/o/r/releases/download/v0.2.0/Kasumi.exe"));
-        assert_eq!(r.sha_url.as_deref(), Some("https://github.com/o/r/releases/download/v0.2.0/Kasumi.exe.sha256"));
-    }
-
-    #[test]
-    fn downloads_from_other_addresses_are_ignored() {
-        let body = r#"{"tag_name":"v0.2.0","html_url":"https://github.com/o/r/releases/tag/v0.2.0","assets":[
-            {"name":"Kasumi.exe","browser_download_url":"https://example.com/Kasumi.exe"}]}"#;
-        assert_eq!(parse_release(body).unwrap().exe_url, None);
-    }
-
-    #[test]
-    fn sha256_matches_the_known_digest() {
+    fn sha256_is_the_standards() {
+        // Its published examples: nothing else can vouch for it.
         assert_eq!(sha256_hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
         assert_eq!(sha256_hex(b""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
     }
 
-    #[test]
-    fn a_checksum_line_gives_its_hash() {
-        let hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
-        assert_eq!(parse_sha(&format!("{}  Kasumi.exe\n", hash.to_uppercase())).as_deref(), Some(hash));
-        assert_eq!(parse_sha("not a hash"), None);
-    }
+    proptest! {
+        #![proptest_config(ProptestConfig { failure_persistence: None, ..Default::default() })]
 
-    #[test]
-    fn swapping_in_a_program_keeps_the_old_one_aside() {
-        let dir = std::env::temp_dir().join(format!("kasumi-swap-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let exe = dir.join("Kasumi.exe");
-        std::fs::write(&exe, b"old program").unwrap();
-        swap_in(&exe, b"new program").unwrap();
-        assert_eq!(std::fs::read(&exe).unwrap(), b"new program");
-        assert_eq!(std::fs::read(dir.join("Kasumi.exe.old")).unwrap(), b"old program");
-        assert!(!dir.join("Kasumi.exe.new").exists());
-        // A second update replaces the leftover old file.
-        swap_in(&exe, b"newer program").unwrap();
-        assert_eq!(std::fs::read(dir.join("Kasumi.exe.old")).unwrap(), b"new program");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
+        /// Only a higher version is an update.
+        #[test]
+        fn versions_compare_by_number(a in [0..30u32, 0..30u32, 0..3u32], b in [0..30u32, 0..30u32, 0..3u32], v in any::<bool>()) {
+            // A last zero may be left out.
+            let text = |n: [u32; 3]| if n[2] == 0 { format!("{}.{}", n[0], n[1]) } else { format!("{}.{}.{}", n[0], n[1], n[2]) };
+            prop_assert_eq!(is_newer(&format!("{}{}", if v { "v" } else { "" }, text(a)), &text(b)), a > b);
+        }
 
-    #[test]
-    fn a_failed_swap_leaves_the_program_as_it_was() {
-        let dir = std::env::temp_dir().join(format!("kasumi-swap-missing-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        // No program file to move aside: the swap fails and leaves nothing behind.
-        assert!(swap_in(&dir.join("Kasumi.exe"), b"new").is_err());
-        assert!(!dir.join("Kasumi.exe.new").exists());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-    #[test]
-    fn replies_that_are_not_releases_or_point_elsewhere_are_refused() {
-        assert_eq!(parse_release(r#"{"message":"Not Found"}"#), None);
-        assert_eq!(parse_release("not json"), None);
-        assert_eq!(parse_release(r#"{"tag_name":"v0.2.0","html_url":"https://example.com/x"}"#), None);
-        assert_eq!(parse_release(r#"{"tag_name":"nightly","html_url":"https://github.com/o/r"}"#), None);
+        /// Nothing is ever fetched or opened from anywhere but github.com, whatever a reply says.
+        #[test]
+        fn a_reply_never_leads_elsewhere(
+            page in "(https://github\\.com/|https://github\\.com\\.x\\.io/|http://github\\.com/|https://x\\.io/|file:|)[a-z/@.]{0,12}",
+            link in "(https://github\\.com/|https://github\\.com\\.x\\.io/|http://github\\.com/|https://x@github\\.com/|https://x\\.io/|file:|)[a-z]{0,4}(/releases/download/)?[a-z.]{0,8}",
+            cut in 0..400usize,
+        ) {
+            let body = serde_json::json!({"tag_name": "v9.9", "html_url": page, "assets": [
+                {"name": "Kasumi.exe", "browser_download_url": link}, {"name": "Kasumi.exe.sha256", "browser_download_url": link}]}).to_string();
+            let github = |url: &str| url.starts_with("https://github.com/");
+            let release = parse_release(&body);
+            prop_assert_eq!(release.is_some(), github(&page));
+            if let Some(r) = release {
+                prop_assert_eq!(r.exe_url.is_some(), github(&link) && link.contains("/releases/download/"));
+                prop_assert!(r.exe_url.iter().chain(&r.sha_url).all(|u| github(u)));
+            }
+            // A reply that breaks off is none.
+            if cut < body.len() {
+                prop_assert_eq!(parse_release(&body[..cut]), None);
+            }
+        }
+
+        /// A checksum file gives its hash, or nothing if it isn't one.
+        #[test]
+        fn a_checksum_is_read_whole_or_not_at_all(hash in "[0-9a-fA-F]{60,68}", after in "( {1,2}Kasumi\\.exe)?\n?") {
+            prop_assert_eq!(parse_sha(&format!("{hash}{after}")), (hash.len() == 64).then(|| hash.to_lowercase()));
+        }
+
+        /// Through any run of updates, some of which fail: there is always a whole program, the newest that went in, and
+        /// the one before it aside.
+        #[test]
+        fn an_update_never_leaves_half_a_program(updates in proptest::collection::vec((any::<Vec<u8>>(), any::<bool>()), 1..8)) {
+            let dir = std::env::temp_dir().join(format!("kasumi-swap-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let exe = dir.join("Kasumi.exe");
+            let mut now = b"first".to_vec();
+            std::fs::write(&exe, &now).unwrap();
+            for (new, fails) in updates {
+                // A folder in the way of the staged file.
+                if fails {
+                    std::fs::create_dir(staged_path(&exe)).unwrap();
+                    prop_assert!(swap_in(&exe, &new).is_err());
+                    std::fs::remove_dir(staged_path(&exe)).unwrap();
+                } else {
+                    swap_in(&exe, &new).unwrap();
+                    prop_assert_eq!(&std::fs::read(dir.join("Kasumi.exe.old")).unwrap(), &now);
+                    now = new;
+                }
+                prop_assert_eq!(&std::fs::read(&exe).unwrap(), &now);
+                prop_assert!(!staged_path(&exe).exists());
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

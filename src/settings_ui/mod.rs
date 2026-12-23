@@ -714,8 +714,8 @@ pub fn run(hidden: bool) {
 #[cfg(all(test, debug_assertions))]
 mod tests {
     use super::*;
-    use super::dock::tests::preview_window;
-    use gpui::{ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point, size};
+    use gpui::{TestAppContext, VisualTestContext, px, size};
+    use proptest::prelude::*;
 
     /// The tests share one environment variable (the config path), so they run one at a time.
     static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -762,521 +762,143 @@ mod tests {
         (view, cx)
     }
 
-    fn scroll_at(cx: &mut VisualTestContext, position: gpui::Point<gpui::Pixels>, dy: f32) {
-        cx.simulate_event(ScrollEvent {
-            position,
-            delta: ScrollDelta::Pixels(point(px(0.0), px(dy))),
-            ..Default::default()
-        });
-        draw(cx);
-    }
-
-
-    #[gpui::test]
-    fn the_check_now_button_starts_a_check(cx: &mut TestAppContext) {
-        let _one_at_a_time = serial();
-        // A made-up release, so the check does not reach for the network.
-        // SAFETY: the test holds `serial()`.
-        unsafe { std::env::set_var("KASUMI_FAKE_UPDATE", "9.9.9") };
-        let (settings, cx) = open_settings(cx, SIZE, Page::General);
-        let button = cx.debug_bounds("update-action").expect("the update button");
-        // The pointer arrives first, which starts the hover fade and redraws the button.
-        cx.simulate_mouse_move(button.center(), None, gpui::Modifiers::none());
-        draw(cx);
-        cx.executor().advance_clock(Duration::from_millis(50));
-        draw(cx);
-        cx.simulate_click(button.center(), gpui::Modifiers::none());
-        draw(cx);
-        let state = settings.read_with(cx, |s, _| s.update_state.clone());
-        assert_eq!(state, UpdateState::Checking, "clicking Check now did not start a check");
-        unsafe { std::env::remove_var("KASUMI_FAKE_UPDATE") };
-    }
-
-    #[gpui::test]
-    fn the_icon_beside_the_version_leads_to_the_update(cx: &mut TestAppContext) {
-        let _one_at_a_time = serial();
-        let (settings, cx) = open_settings(cx, SIZE, Page::Widgets);
-        assert!(cx.debug_bounds("update-button").is_none(), "nothing to update to yet");
-        settings.update(cx, |s, cx| {
-            s.update = Some(crate::update::Release { version: "9.9".into(), url: String::new(), exe_url: None, sha_url: None });
-            cx.notify();
-        });
-        draw(cx);
-        let at = |cx: &mut VisualTestContext, name: &'static str| cx.debug_bounds(name).expect(name);
-        let (version, button, preview) = (at(cx, "title-version"), at(cx, "update-button"), at(cx, "preview-toggle"));
-        assert!(version.right() <= button.left() && button.right() <= preview.left(), "{version:?} {button:?} {preview:?}");
-        click(cx, button);
-        assert_eq!(settings.read_with(cx, |s, _| s.page), Page::General);
-        // The notice drops out from under the title bar, and closing it takes it away.
-        settings.update(cx, |s, cx| {
-            s.update_toast = true;
-            cx.notify();
-        });
-        draw(cx);
-        std::thread::sleep(Duration::from_millis(1150));
-        draw(cx);
-        let (bar, notice) = (at(cx, "titlebar"), at(cx, "update-notice"));
-        assert_eq!(notice.top(), bar.bottom() + px(12.0));
-        settings.update(cx, |s, cx| {
-            s.update_toast = false;
-            cx.notify();
-        });
-        draw(cx);
-        std::thread::sleep(Duration::from_millis(700));
-        draw(cx);
-        assert!(cx.debug_bounds("update-notice").is_none(), "it stays after it was closed");
-    }
-
-    #[gpui::test]
-    fn the_theme_page_is_as_tall_as_the_tabs_and_goes_back(cx: &mut TestAppContext) {
-        let _one_at_a_time = serial();
-        let (settings, cx) = open_settings(cx, SIZE, Page::General);
-        let at = cx.debug_bounds("theme-button").expect("the theme row");
-        click(cx, at);
-        std::thread::sleep(Duration::from_millis(400));
-        draw(cx);
-        assert_eq!(settings.read_with(cx, |s, _| (s.page, s.page_content_h.get())), (Page::Themes, GENERAL_H));
-        let page = cx.debug_bounds("theme-page").expect("the themes");
-        let n = crate::theme::list().len();
-        let last = tile(cx, &format!("theme-row-{}", n - 1));
-        assert!(last.bottom() <= page.bottom() - px(11.0) && page.bottom() <= px(WINDOW_H), "the last theme is cut off: {last:?} in {page:?}");
-        let [a, b, c] = [0, 1, 2].map(|i| tile(cx, &format!("theme-row-{i}")));
-        assert!(a.top() == b.top() && c.top() > a.top(), "not two to a row");
-        // Picking one leaves it open; the way back and Esc don't.
-        click(cx, b);
-        assert_eq!(settings.read_with(cx, |s, _| (s.page, s.cfg.theme.clone())), (Page::Themes, crate::theme::list()[1].0.to_string()));
-        cx.simulate_keystrokes("escape");
-        assert_eq!(settings.read_with(cx, |s, _| s.page), Page::General);
-        settings.update(cx, |s, cx| {
-            s.set_page(Page::Themes);
-            cx.notify();
-        });
-        draw(cx);
-        // Once it has slid in.
-        cx.executor().advance_clock(Duration::from_millis(400));
-        std::thread::sleep(Duration::from_millis(400));
-        draw(cx);
-        let back = cx.debug_bounds("theme-back").expect("the way back");
-        click(cx, back);
-        assert_eq!(settings.read_with(cx, |s, _| s.page), Page::General);
-        crate::theme::set("");
-    }
-
-    #[gpui::test]
-    fn the_theme_page_scrolls_when_the_window_is_short(cx: &mut TestAppContext) {
-        let _one_at_a_time = serial();
-        let (settings, cx) = open_settings(cx, (INSPECTOR_W, 420.0), Page::Themes);
-        let first = tile(cx, "theme-row-0");
-        scroll_at(cx, first.center(), -40.0);
-        assert!(tile(cx, "theme-row-0").top() < first.top(), "the themes did not scroll");
-        // The arrow keys keep the picked one in sight.
-        cx.update(|window, cx| settings.update(cx, |s, cx| window.focus(&s.focus, cx)));
-        for _ in 0..8 {
-            cx.simulate_keystrokes("down");
-            draw(cx);
-        }
-        let at = tile(cx, "theme-row-16");
-        assert!(at.top() >= px(0.0) && at.bottom() <= px(420.0), "{at:?}");
-        crate::theme::set("");
-    }
-
-    #[gpui::test]
-    fn the_game_picker_opens_under_the_card_and_closes_on_a_click_elsewhere(cx: &mut TestAppContext) {
-        let _one_at_a_time = serial();
-        let (settings, cx) = open_settings(cx, SIZE, Page::Widgets);
-        let (card, tall) = (cx.debug_bounds("game-button").expect("the game's card"), settings.read_with(cx, |s, _| s.page_content_h.get()));
-        click(cx, card);
-        // It folds out by the real clock.
-        std::thread::sleep(Duration::from_millis(420));
-        draw(cx);
-        let picker = cx.debug_bounds("game-picker").expect("the picker");
-        assert!(picker.origin == card.origin && picker.size.width == card.size.width && picker.bottom() > card.bottom(), "{picker:?} at {card:?}");
-        assert_eq!(settings.read_with(cx, |s, _| s.page_content_h.get()), tall, "it lies over the cards");
-        cx.simulate_click(point(card.center().x, px(WINDOW_H - 4.0)), gpui::Modifiers::none());
-        cx.executor().advance_clock(Duration::from_millis(400));
-        draw(cx);
-        assert!(!settings.read_with(cx, |s, _| s.game_open), "a click elsewhere left it open");
-        // A click on something behind it only closes it.
-        click(cx, card);
-        let (switch, on) = (cx.debug_bounds("overlay-power").expect("the overlay's switch"), settings.read_with(cx, |s, _| s.cfg.enabled));
-        click(cx, switch);
-        assert!(settings.read_with(cx, |s, _| s.game_closing && s.cfg.enabled == on));
-    }
 
     /// The bounds of a style's tile in the open picker.
     fn tile(cx: &mut VisualTestContext, name: &str) -> gpui::Bounds<gpui::Pixels> {
         cx.debug_bounds(Box::leak(name.to_string().into_boxed_str())).unwrap_or_else(|| panic!("no tile {name}"))
     }
 
-    fn click(cx: &mut VisualTestContext, at: gpui::Bounds<gpui::Pixels>) {
-        cx.simulate_click(at.center(), gpui::Modifiers::none());
-        draw(cx);
+    /// Anything of the page still on its way.
+    fn moving(s: &Settings) -> bool {
+        s.shape_turning() || s.flips.moving() || s.shown.moving() || s.row_slides.moving() || s.game_fold.moving() || s.switches.borrow().values().any(Fade::moving)
+    }
+
+    #[derive(Clone, Debug)]
+    enum Step {
+        Click(&'static str),
+        /// A figure's row dragged onto another's.
+        Drag(usize, usize),
+        Escape,
+        /// Lets it all come to rest first; the other steps follow at once, half way through whatever moves.
+        Rest,
+    }
+
+    fn step() -> impl Strategy<Value = Step> {
+        let click = |names: &[&'static str]| proptest::sample::select(names.to_vec()).prop_map(Step::Click);
+        prop_oneof![
+            4 => click(&["overlay-power", "shape-card", "shape-bar", "fps-kind", "frame-kind", "vram-kind", "ram-kind"]),
+            4 => proptest::sample::select(BarGroup::ALL.to_vec()).prop_map(|g| Step::Click(Box::leak(format!("figure-{}", g.key()).into_boxed_str()))),
+            2 => click(&["tab-0", "tab-1", "game-button", "theme-button", "theme-row-1", "theme-row-4", "theme-back"]),
+            2 => (0..9usize, 0..9usize).prop_map(|(a, b)| Step::Drag(a, b)),
+            1 => Just(Step::Escape),
+            2 => Just(Step::Rest),
+        ]
+    }
+
+    /// Draws only the frames the page asks for, as on the screen, until it asks for none. Then nothing may be on its way:
+    /// it would stay there half done.
+    fn rest(settings: &gpui::Entity<Settings>, cx: &mut VisualTestContext) {
         cx.executor().advance_clock(Duration::from_millis(400));
-        draw(cx);
-    }
-
-    #[gpui::test]
-    fn the_shapes_can_be_picked_and_the_preview_is_as_big_as_the_stage_takes_it_to_be(cx: &mut TestAppContext) {
-        let _one_at_a_time = serial();
-        let (settings, cx) = open_settings(cx, SIZE, Page::Widgets);
-        let mut beside = preview_window(&settings, 900.0, cx);
-        let tiles = |cx: &mut VisualTestContext| ["shape-card", "shape-bar"].map(|name| tile(cx, name));
-        let first = tiles(cx);
-        assert!(first[0].right() <= first[1].left() && first[0].top() == first[1].top(), "{first:?}");
-        for (at, style) in [(first[1], PanelStyle::Bar), (first[0], PanelStyle::Card)] {
-            click(cx, at);
-            // The change runs by the real clock.
-            std::thread::sleep(Duration::from_millis(340));
-            draw(cx);
-            draw(&mut beside);
-            let (cfg, k) = settings.read_with(cx, |s, _| (s.cfg.clone(), s.screen.k));
-            assert_eq!(cfg.style, style);
-            assert_eq!(tiles(cx), first, "the tiles stay put");
-            let shown = beside.debug_bounds("preview-panel").expect("the preview").size;
-            let (w, h) = cfg.panel_size();
-            assert!((shown.height.as_f32() - h * k).abs() < 1.5 && (shown.width.as_f32() - w * k).abs() < 1.5, "{style:?}: {shown:?}, {w} x {h} at {k}");
-        }
-    }
-
-    #[gpui::test]
-    fn a_dragged_row_moves_in_the_list_and_the_others_make_way(cx: &mut TestAppContext) {
-        let _serial = serial();
-        let (settings, cx) = open_settings(cx, SIZE, Page::Widgets);
-        settings.update(cx, |s: &mut Settings, cx| {
-            s.cfg.style = PanelStyle::Bar;
-            cx.notify();
-        });
-        draw(cx);
-        let order = settings.read_with(cx, |s, _| s.cfg.bar_order());
-        assert_eq!(order[..3], [BarGroup::Api, BarGroup::Fps, BarGroup::Frame]);
-        let rows = [cx.debug_bounds("figure-api").unwrap(), cx.debug_bounds("figure-fps").unwrap(), cx.debug_bounds("figure-frame").unwrap()];
-        let ticked = settings.read_with(cx, |s, _| s.cfg.group_on(BarGroup::Api));
-        let from = point(rows[0].left() + px(60.0), rows[0].center().y);
-        cx.simulate_mouse_down(from, MouseButton::Left, gpui::Modifiers::none());
-        draw(cx);
-        let by = rows[2].top() - rows[0].top();
-        // Off the list to the side: it only goes up and down.
-        for i in 1..=8 {
-            cx.simulate_mouse_move(from + point(px(200.0), by) * (i as f32 / 8.0), MouseButton::Left, gpui::Modifiers::none());
+        cx.run_until_parked();
+        let until = std::time::Instant::now() + Duration::from_secs(3);
+        while cx.update(|window, cx| window.simulate_next_frame(cx)) > 0 {
+            assert!(std::time::Instant::now() < until, "it never comes to rest");
+            std::thread::sleep(Duration::from_millis(15));
             draw(cx);
         }
-        assert_eq!(cx.debug_bounds("figure-api").unwrap().origin, rows[2].origin, "under the pointer");
-        std::thread::sleep(Duration::from_millis(320));
-        draw(cx);
-        assert_eq!(cx.debug_bounds("figure-fps").unwrap().origin, rows[0].origin, "the others have moved up");
-        cx.simulate_mouse_up(from + point(px(0.0), by), MouseButton::Left, gpui::Modifiers::none());
-        std::thread::sleep(Duration::from_millis(320));
-        draw(cx);
-        assert_eq!(cx.debug_bounds("figure-api").unwrap().origin, rows[2].origin);
-        settings.read_with(cx, |s, _| {
-            assert_eq!(s.cfg.bar_order()[..3], [BarGroup::Fps, BarGroup::Frame, BarGroup::Api]);
-            assert_eq!(s.cfg.group_on(BarGroup::Api), ticked, "letting go is no click");
-            assert_eq!(Config::load().bar_order(), s.cfg.bar_order());
-        });
-        // A plain click still switches a figure.
-        let lows = cx.debug_bounds("figure-lows").unwrap();
-        cx.simulate_click(point(lows.left() + px(60.0), lows.center().y), gpui::Modifiers::none());
-        settings.read_with(cx, |s, _| assert_eq!(s.cfg.group_on(BarGroup::Lows), Some(true)));
+        assert!(!settings.read_with(cx, |s, _| moving(s)), "it stopped drawing half way through a change");
     }
 
-    /// Drags the stats panel from where it is, by the point `hold` of the way along it, to `to` (units on the mock
-    /// screen) and drops it there.
-    fn drag_panel(settings: &gpui::Entity<Settings>, cx: &mut VisualTestContext, hold: f32, to: (f32, f32)) -> Config {
-        let (from, to) = settings.read_with(cx, |s, _| {
-            let (sc, (ox, oy), (w, h)) = (s.screen, s.stage_at, s.cfg.panel_size());
-            let (x, y) = sc.origin(Part::Panel, &s.cfg);
-            let at = |x: f32, y: f32| point(px(ox + sc.left + x * sc.k), px(oy + sc.top + y * sc.k));
-            (at(x + hold * w, y + h / 2.0), at(to.0, to.1))
-        });
-        cx.simulate_mouse_down(from, MouseButton::Left, gpui::Modifiers::none());
-        for i in 1..=8 {
-            cx.simulate_mouse_move(from + (to - from) * (i as f32 / 8.0), MouseButton::Left, gpui::Modifiers::none());
-            draw(cx);
-        }
-        cx.simulate_mouse_up(to, MouseButton::Left, gpui::Modifiers::none());
-        // The widgets glide by the real clock.
-        std::thread::sleep(Duration::from_millis(320));
-        draw(cx);
-        settings.read_with(cx, |s, _| s.cfg.clone())
-    }
-
-    #[gpui::test]
-    fn a_bar_dragged_to_an_edge_becomes_a_notch_and_comes_off_again(cx: &mut TestAppContext) {
+    #[gpui::property_test(config = ProptestConfig { cases: 12, max_shrink_iters: 60, failure_persistence: None, ..Default::default() })]
+    fn any_run_of_clicks_and_drags_does_what_it_says(cx: &mut TestAppContext, #[strategy = proptest::collection::vec(step(), 1..25)] steps: Vec<Step>) {
         let _one_at_a_time = serial();
         let (settings, cx) = open_settings(cx, SIZE, Page::Widgets);
-        let mut beside = preview_window(&settings, 900.0, cx);
-        let cx = &mut beside;
-        draw(cx);
-        settings.update(cx, |s, cx| {
-            (s.cfg.style, s.cfg.bar_y) = (PanelStyle::Bar, 0.5);
-            cx.notify();
-        });
-        draw(cx);
-        let near = drag_panel(&settings, cx, 0.5, (800.0, 45.0));
-        assert_eq!((near.notched(), near.panel_spot()), (false, (0.5, 0.0)), "near the edge it is still a Bar");
-        let top = drag_panel(&settings, cx, 0.5, (800.0, 5.0));
-        assert_eq!((top.notched(), top.panel_spot()), (true, (0.5, 0.0)));
-        assert_eq!(top.bar_groups(), near.bar_groups());
-        // Along the edge, held at its side, to a corner of the bottom one.
-        let corner = drag_panel(&settings, cx, 0.9, (1590.0, 890.0));
-        assert_eq!((corner.notched(), corner.panel_spot()), (true, (1.0, 1.0)));
-        let shown = cx.debug_bounds("preview-panel").expect("the preview");
-        let (sc, (ox, oy)) = settings.read_with(cx, |s, _| (s.screen, s.stage_at));
-        assert!((shown.right().as_f32() - (ox + sc.left + sc.w * sc.k)).abs() < 1.5 && (shown.bottom().as_f32() - (oy + sc.top + sc.h * sc.k)).abs() < 1.5, "{shown:?} is not in the corner");
-        let off = drag_panel(&settings, cx, 0.5, (800.0, 450.0));
-        assert_eq!((off.notched(), off.panel_spot()), (false, (0.5, 0.5)));
-        assert_eq!((off.notch_x, off.notch_bottom), (1.0, true), "the Notch keeps its own spot");
-    }
-
-    #[gpui::test]
-    fn widgets_swap_places_or_make_room_when_one_is_dropped_on_them(cx: &mut TestAppContext) {
-        let _one_at_a_time = serial();
-        let (settings, cx) = open_settings(cx, SIZE, Page::Widgets);
-        let mut beside = preview_window(&settings, 900.0, cx);
-        let cx = &mut beside;
-        draw(cx);
-        settings.update(cx, |s, cx| {
-            (s.cfg.pacing.shown, s.cfg.latency.shown) = (true, true);
-            cx.notify();
-        });
-        draw(cx);
-        let apart = |settings: &gpui::Entity<Settings>, cx: &mut VisualTestContext| {
-            settings.read_with(cx, |s, _| {
-                for (a, b) in [(Part::Panel, Part::Pacing), (Part::Panel, Part::Latency), (Part::Pacing, Part::Latency)] {
-                    assert!(!s.screen.overlap(a, b, &s.cfg), "{a:?} covers {b:?}");
+        for step in steps {
+            let (before, page, open, still) = settings.read_with(cx, |s, _| (s.cfg.clone(), s.page, s.game_open, !moving(s)));
+            let mut want = before.clone();
+            match step {
+                Step::Click(name) => {
+                    let Some(at) = cx.debug_bounds(name).map(|b| b.center()) else { continue };
+                    // On the open picker itself: another matter.
+                    if cx.debug_bounds("game-picker").is_some_and(|p| p.contains(&at)) {
+                        continue;
+                    }
+                    cx.simulate_click(at, gpui::Modifiers::none());
+                    draw(cx);
+                    // Under the open picker a click only closes that.
+                    let mut want_page = page;
+                    if !open {
+                        match name {
+                            "overlay-power" => want.enabled = !want.enabled,
+                            "shape-card" => want.style = PanelStyle::Card,
+                            "shape-bar" => want.style = PanelStyle::Bar,
+                            "fps-kind" => want.fps_shown = want.fps_shown.next(),
+                            "frame-kind" => want.bar_frame_hitch = !want.bar_frame_hitch,
+                            "vram-kind" => want.bar_vram_system = !want.bar_vram_system,
+                            "ram-kind" => want.bar_ram_system = !want.bar_ram_system,
+                            "tab-0" => want_page = Page::TABS[0],
+                            "tab-1" => want_page = Page::TABS[1],
+                            "theme-button" => want_page = Page::Themes,
+                            "theme-back" => want_page = Page::General,
+                            "theme-row-1" => want.theme = crate::theme::list()[1].0.to_string(),
+                            "theme-row-4" => want.theme = crate::theme::list()[4].0.to_string(),
+                            _ => {
+                                if let Some(g) = BarGroup::ALL.into_iter().find(|g| name.ends_with(&format!("-{}", g.key()))) {
+                                    want.toggle_group(g);
+                                }
+                            }
+                        }
+                    }
+                    let (cfg, page) = settings.read_with(cx, |s, _| (s.cfg.clone(), s.page));
+                    // While the list of figures changes, a row can be half closed, with another in its place.
+                    let sure = still || matches!(name, "overlay-power" | "shape-card" | "shape-bar");
+                    if sure {
+                        assert!(cfg == want && page == want_page, "{name}: {page:?} {cfg:?}");
+                    }
                 }
-            })
-        };
-        // From the top left onto frame pacing, at the bottom right: they swap.
-        let to = drag_panel(&settings, cx, 0.5, (1500.0, 800.0));
-        assert_eq!((to.panel_spot(), (to.pacing.pos_x, to.pacing.pos_y)), ((1.0, 1.0), (0.0, 0.0)));
-        assert_eq!((to.latency.pos_x, to.latency.pos_y), (0.0, 1.0), "what is not in the way stays");
-        apart(&settings, cx);
-        // Onto latency, over where frame pacing is too.
-        drag_panel(&settings, cx, 0.5, (200.0, 450.0));
-        apart(&settings, cx);
-        // A click moves nothing.
-        let before = settings.read_with(cx, |s, _| s.cfg.clone());
-        let at = cx.debug_bounds("preview-panel").expect("the preview");
-        // Pressed, with the pointer not quite still, it is no drag yet; let go, its card says so.
-        cx.simulate_mouse_down(at.center(), MouseButton::Left, gpui::Modifiers::none());
-        cx.simulate_mouse_move(at.center() + point(px(1.0), px(1.0)), MouseButton::Left, gpui::Modifiers::none());
-        assert!(settings.read_with(cx, |s, _| s.drag.as_ref().is_some_and(|d| !d.moved)));
-        cx.simulate_mouse_up(at.center(), MouseButton::Left, gpui::Modifiers::none());
-        assert_eq!(settings.read_with(cx, |s, _| s.cfg.clone()), before);
-        assert_eq!(settings.read_with(cx, |s, _| s.part_flash.map(|(p, _)| p)), Some(Part::Panel));
-    }
-
-    #[gpui::test]
-    fn the_list_of_figures_stays_put_as_the_shape_changes(cx: &mut TestAppContext) {
-        let _one_at_a_time = serial();
-        let (settings, cx) = open_settings(cx, SIZE, Page::Widgets);
-        let mut rows = |style: PanelStyle| {
-            let list = settings.update(cx, |s, cx| {
-                s.cfg.style = style;
-                cx.notify();
-                s.cfg.group_list()
-            });
-            draw(cx);
-            list.into_iter().map(|g| tile(cx, &format!("figure-{}", g.key()))).collect::<Vec<_>>()
-        };
-        let card = rows(PanelStyle::Card);
-        let mut lines: Vec<_> = card.iter().map(|r| r.top()).collect();
-        lines.sort_by(|a, b| a.as_f32().total_cmp(&b.as_f32()));
-        lines.dedup();
-        let bar = rows(PanelStyle::Bar);
-        assert_eq!(bar.iter().map(|r| r.top()).collect::<Vec<_>>(), lines, "as many lines, in the same places, so the window keeps its height");
-        assert!(card.iter().enumerate().all(|(i, a)| card[..i].iter().all(|b| !a.intersects(b))), "{card:?}");
-        // The last one, in the Bar alone.
-        click(cx, bar[bar.len() - 1]);
-        let after = settings.read_with(cx, |s, _| s.cfg.clone());
-        assert_eq!((after.bar_limit, after.show_verdict), (false, true));
-    }
-
-    #[gpui::test]
-    fn the_fps_row_picks_which_frame_rate_shows_in_both_shapes(cx: &mut TestAppContext) {
-        let _one_at_a_time = serial();
-        let (settings, cx) = open_settings(cx, SIZE, Page::Widgets);
-        for style in [PanelStyle::Bar, PanelStyle::Card] {
-            settings.update(cx, |s, cx| {
-                s.cfg.style = style;
-                cx.notify();
-            });
-            draw(cx);
-            for want in [FpsShown::Screen, FpsShown::Real, FpsShown::Both] {
-                let at = cx.debug_bounds("fps-kind").expect("the FPS row's box");
-                click(cx, at);
-                assert_eq!(settings.read_with(cx, |s, _| s.cfg.fps_shown), want, "{style:?}");
+                Step::Drag(a, b) => {
+                    let rows = before.movable();
+                    let (from, to) = (rows[a % rows.len()], rows[b % rows.len()]);
+                    if open || !still || from == to || page != Page::Widgets {
+                        continue;
+                    }
+                    let [a, b] = [from, to].map(|g| tile(cx, &format!("figure-{}", g.key())).center());
+                    cx.simulate_mouse_down(a, MouseButton::Left, gpui::Modifiers::none());
+                    for i in 1..=4 {
+                        cx.simulate_mouse_move(a + (b - a) * (i as f32 / 4.0), MouseButton::Left, gpui::Modifiers::none());
+                        draw(cx);
+                    }
+                    cx.simulate_mouse_up(b, MouseButton::Left, gpui::Modifiers::none());
+                    draw(cx);
+                    want.move_group(from, to);
+                    let cfg = settings.read_with(cx, |s, _| s.cfg.clone());
+                    assert_eq!(cfg.movable(), want.movable(), "{from:?} onto {to:?}");
+                    assert!(cfg.group_list().iter().all(|g| cfg.group_on(*g) == want.group_on(*g)), "letting go is no click");
+                }
+                Step::Escape => {
+                    cx.update(|window, cx| settings.update(cx, |s, cx| window.focus(&s.focus, cx)));
+                    cx.simulate_keystrokes("escape");
+                    draw(cx);
+                    assert!(settings.read_with(cx, |s, _| s.cfg == before && s.page != Page::Themes), "Esc leaves the themes, and changes nothing");
+                }
+                Step::Rest => rest(&settings, cx),
             }
-        }
-    }
-
-    #[gpui::test]
-    fn the_window_keeps_its_height_while_the_shape_changes(cx: &mut TestAppContext) {
-        let _one_at_a_time = serial();
-        let (settings, cx) = open_settings(cx, SIZE, Page::Widgets);
-        let before = settings.read_with(cx, |s, _| s.page_content_h.get());
-        for name in ["shape-bar", "shape-card"] {
-            let at = tile(cx, name);
-            click(cx, at);
-            for _ in 0..8 {
-                std::thread::sleep(Duration::from_millis(40));
+            // The overlay reads the file: it has to say the same at any moment.
+            settings.read_with(cx, |s, _| assert_eq!(Config::load_from(&s.path), s.cfg));
+            if settings.read_with(cx, |s, _| s.page) != page {
+                settings.update(cx, |s, cx| {
+                    s.prev_page = None;
+                    cx.notify();
+                });
                 draw(cx);
-                assert_eq!(settings.read_with(cx, |s, _| s.page_content_h.get()), before, "{name}");
             }
         }
-    }
-
-    #[gpui::test]
-    fn a_dragged_widget_jumps_onto_a_spot_and_comes_loose_again(cx: &mut TestAppContext) {
-        let _one_at_a_time = serial();
-        let (settings, cx) = open_settings(cx, SIZE, Page::Widgets);
-        let mut beside = preview_window(&settings, 900.0, cx);
-        let cx = &mut beside;
-        draw(cx);
-        let (screen, cfg) = settings.read_with(cx, |s, _| (s.screen, s.cfg.clone()));
-        let there = Config { pos_x: 1.0, pos_y: 0.0, ..cfg };
-        let (x, y) = screen.origin(Part::Panel, &there);
-        settings.update(cx, |s, _| {
-            s.screen = screen;
-            let from = screen.origin(Part::Panel, &s.cfg);
-            s.pick_up(Part::Panel, from);
-            let mut on = |dx: f32| {
-                s.drag_to((x - dx, y));
-                s.drag.as_ref().expect("the drag").on_spot
-            };
-            assert_eq!([200.0, 60.0, 30.0, 60.0, 80.0].map(&mut on), [false, false, true, true, false]);
-            // The overlay went along, and goes back if the widget is taken back.
-            let file = |s: &Settings| { let c = Config::load_from(&s.path); (c.pos_x, c.pos_y) };
-            assert_eq!((file(s), s.cfg.pos_x), ((1.0, 0.0), 0.0));
-            s.drag_to(from);
-            assert_eq!(file(s), (0.0, 0.0));
+        rest(&settings, cx);
+        settings.read_with(cx, |s, _| {
+            assert_eq!(s.page_content_h.get(), GENERAL_H, "{:?} is as tall as the others", s.page);
+            assert_eq!(s.switch_at("enabled", 0, s.cfg.enabled), s.cfg.enabled as u8 as f32, "the switch shows something else");
+            assert!(s.cfg.group_list().into_iter().all(|g| s.shown.seen(&s.cfg, g) == s.cfg.group_on(g).unwrap_or(true) as u8 as f32));
         });
-    }
-
-    #[gpui::test]
-    fn a_figures_box_changes_what_it_counts_and_shows_only_while_the_figure_does(cx: &mut TestAppContext) {
-        let _one_at_a_time = serial();
-        let (settings, cx) = open_settings(cx, SIZE, Page::Widgets);
-        settings.update(cx, |s, cx| {
-            (s.cfg.style, s.cfg.bar_notch) = (PanelStyle::Bar, false);
-            cx.notify();
-        });
-        draw(cx);
-        let at = cx.debug_bounds("vram-kind").expect("the VRAM row's box");
-        click(cx, at);
-        let cfg = settings.read_with(cx, |s, _| s.cfg.clone());
-        assert!(cfg.bar_vram_system, "the box did not change what VRAM counts");
-        assert_eq!(cfg.bar_group_on(BarGroup::Vram), Some(true), "the click went through to the row");
-        // On the way to the Card they fade; there they are gone.
-        let boxes = ["frame-kind", "vram-kind", "ram-kind"];
-        settings.update(cx, |s, cx| {
-            s.cfg.style = PanelStyle::Card;
-            s.shape_since = Some(std::time::Instant::now());
-            cx.notify();
-        });
-        draw(cx);
-        for name in boxes {
-            assert!(cx.debug_bounds(name).is_some(), "{name} vanished at once");
-        }
-        settings.update(cx, |s, cx| {
-            s.shape_since = None;
-            cx.notify();
-        });
-        draw(cx);
-        for name in boxes {
-            assert!(cx.debug_bounds(name).is_none(), "the Card still has {name}");
-        }
-        settings.update(cx, |s, cx| {
-            s.cfg.style = PanelStyle::Bar;
-            s.cfg.toggle_bar_group(BarGroup::Vram);
-            cx.notify();
-        });
-        draw(cx);
-        assert!(cx.debug_bounds("vram-kind").is_none(), "a figure that is off still has its box");
-    }
-
-    #[gpui::test]
-    fn the_title_bar_fits_the_window_without_overlap(cx: &mut TestAppContext) {
-        let _one_at_a_time = serial();
-        let (_settings, cx) = open_settings(cx, SIZE, Page::Widgets);
-        let bar = cx.debug_bounds("titlebar").expect("the title bar");
-        let drag = cx.debug_bounds("title-drag").expect("the title drag area");
-        let logo = cx.debug_bounds("title-logo").expect("the logo");
-        let name = cx.debug_bounds("title-name").expect("the name");
-        let preview = cx.debug_bounds("preview-toggle").expect("the preview button");
-        let min = cx.debug_bounds("caption-min").expect("minimize");
-        let close = cx.debug_bounds("caption-close").expect("close");
-        assert_eq!(bar.size.height, px(TITLEBAR_H), "the title bar is not the normal height");
-        assert_eq!(TITLEBAR_H, 38.0, "the title bar height is not the standard 38 px");
-        assert!(bar.left() >= px(0.0) && bar.right() <= px(341.0), "the title bar is not in the 341 px column");
-        // The version and full-size buttons all fit.
-        let version = cx.debug_bounds("title-version").expect("the version");
-        assert!(version.right() <= drag.right(), "the version spills past the drag area");
-        assert!(logo.size.width <= px(20.0) && logo.size.height <= px(20.0), "the logo is bigger than 20 px: {:?}", logo.size);
-        assert!(logo.right() <= drag.right(), "the logo spills past the drag area");
-        assert!(name.right() <= drag.right(), "the name spills past the drag area");
-        // The pieces sit side by side with no overlap.
-        let pieces = [drag, preview, min, close];
-        assert!(cx.debug_bounds("caption-max").is_none(), "the window has a maximise button");
-        for pair in pieces.windows(2) {
-            assert!(pair[0].right() <= pair[1].left(), "{} overlaps {}: {:?} then {:?}", "title bar piece", "the next piece", pair[0], pair[1]);
-        }
-        assert!(close.right() <= px(341.0), "the close button spills past the 341 px column");
-        // The overlay's switch sits right under the bar.
-        let power = cx.debug_bounds("overlay-power").expect("the overlay switch");
-        assert!(power.top() >= bar.bottom() && power.right() <= px(341.0), "the overlay switch is not in the column: {power:?}");
-    }
-
-    #[gpui::test]
-    fn the_window_opens_as_tall_as_the_settings_tab_needs(cx: &mut TestAppContext) {
-        let _one_at_a_time = serial();
-        let (settings, cx) = open_settings(cx, SIZE, Page::General);
-        draw(cx);
-        assert_eq!(settings.read_with(cx, |s, _| s.page_content_h.get()), GENERAL_H);
-    }
-
-    #[gpui::test]
-    fn both_tabs_are_as_tall(cx: &mut TestAppContext) {
-        let _one_at_a_time = serial();
-        let (settings, cx) = open_settings(cx, SIZE, Page::Widgets);
-        draw(cx);
-        assert_eq!(settings.read_with(cx, |s, _| s.page_content_h.get()), GENERAL_H, "Widgets against Settings");
-    }
-
-    #[gpui::test]
-    fn the_corner_drags_the_preview_to_another_size(cx: &mut TestAppContext) {
-        let _one_at_a_time = serial();
-        let (settings, cx) = open_settings(cx, SIZE, Page::Widgets);
-        let mut beside = preview_window(&settings, 1400.0, cx);
-        let cx = &mut beside;
-        draw(cx);
-        let from = cx.debug_bounds("preview-corner").expect("the corner").center();
-        cx.simulate_mouse_down(from, MouseButton::Left, gpui::Modifiers::none());
-        for (dx, want) in [(100.0, 812.0), (250.0, 962.0), (-600.0, 420.0), (88.0, 800.0)] {
-            cx.simulate_mouse_move(from + point(px(dx), px(-300.0)), MouseButton::Left, gpui::Modifiers::none());
-            draw(cx);
-            assert_eq!(settings.read_with(cx, |s, _| s.cfg.preview_w), want);
-        }
-        cx.simulate_mouse_up(from, MouseButton::Left, gpui::Modifiers::none());
-        assert_eq!(Config::load().preview_w, 800.0);
-        // Let go, it stays as it is.
-        cx.simulate_mouse_move(from, None, gpui::Modifiers::none());
-        assert_eq!(settings.read_with(cx, |s, _| s.cfg.preview_w), 800.0);
-        // Reset brings back the size it comes with, and leaves the preview open or closed.
-        settings.update_in(cx, |s, window, cx| s.reset(window, cx));
-        let cfg = Config::load();
-        assert_eq!((cfg.preview_w, cfg.compact), (Config::default().preview_w, false));
-    }
-
-    #[gpui::test]
-    fn the_switch_at_the_top_switches_the_overlay(cx: &mut TestAppContext) {
-        let _one_at_a_time = serial();
-        let (settings, cx) = open_settings(cx, SIZE, Page::Widgets);
-        for want in [false, true] {
-            let at = cx.debug_bounds("overlay-power").expect("the overlay's switch");
-            click(cx, at);
-            assert_eq!(settings.read_with(cx, |s, _| s.cfg.enabled), want);
-        }
+        crate::theme::set("");
     }
 }

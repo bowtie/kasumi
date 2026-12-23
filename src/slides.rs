@@ -104,30 +104,30 @@ pub fn beneath(lead: (f32, f32), (start, length): (f32, f32)) -> f32 {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_new_order_has_them_slide_from_where_they_are() {
-        let (mut s, t) = (Slides::default(), Instant::now());
-        s.step(&[('a', 0.0), ('b', 10.0), ('c', 30.0)], t);
-        assert!(!s.moving());
-        // Wider, or one more: at once.
-        s.step(&[('a', 0.0), ('b', 12.0), ('x', 20.0), ('c', 40.0)], t);
-        assert_eq!((s.moving(), s.at('c')), (false, Some(40.0)));
-        s.step(&[('b', 0.0), ('a', 20.0), ('x', 28.0), ('c', 40.0)], t);
-        assert_eq!((s.at('a'), s.at('b'), s.moves('c'), s.lead()), (Some(0.0), Some(12.0), false, Some('a')));
-        s.step(&[('b', 0.0), ('a', 20.0), ('x', 28.0), ('c', 40.0)], t + TIME / 4);
-        let half = s.at('a').unwrap();
-        assert!(half > 5.0 && half < 19.0, "{half}");
-        // Back again on its way: from there, no jump.
-        s.step(&[('a', 0.0), ('b', 12.0), ('x', 28.0), ('c', 40.0)], t + TIME / 4);
-        assert!((s.at('a').unwrap() - half).abs() < 0.01);
-        s.step(&[('a', 0.0), ('b', 12.0), ('x', 28.0), ('c', 40.0)], t + TIME * 2);
-        assert_eq!((s.at('a'), s.at('b'), s.moving()), (Some(0.0), Some(12.0), false));
-    }
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig { failure_persistence: None, ..Default::default() })]
 
-    #[test]
-    fn what_is_passed_over_goes_and_comes_back() {
-        assert_eq!(beneath((0.0, 10.0), (10.0, 20.0)), 1.0);
-        assert_eq!(beneath((5.0, 10.0), (10.0, 20.0)), 0.5);
-        assert_eq!(beneath((15.0, 10.0), (10.0, 20.0)), 0.0);
+        /// Put in one order after another at any moment, each goes on from where it is and gets to its place.
+        #[test]
+        fn a_slide_never_jumps_or_stops_short(steps in proptest::collection::vec((0usize..6, 0usize..6, 0u64..320), 1..30)) {
+            let mut now = Instant::now();
+            let mut order: Vec<usize> = (0..6).collect();
+            let places = |order: &[usize]| order.iter().enumerate().map(|(i, &k)| (k, i as f32 * 10.0)).collect::<Vec<_>>();
+            let mut s = Slides::default();
+            s.step(&places(&order), now);
+            for (from, to, ms) in steps {
+                let before: Vec<_> = (0..6).map(|k| s.at(k).unwrap()).collect();
+                let k = order.remove(from);
+                order.insert(to, k);
+                s.step(&places(&order), now);
+                assert!((0..6).all(|k| (s.at(k).unwrap() - before[k]).abs() < 0.001), "a jump: {before:?}");
+                now += Duration::from_millis(ms);
+                s.step(&places(&order), now);
+                assert!((0..6).all(|k| s.offset(k) == 0.0 || s.moves(k)), "one stopped short");
+                s.step(&places(&order), now + TIME);
+                assert!(!s.moving() && (0..6).all(|k| s.offset(k) == 0.0), "not there in time");
+                now += TIME;
+            }
+        }
     }
 }

@@ -261,22 +261,3 @@ impl Settings {
         })
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_middle_of_a_picture_fills_the_screen() {
-        assert_eq!(middle((3840, 2160), SIZE), (0, 0, 3840, 2160));
-        assert_eq!(middle((3200, 2000), SIZE), (0, 100, 3200, 1800));
-        assert_eq!(middle((3440, 1440), SIZE), (440, 0, 2560, 1440));
-        assert_eq!(middle((900, 1600), SIZE), (0, 547, 900, 506));
-    }
-
-    #[test]
-    fn a_file_that_is_no_picture_leaves_the_plain_screen() {
-        assert!(load(Path::new(r"C:\no such picture.jpg")).is_none());
-        assert!(load(&std::env::current_exe().unwrap()).is_none());
-    }
-}

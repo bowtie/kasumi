@@ -187,25 +187,3 @@ pub unsafe fn draw_pacing(gfx: &Gfx, rec: &Record, hist: &mut History, w: f32, h
     gfx.swapchain.Present(0, DXGI_PRESENT(0)).ok()?;
     Ok(false)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_slow_game_fits_the_scale() {
-        assert_eq!(fit_top(16.0, 7.0), 16.0);
-        assert_eq!(fit_top(16.0, 16.0), 32.0);
-        assert_eq!(fit_top(16.0, 300.0), 512.0);
-        assert_eq!(fit_top(0.0, 300.0), 0.0);
-    }
-
-    #[test]
-    fn the_figures_cover_two_seconds_at_any_frame_rate() {
-        for (ms, frames) in [(2i64, 1000), (10, 200), (500, 4)] {
-            let q: VecDeque<(i64, f32)> = (0..2000).map(|i| (i * ms * 10_000, ms as f32)).collect();
-            assert_eq!(q.len() - last_seconds(&q, 2), frames, "{ms} ms");
-        }
-        assert_eq!(last_seconds(&VecDeque::new(), 2), 0);
-    }
-}

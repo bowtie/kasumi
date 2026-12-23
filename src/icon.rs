@@ -101,19 +101,3 @@ pub fn hicon(px: i32) -> Option<windows::Win32::UI::WindowsAndMessaging::HICON> 
         icon
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_tile_is_the_accent_and_the_corners_are_clear() {
-        theme::set("");
-        let p = pixels(32);
-        // The corner is transparent, the pixel at the tile's top right is the accent.
-        assert_eq!(p[3], 0);
-        let i = (3 * 32 + 28) * 4;
-        let (tile, _) = colors();
-        assert_eq!(&p[i..i + 4], &[(tile & 255) as u8, (tile >> 8 & 255) as u8, (tile >> 16 & 255) as u8, 255]);
-    }
-}

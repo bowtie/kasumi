@@ -120,36 +120,25 @@ pub fn width(groups: &[BarGroup], notch: bool, cfg: &Config) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{PANEL_WINDOW_WIDTH, PanelStyle};
+    use proptest::prelude::*;
 
-    #[test]
-    fn a_notch_row_sits_nearer_its_edge() {
-        assert_eq!([None, Some(false), Some(true)].map(lift), [0.0, -1.0, 1.0]);
-    }
+    proptest! {
+        #![proptest_config(ProptestConfig { failure_persistence: None, ..Default::default() })]
 
-    #[test]
-    fn the_bar_fits_the_window_with_everything_on() {
-        for notch in [false, true] {
-            let mut c = Config { style: PanelStyle::Bar, bar_notch: notch, ..Config::default() };
-            for g in GROUPS {
-                if c.bar_group_on(g) == Some(false) {
-                    c.toggle_bar_group(g);
+        /// Any saved order, with figures missing, repeated or unknown: each figure is in it once, the saved ones in the
+        /// order they were saved.
+        #[test]
+        fn any_saved_order_has_every_figure_once(saved in proptest::collection::vec(proptest::option::of(0..GROUPS.len()), 0..14)) {
+            let c = Config { bar_order: saved.iter().map(|i| i.map_or("nonsense", |i| GROUPS[i].key()).to_string()).collect(), ..Config::default() };
+            let order = c.bar_order();
+            prop_assert!(order.len() == GROUPS.len() && GROUPS.iter().all(|g| order.contains(g)), "{:?}", order);
+            let mut kept: Vec<BarGroup> = Vec::new();
+            for g in saved.into_iter().flatten().map(|i| GROUPS[i]) {
+                if !kept.contains(&g) {
+                    kept.push(g);
                 }
             }
-            assert_eq!(c.bar_groups(), GROUPS, "its own order until it is changed");
-            let (w, h) = c.panel_size();
-            assert!(w > 500.0 && w < PANEL_WINDOW_WIDTH, "{w}");
-            assert_eq!(h, sizes(notch).height);
+            prop_assert_eq!(order.into_iter().filter(|g| kept.contains(g)).collect::<Vec<_>>(), kept);
         }
-    }
-
-    #[test]
-    fn a_group_missing_from_a_saved_order_goes_where_it_usually_is() {
-        let c = Config { bar_order: ["latency", "fps", "frame", "gpu"].map(String::from).to_vec(), ..Config::default() };
-        let order = c.bar_order();
-        let at = |g| order.iter().position(|o| *o == g).unwrap();
-        assert_eq!(at(BarGroup::Lows), at(BarGroup::Frame) + 1);
-        assert_eq!(at(BarGroup::Cpu), at(BarGroup::Gpu) + 1);
-        assert_eq!(order.len(), GROUPS.len());
     }
 }

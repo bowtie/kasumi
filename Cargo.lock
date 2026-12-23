@@ -3083,6 +3083,7 @@ dependencies = [
  "gpui-component",
  "gpui_platform",
  "png",
+ "proptest",
  "serde",
  "serde_json",
  "windows 0.62.2",

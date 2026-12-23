@@ -937,284 +937,156 @@ impl Config {
 mod tests {
     use super::*;
 
-    #[test]
-    fn bar_groups_follow_the_chosen_order() {
-        let mut c = Config::default();
-        assert_eq!(c.bar_order()[0], BarGroup::Api, "the API leads by default");
-        c.move_group(BarGroup::Latency, BarGroup::Fps);
-        let order = c.bar_order();
-        assert_eq!(order.iter().position(|&g| g == BarGroup::Latency), Some(1));
-        assert_eq!(order.len(), crate::design::GROUPS.len());
-        c.bar_order.push("nonsense".into());
-        c.bar_order.push("fps".into());
-        assert_eq!(c.bar_order(), order, "unknown and repeated keys are ignored");
-        assert_eq!(c.bar_groups()[0], BarGroup::Api);
+    use proptest::prelude::*;
+
+    #[derive(Clone, Debug)]
+    enum Step {
+        Style(bool),
+        Notch(bool),
+        Toggle(BarGroup),
+        Move(BarGroup, BarGroup),
+        Drop(f32, f32),
+        /// Keys no version of Kasumi wrote, or ones already there.
+        Odd(BarGroup),
+        Reopen,
     }
 
-    #[test]
-    fn the_notch_goes_to_the_corners_and_the_middle_of_the_top_and_bottom_edges() {
-        let mut c = Config::default();
-        c.style = PanelStyle::Bar;
-        c.bar_notch = true;
-        let work = (0, 0, 1920, 1080);
-        assert_eq!(c.panel_position(work, 800, 40, 1.0), (560, 0));
-        c.set_panel_spot((0.5, 1.0));
-        assert!(c.notch_bottom);
-        assert_eq!(c.panel_position(work, 800, 40, 1.0), (560, 1040));
-        c.set_panel_spot((1.0, 0.5));
-        assert!(c.notch_bottom, "a drop in the middle keeps the edge");
-        assert_eq!(c.panel_position(work, 800, 40, 1.0), (1120, 1040));
-        assert_eq!(c.attached(), [false, false, true, true]);
-        c.set_panel_spot((0.0, 0.0));
-        assert_eq!(c.panel_position(work, 800, 40, 1.0), (0, 0));
-        assert_eq!(c.attached(), [true, true, false, false]);
-        c.bar_notch = false;
-        assert_eq!(c.attached(), [false; 4], "the bar floats");
-        let mut odd: Config = serde_json::from_str(r#"{"notch_x": 0.8}"#).unwrap();
-        odd.sanitize();
-        assert_eq!(odd.notch_x, 1.0);
-        assert_eq!(serde_json::from_str::<Config>("{}").unwrap().notch_x, 0.5, "older files keep it centred");
+    fn step() -> impl Strategy<Value = Step> {
+        let group = || proptest::sample::select(BarGroup::ALL.to_vec());
+        prop_oneof![
+            1 => any::<bool>().prop_map(Step::Style),
+            1 => any::<bool>().prop_map(Step::Notch),
+            4 => group().prop_map(Step::Toggle),
+            4 => (group(), group()).prop_map(|(a, b)| Step::Move(a, b)),
+            1 => (0.0..=1.0f32, 0.0..=1.0f32).prop_map(|(x, y)| Step::Drop(x, y)),
+            1 => group().prop_map(Step::Odd),
+            1 => Just(Step::Reopen),
+        ]
     }
 
-    #[test]
-    fn the_notch_is_the_bar_with_the_same_figures() {
-        let mut c = Config { style: PanelStyle::Bar, ..Config::default() };
-        assert!(!c.bar_groups().contains(&BarGroup::Lows), "lows start off: the Card has them");
-        assert_eq!(c.bar_group_on(BarGroup::Fps), None, "the fps always shows");
-        c.toggle_bar_group(BarGroup::Lows);
-        c.move_group(BarGroup::Latency, BarGroup::Api);
-        let groups = c.bar_groups();
-        assert_eq!(groups[0], BarGroup::Latency);
-        c.bar_notch = true;
-        assert_eq!(c.bar_groups(), groups);
+    fn in_style(c: &Config, style: PanelStyle) -> Config {
+        Config { style, ..c.clone() }
     }
 
-    #[test]
-    fn older_files_keep_the_figures_of_the_notch_if_that_was_in_use() {
-        let path = std::env::temp_dir().join(format!("kasumi-config-notch-{}.json", std::process::id()));
-        let load = |notch: bool| {
-            let text = format!(
-                r#"{{"style": "bar", "design": "chips", "bar_notch": {notch}, "bar_shown": ["gpu", "cpu"], "notch_shown": ["vram"], "notch_limit": false, "notch_order": ["gpu"], "design_orders": {{"notch-chips": ["vram", "fps"], "notch-small": ["fps"]}}}}"#
-            );
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 200, failure_persistence: None, ..Default::default() })]
+
+        /// The Card and the Bar each keep their own ticks, order and spot through anything done to either, the panel
+        /// stays on the screen, and what is saved comes back the same.
+        #[test]
+        fn any_run_of_changes_keeps_the_settings_right(steps in proptest::collection::vec(step(), 1..40)) {
+            let path = std::env::temp_dir().join(format!("kasumi-config-steps-{}.json", std::process::id()));
+            let styles = [PanelStyle::Card, PanelStyle::Bar];
+            let mut c = Config::default();
+            // What is to be on, and in which order, for each shape.
+            let mut on = styles.map(|s| BarGroup::ALL.map(|g| in_style(&c, s).group_on(g)));
+            let mut order = [BarGroup::HARDWARE.to_vec(), crate::design::GROUPS.to_vec()];
+            for step in steps {
+                let now = (c.style == PanelStyle::Bar) as usize;
+                match step.clone() {
+                    Step::Style(bar) => c.style = styles[bar as usize],
+                    Step::Notch(notch) => c.bar_notch = notch,
+                    Step::Toggle(g) => {
+                        c.toggle_group(g);
+                        let i = BarGroup::ALL.iter().position(|a| *a == g).unwrap();
+                        on[now][i] = on[now][i].map(|on| !on);
+                    }
+                    Step::Move(from, to) => {
+                        c.move_group(from, to);
+                        let order = &mut order[now];
+                        if let (Some(a), Some(b)) = (order.iter().position(|g| *g == from), order.iter().position(|g| *g == to)) {
+                            let g = order.remove(a);
+                            order.insert(b, g);
+                        }
+                    }
+                    Step::Drop(x, y) => {
+                        let other = in_style(&c, styles[1 - now]).panel_spot();
+                        c.set_panel_spot((x, y));
+                        prop_assert_eq!(in_style(&c, styles[1 - now]).panel_spot(), other);
+                        // A notch dropped between its places goes to the nearest.
+                        c.sanitize();
+                    }
+                    Step::Odd(g) => {
+                        for order in [&mut c.bar_order, &mut c.card_order] {
+                            if !order.is_empty() {
+                                order.extend(["nonsense".to_string(), g.key().to_string()]);
+                            }
+                        }
+                    }
+                    Step::Reopen => {
+                        c.save_to(&path).unwrap();
+                        prop_assert_eq!(&Config::load_from(&path), &c);
+                    }
+                }
+                for (i, style) in styles.into_iter().enumerate() {
+                    let c = in_style(&c, style);
+                    prop_assert_eq!(BarGroup::ALL.map(|g| c.group_on(g)), on[i], "{:?} after {:?}", style, step);
+                    prop_assert_eq!(&c.movable(), &order[i], "{:?} after {:?}", style, step);
+                    let (w, h) = c.panel_size();
+                    prop_assert!(w > 0.0 && w <= PANEL_WINDOW_WIDTH && h > 0.0, "{:?} is {} x {}", style, w, h);
+                    let (x, y) = c.panel_position((0, 0, 1920, 1080), w as i32, h as i32, 1.0);
+                    prop_assert!(x >= 0 && y >= 0 && x + w as i32 <= 1920 && y + h as i32 <= 1080, "{:?} at {}, {}", style, x, y);
+                }
+            }
+            let _ = std::fs::remove_file(&path);
+        }
+
+        /// A file cut short or with something else written in it still opens, with nothing out of range.
+        #[test]
+        fn a_damaged_file_still_opens(at in 0.0..1.0f64, with in "[ -~]{0,12}", cut in any::<bool>()) {
+            let path = std::env::temp_dir().join(format!("kasumi-config-damaged-{}.json", std::process::id()));
+            let mut text = serde_json::to_string_pretty(&Config::default()).unwrap();
+            let at = (text.len() as f64 * at) as usize;
+            if cut { text.truncate(at) } else { text.insert_str(at, &with) }
             std::fs::write(&path, text).unwrap();
-            Config::load_from(&path)
-        };
-        let c = load(true);
-        assert_eq!((c.bar_groups(), c.bar_limit), (vec![BarGroup::Vram, BarGroup::Fps], false));
-        c.save_to(&path).unwrap();
-        assert_eq!(Config::load_from(&path), c, "saved, it is no older file any more");
-        let c = load(false);
-        assert_eq!((c.bar_groups(), c.bar_limit), (vec![BarGroup::Fps, BarGroup::Gpu, BarGroup::Cpu], true));
-        for (figures, shown) in [(r#""gpu", "framegen""#, FpsShown::Both), (r#""gpu""#, FpsShown::Screen)] {
-            std::fs::write(&path, format!(r#"{{"style": "bar", "show_framegen": true, "bar_shown": [{figures}]}}"#)).unwrap();
             let c = Config::load_from(&path);
-            assert_eq!((c.fps_shown, c.bar_shown), (shown, vec![String::from("gpu")]));
+            let mut sound = c.clone();
+            sound.sanitize();
+            prop_assert_eq!(c, sound);
+            let _ = std::fs::remove_file(&path);
         }
-        let _ = std::fs::remove_file(&path);
-    }
 
-    #[test]
-    fn each_style_has_its_own_spot_and_the_notch_sticks_to_an_edge() {
-        let work = (0, 0, 1920, 1080);
-        let mut c = Config::default();
-        assert_eq!(c.style, PanelStyle::Card);
-        assert_eq!(c.panel_spot(), (0.0, 0.0), "the card starts top left");
-        c.style = PanelStyle::Bar;
-        assert_eq!(c.panel_spot(), (0.5, 0.0), "the bar starts top centre");
-        c.set_panel_spot((1.0, 1.0));
-        c.style = PanelStyle::Card;
-        assert_eq!(c.panel_spot(), (0.0, 0.0), "moving the bar leaves the card alone");
-        c.style = PanelStyle::Bar;
-        c.bar_notch = true;
-        c.set_panel_spot((0.5, 0.5));
-        assert_eq!(c.panel_position(work, 600, 34, 1.0), (660, 0), "centred and flush with the top edge");
-    }
+        /// Files of older versions, with whatever figures were picked: the shape in use keeps its own, numbers out of range
+        /// come back in, and once saved the file is no older one any more.
+        #[test]
+        fn an_older_file_keeps_what_was_picked(
+            bar in proptest::sample::subsequence(crate::design::GROUPS.to_vec(), 0..=9),
+            notched in proptest::sample::subsequence(crate::design::GROUPS.to_vec(), 0..=9),
+            notch in any::<bool>(), limits in any::<[bool; 2]>(), opacity in -9.0..9.0f32, x in -9.0..9.0f32,
+        ) {
+            let path = std::env::temp_dir().join(format!("kasumi-config-older-{}.json", std::process::id()));
+            let text = serde_json::json!({
+                "style": "bar", "bar_notch": notch, "bar_shown": keys(&bar), "notch_shown": keys(&notched), "bar_limit": limits[0], "notch_limit": limits[1],
+                "opacity": opacity, "pacing": {"shown": true, "pos_x": x}, "osd_rate": "2s", "monitor": "primary", "frosted_glass": true,
+            });
+            std::fs::write(&path, text.to_string()).unwrap();
+            let c = Config::load_from(&path);
+            let picked = if notch { &notched } else { &bar };
+            for g in crate::design::GROUPS {
+                prop_assert_eq!(c.bar_groups().contains(&g), g == BarGroup::Fps || picked.contains(&g), "{:?}", g);
+            }
+            prop_assert_eq!(c.bar_limit, limits[notch as usize]);
+            prop_assert!((TRANSPARENT..=1.0).contains(&c.opacity) && (0.0..=1.0).contains(&c.pacing.pos_x) && c.pacing.shown);
+            c.save_to(&path).unwrap();
+            prop_assert_eq!(Config::load_from(&path), c);
+            let _ = std::fs::remove_file(&path);
+        }
 
-    #[test]
-    fn missing_or_corrupt_config_falls_back_to_defaults_and_round_trips() {
-        let dir = std::env::temp_dir().join(format!("kasumi-config-test-{}", std::process::id()));
-        let path = dir.join("config.json");
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(Config::load_from(&path), Config::default());
-
-        let mut c = Config::default();
-        c.enabled = false;
-        c.opacity = 0.9;
-        c.pos_x = 0.5;
-        c.pos_y = 1.0;
-        c.show_graph = false;
-        c.show_ram = false;
-        c.save_to(&path).unwrap();
-        assert_eq!(Config::load_from(&path), c);
-
-        std::fs::write(&path, "{ not json").unwrap();
-        assert_eq!(Config::load_from(&path), Config::default());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_file_with_the_old_update_rate_still_loads() {
-        let c: Config = serde_json::from_str(r#"{"osd_rate": "2s", "show_ram": false}"#).unwrap();
-        assert_eq!(c, Config { show_ram: false, ..Config::default() });
-        assert!(!serde_json::to_string(&c).unwrap().contains("osd_rate"));
-    }
-
-    #[test]
-    fn old_fields_are_ignored_and_values_clamped() {
-        let path = std::env::temp_dir().join(format!("kasumi-config-clamp-{}.json", std::process::id()));
-        let old = r#"{"opacity": 9.0, "offset_x": 140.0, "monitor": "primary", "frosted_glass": true, "show_ram": false}"#;
-        std::fs::write(&path, old).unwrap();
-        let c = Config::load_from(&path);
-        assert_eq!(c.opacity, 1.0);
-        assert!(!c.show_ram);
-        assert_eq!(c.pos_x, 0.0);
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn panel_sits_on_corners_and_edges_with_the_margin() {
-        let mut c = Config::default();
-        let work = (0, 0, 1920, 1080);
-        for (fx, want_x) in [(0.0, 20), (0.5, 750), (1.0, 1480)] {
-            for (fy, want_y) in [(0.0, 20), (0.5, 362), (1.0, 704)] {
-                c.pos_x = fx;
-                c.pos_y = fy;
-                assert_eq!(c.panel_position(work, 420, 356, 1.0), (want_x, want_y));
+        /// Whatever keys are given to whichever actions: each action has the last one given to it, no two have the same,
+        /// and Windows can take every one of them.
+        #[test]
+        fn hotkeys_never_clash(sets in proptest::collection::vec((0..4usize, any::<[bool; 4]>(), "[a-z0-9]|f[0-9]{1,2}|pageup|shift|"), 1..20)) {
+            let mut h = Hotkeys::default();
+            for (i, [ctrl, alt, shift, win], key) in sets {
+                let Some(text) = hotkey_text(ctrl, alt, shift, win, &key) else { continue };
+                let (mods, _) = parse_hotkey(&text).unwrap();
+                prop_assert_eq!([MOD_CONTROL, MOD_ALT, MOD_SHIFT, MOD_WIN].map(|m| mods & m != 0), [ctrl, alt, shift, win]);
+                h.set(HotkeyAction::ALL[i], text.clone());
+                prop_assert_eq!(h.get(HotkeyAction::ALL[i]), &text);
+                h.migrate();
+                let all = HotkeyAction::ALL.map(|a| h.get(a).to_string());
+                prop_assert!((0..4).all(|a| all[a].is_empty() || !all[a + 1..].contains(&all[a])), "{:?}", all);
             }
         }
-        // A monitor to the right of the primary, at 150% scale: margin 30 px.
-        c.pos_x = 1.0;
-        c.pos_y = 0.0;
-        assert_eq!(c.panel_position((1920, 0, 4480, 1440), 630, 534, 1.5), (4480 - 30 - 630, 30));
-    }
-
-    #[test]
-    fn styles_size_the_panel_from_the_shown_sections() {
-        let mut c = Config::default();
-        assert_eq!(c.style, PanelStyle::Card, "old files and new installs get the card");
-        assert_eq!(c.panel_size(), (PANEL_WIDTH, c.panel_height()));
-
-        let old: Config = serde_json::from_str(r#"{"style": "minimal"}"#).unwrap();
-        assert_eq!(old.style, PanelStyle::Card, "the removed minimal style loads as the card");
-
-        c.style = PanelStyle::Bar;
-        let all = c.panel_size().0;
-        assert!(all > 500.0 && all < PANEL_WINDOW_WIDTH, "every section fits the window: {all}");
-        let gpu = crate::design::group_width(BarGroup::Gpu, &c) + crate::design::gap(BarGroup::Gpu, BarGroup::Cpu);
-        c.toggle_bar_group(BarGroup::Gpu);
-        assert!((c.panel_size().0 - (all - gpu)).abs() < 0.01, "a switched-off section leaves the bar");
-        c.bar_shown = keys(&BarGroup::ALL);
-        let every = c.panel_size().0;
-        assert!(every < PANEL_WINDOW_WIDTH, "every group at once fits the window: {every}");
-        assert_eq!(c.panel_size().1, crate::design::sizes(false).height);
-        c.show_graph = false;
-        assert!(c.bar_groups().contains(&BarGroup::Fps), "fps always shows");
-
-        // The style is saved by name.
-        let text = serde_json::to_string(&c).unwrap();
-        assert!(text.contains(r#""style":"bar""#), "{text}");
-    }
-
-    #[test]
-    fn the_card_and_the_bar_keep_their_own_ticks() {
-        for style in [PanelStyle::Bar, PanelStyle::Card] {
-            let mut c = Config { style, ..Config::default() };
-            for g in c.group_list() {
-                let before = c.clone();
-                c.toggle_group(g);
-                // A switch that is offered does something, and only in this shape.
-                assert_eq!(c != before, before.group_on(g).is_some(), "{style:?} {g:?}");
-                let style = if style == PanelStyle::Card { PanelStyle::Bar } else { PanelStyle::Card };
-                let other = |c: &Config| Config { style, ..c.clone() }.group_on(g);
-                assert_eq!(other(&c), other(&before), "{g:?}");
-            }
-        }
-        let bar = Config { style: PanelStyle::Bar, ..Config::default() };
-        let mut lists = [Config::default().group_list(), bar.group_list()].map(|l| l.len());
-        lists[0] -= 3; // Those that share a line.
-        assert_eq!(lists[0], lists[1], "as many lines");
-    }
-
-    #[test]
-    fn a_card_with_nothing_under_the_frame_section_ends_below_it() {
-        let mut c = Config::default();
-        for f in [&mut c.show_gpu, &mut c.show_cpu, &mut c.show_vram, &mut c.show_ram, &mut c.show_latency, &mut c.show_spike, &mut c.show_verdict] {
-            *f = false;
-        }
-        assert_eq!(c.panel_height(), 54.0 + 128.0 + 14.0);
-        c.show_spike = true;
-        assert!(c.panel_height() > 54.0 + 128.0 + 14.0, "the spike alone has its row");
-        c.show_api = false;
-        assert_eq!(c.card_layout().section_top, 54.0, "the display mode keeps the top line");
-        c.show_mode = false;
-        assert_eq!(c.card_layout().section_top, 14.0, "nothing above the frame section");
-    }
-
-    #[test]
-    fn the_cards_rows_change_places_among_themselves() {
-        let mut c = Config::default();
-        c.move_group(BarGroup::Ram, BarGroup::Gpu);
-        assert_eq!(c.card_rows(), [BarGroup::Ram, BarGroup::Gpu, BarGroup::Cpu, BarGroup::Vram]);
-        assert_eq!(c.group_list()[6..10], c.card_rows());
-        let before = c.clone();
-        c.move_group(BarGroup::Lows, BarGroup::Gpu);
-        assert_eq!(c, before, "the others stay");
-        assert_eq!(c.bar_order(), Config::default().bar_order(), "nor does the Bar change");
-    }
-
-    #[test]
-    fn widgets_round_trip_and_old_files_get_the_defaults() {
-        let path = std::env::temp_dir().join(format!("kasumi-config-widgets-{}.json", std::process::id()));
-        std::fs::write(&path, r#"{"opacity": 0.8, "pacing": {"shown": true, "pos_x": 7.0}}"#).unwrap();
-        let c = Config::load_from(&path);
-        assert!(c.show_panel, "files from before the widgets keep the panel");
-        assert!(c.pacing.shown);
-        assert_eq!(c.pacing.pos_x, 1.0, "clamped");
-        assert!(!c.latency.shown);
-        assert!(c.show_spike, "files from before the spike show it");
-        assert!(c.start_in_tray, "files from before the tray option start in the tray");
-        c.save_to(&path).unwrap();
-        assert_eq!(Config::load_from(&path), c);
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn hotkeys_parse_and_come_from_key_presses() {
-        assert_eq!(parse_hotkey("Ctrl+Shift+F11"), Some((MOD_CONTROL | MOD_SHIFT, 0x7A)));
-        assert_eq!(parse_hotkey("alt+k"), Some((MOD_ALT, b'K' as u32)));
-        assert_eq!(parse_hotkey("F9"), Some((0, 0x78)), "function keys can stand alone");
-        assert_eq!(parse_hotkey("Shift+K"), None, "a letter needs Ctrl, Alt or Win");
-        assert_eq!(parse_hotkey("Ctrl+"), None);
-        assert_eq!(parse_hotkey("Ctrl+K+L"), None);
-        assert_eq!(parse_hotkey(""), None);
-        assert_eq!(hotkey_text(true, false, true, false, "f8").as_deref(), Some("Ctrl+Shift+F8"));
-        assert_eq!(hotkey_text(false, true, false, false, "pageup").as_deref(), Some("Alt+PageUp"));
-        assert_eq!(hotkey_text(false, false, false, false, "k"), None);
-        assert_eq!(hotkey_text(true, false, false, false, "shift"), None);
-        for action in HotkeyAction::ALL {
-            assert!(parse_hotkey(Hotkeys::default().get(action)).is_some(), "{action:?} default parses");
-        }
-    }
-
-    #[test]
-    fn the_first_defaults_move_to_the_new_ones_but_chosen_keys_stay() {
-        let old = Hotkeys { toggle: "Ctrl+Shift+F11".into(), panel: "Ctrl+Shift+F8".into(), pacing: "Ctrl+Shift+F9".into(), latency: "Ctrl+Shift+F10".into() };
-        let mut h = old.clone();
-        h.migrate();
-        assert_eq!(h, Hotkeys::default());
-        let mut mine = Hotkeys { toggle: "Ctrl+Shift+F11".into(), panel: "Alt+P".into(), ..old };
-        mine.migrate();
-        assert_eq!(mine.panel, "Alt+P");
-        assert_eq!(mine.toggle, "Ctrl+Shift+F11");
-    }
-
-    #[test]
-    fn a_key_moves_to_the_last_action_given_it() {
-        let mut h = Hotkeys::default();
-        h.set(HotkeyAction::Panel, "Alt+K".into());
-        assert_eq!(h.panel, "Alt+K");
-        assert_eq!(h.toggle, "", "toggle lost its key");
-        h.set(HotkeyAction::Pacing, String::new());
-        assert_eq!(h.pacing, "");
     }
 }

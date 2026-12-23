@@ -270,12 +270,3 @@ pub unsafe fn create_layer(sh: &Shared, parent: &IDCompositionVisual, w: u32, h:
     sh.dcomp.Commit()?;
     create_gfx(sh, swapchain, dc, None, visual)
 }
-
-/// Something to draw to without a window, for the tests.
-#[cfg(test)]
-pub unsafe fn offscreen(w: u32, h: u32) -> Result<Gfx> {
-    let sh = create_shared()?;
-    let (swapchain, dc) = create_swapchain_dc(&sh, w, h, 1.0)?;
-    let visual = sh.dcomp.CreateVisual()?;
-    create_gfx(&sh, swapchain, dc, None, visual)
-}

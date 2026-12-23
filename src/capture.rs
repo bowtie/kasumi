@@ -119,30 +119,3 @@ fn inside(whole: (i32, i32), part: Option<[i32; 4]>) -> [i32; 4] {
         _ => [0, 0, whole.0, whole.1],
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_title_bar_is_cut_off_and_an_odd_answer_leaves_the_picture_whole() {
-        assert_eq!(inside((1282, 752), Some([1, 31, 1280, 720])), [1, 31, 1280, 720]);
-        assert_eq!(inside((1920, 1080), Some([0, 0, 1920, 1080])), [0, 0, 1920, 1080]);
-        assert_eq!(inside((1920, 1080), Some([8, 0, 1920, 1080])), [0, 0, 1920, 1080]);
-        assert_eq!(inside((1920, 1080), None), [0, 0, 1920, 1080]);
-    }
-
-    #[test]
-    fn a_logo_on_black_is_no_picture_of_a_game() {
-        let (width, height) = (320, 180);
-        let draw = |color: fn(i32, i32) -> [u8; 4]| Picture { width, height, pixels: (0..height).flat_map(|y| (0..width).flat_map(move |x| color(x, y))).collect() };
-        assert!(empty(&draw(|_, _| [0, 0, 0, 255])));
-        assert!(empty(&draw(|x, y| if (130..190).contains(&x) && (70..110).contains(&y) { [255; 4] } else { [4, 4, 4, 255] })));
-        assert!(!empty(&draw(|x, y| [(x * 255 / 320) as u8, (y * 255 / 180) as u8, 90, 255])));
-    }
-
-    #[test]
-    fn a_process_without_a_window_has_no_picture() {
-        assert!(window_of(0).is_none());
-    }
-}

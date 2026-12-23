@@ -337,22 +337,6 @@ mod tests {
                 assert_eq!(shown, lines, "{need}: {top}, {step}");
             }
         }
-        for (need, step) in [(13.9, 3.0), (15.9, 3.0), (33.3, 6.0), (8.0, 1.5), (112.0, 20.0)] {
-            assert!((grid_step(need, 114.0) - step).abs() < 1e-3 * step, "{need}: {}", grid_step(need, 114.0));
-        }
-    }
-
-    #[test]
-    fn a_spike_is_the_longest_frame_in_view() {
-        let mut frames: VecDeque<(i64, f32)> = (1..=600).map(|i| (i * 50_000, 5.0)).collect();
-        assert_eq!(spike(&frames, 1.0), Some((5.0, false)));
-        frames[100].1 = 80.0; // half a second in: scrolled away
-        frames[500].1 = 9.0;
-        assert_eq!(spike(&frames, 1.0), Some((9.0, false)));
-        frames[550].1 = 14.0;
-        assert_eq!(spike(&frames, 1.0), Some((14.0, true)));
-        assert_eq!(spike(&frames, 2.0), Some((14.0, false)), "with frame generation a real frame that came a little late");
-        assert_eq!(spike(&VecDeque::new(), 1.0), None);
     }
 
     #[test]

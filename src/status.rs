@@ -152,24 +152,26 @@ fn version_string(path: &str, key: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
-    #[test]
-    fn recent_games_are_listed_once_latest_first() {
-        let mut live = Live::default();
-        let g = |exe: &str| RecentGame { name: exe.into(), exe: exe.into(), path: format!("C:\\games\\{exe}") };
-        for i in 0..10 {
-            live.note(g(&format!("game{i}.exe")));
+    proptest! {
+        #![proptest_config(ProptestConfig { failure_persistence: None, ..Default::default() })]
+
+        /// Whatever is played: the last game is on top, none is listed twice, and there are never too many.
+        #[test]
+        fn recent_games_are_listed_once_latest_first(games in proptest::collection::vec((0..20u32, any::<bool>(), any::<bool>()), 1..60)) {
+            let mut live = Live::default();
+            let mut want: Vec<String> = Vec::new();
+            for (n, upper, known) in games {
+                let exe = if upper { format!("GAME{n}.EXE") } else { format!("game{n}.exe") };
+                live.note(RecentGame { name: exe.clone(), exe: exe.clone(), path: if known { format!("C:\\games\\{exe}") } else { String::new() } });
+                if known {
+                    want.retain(|e| !e.eq_ignore_ascii_case(&exe));
+                    want.insert(0, exe);
+                    want.truncate(RECENT_MAX);
+                }
+                prop_assert_eq!(live.recent.iter().map(|g| g.exe.clone()).collect::<Vec<_>>(), want.clone());
+            }
         }
-        live.note(g("GAME5.exe"));
-        assert_eq!(live.recent.len(), RECENT_MAX);
-        assert_eq!(live.recent[0].exe, "GAME5.exe");
-        assert_eq!(live.recent.iter().filter(|r| r.exe.eq_ignore_ascii_case("game5.exe")).count(), 1);
-    }
-
-    #[test]
-    fn games_without_a_path_are_not_listed() {
-        let mut live = Live::default();
-        live.note(RecentGame { name: "pid 1772".into(), exe: "pid 1772.exe".into(), path: String::new() });
-        assert!(live.recent.is_empty());
     }
 }

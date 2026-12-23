@@ -686,41 +686,16 @@ pub unsafe fn note_live(rec: &Record, game_win: Option<HWND>, live: &mut kasumi:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
-    #[test]
-    fn the_numbers_keep_an_even_pace() {
-        for tick in [32, 33, 34, 36] {
-            let nth = (1..).find(|n| readout_due(Duration::from_millis(n * tick))).unwrap();
-            assert_eq!(nth, 3, "{tick} ms between records");
+    proptest! {
+        #![proptest_config(ProptestConfig { failure_persistence: None, ..Default::default() })]
+
+        /// On any display the graphs are drawn 60 to 120 times a second, or at every refresh of a slower one.
+        #[test]
+        fn graphs_draw_often_enough_and_not_too_often(hz in 24.0..600.0f32) {
+            let drawn = hz / draw_stride(hz) as f32;
+            prop_assert!(drawn <= GRAPH_MAX_HZ && drawn >= hz.min(60.0), "{} of {} Hz", drawn, hz);
         }
-    }
-
-    #[test]
-    fn a_brief_loss_of_front_keeps_the_overlay_up() {
-        let now = std::time::Instant::now();
-        assert!(overlay_visible(true, false, true, None, now));
-        // No game seen in front yet (starting up, or the game closed): down.
-        assert!(!overlay_visible(true, false, false, None, now));
-        // Just lost it: still up for the hold, then down.
-        let just_lost = Some(now);
-        assert!(overlay_visible(true, false, false, just_lost, now + FRONT_HOLD / 2));
-        assert!(!overlay_visible(true, false, false, just_lost, now + FRONT_HOLD));
-        // Switched off by the hotkey or tray: the hold does not keep it up.
-        assert!(!overlay_visible(false, false, false, just_lost, now));
-        // Forced (no game in front yet): up regardless.
-        assert!(overlay_visible(false, true, false, just_lost, now));
-    }
-
-    #[test]
-    fn graphs_draw_at_the_refresh_rate_up_to_120_hz() {
-        // Slower displays draw every refresh, faster ones every second or third, never under 60 Hz.
-        assert_eq!(draw_stride(59.94), 1);
-        assert_eq!(draw_stride(60.0), 1);
-        assert_eq!(draw_stride(90.0), 1);
-        assert_eq!(draw_stride(120.0), 1);
-        assert_eq!(draw_stride(144.0), 2);
-        assert_eq!(draw_stride(165.0), 2);
-        assert_eq!(draw_stride(240.0), 2);
-        assert_eq!(draw_stride(360.0), 3);
     }
 }

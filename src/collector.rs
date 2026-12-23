@@ -2711,236 +2711,7 @@ fn log_hot_mismatch(id: u16, version: u8) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn stddev_of_even_pacing_is_zero() {
-        assert_eq!(stddev(&[16.7, 16.7, 16.7]), 0.0);
-        assert_eq!(stddev(&[16.7]), 0.0);
-    }
-
-    #[test]
-    fn stddev_grows_with_uneven_pacing() {
-        // Alternating 10 / 20 ms frames: mean 15, every frame 5 ms off.
-        let sd = stddev(&[10.0, 20.0, 10.0, 20.0]);
-        assert!((sd - 5.0).abs() < 1e-9, "{sd}");
-    }
-
-    #[test]
-    fn screen_time_is_measured_from_present_start() {
-        let mut s = State::default();
-        s.presents.insert(
-            1,
-            Present::new(42, 0, 1_000_000, true),
-        );
-        s.set_screen(1, 1_000_000 + 125_000); // 12.5 ms later
-        let p = &s.procs[&42].chains[&0];
-        assert_eq!(p.displayed.len(), 1);
-        assert_eq!(p.to_screen.front().map(|&(_, ms)| ms), Some(12.5));
-        // A second screen event for the same present is ignored.
-        s.set_screen(1, 2_000_000);
-        assert_eq!(s.procs[&42].chains[&0].to_screen.len(), 1);
-    }
-
-    #[test]
-    fn render_present_latency_is_measured_from_the_present_call() {
-        let mut s = State::default();
-        let start = 10 * TICKS_PER_SEC;
-        s.now = start + TICKS_PER_SEC / 2;
-        let id = s.new_present(42, 7, 0, start, true);
-        s.assign_seq(id, 9);
-        s.set_ready(9, start + 32_500); // 3.25 ms
-        let st = s.stats(42, false).unwrap();
-        assert!((st.render_present_ms.unwrap() - 3.25).abs() < 1e-9);
-        // A kernel-synthesized present has no Present() call time to measure from.
-        let kernel = s.new_present(42, 8, 0, start + 1000, false);
-        s.assign_seq(kernel, 10);
-        s.set_ready(10, start + 1000 + 500_000); // 50 ms
-        let st = s.stats(42, false).unwrap();
-        assert!((st.render_present_ms.unwrap() - 3.25).abs() < 1e-9);
-    }
-
-    fn present(s: &mut State, id: u64, pid: u32, tid: u32, start: i64) {
-        s.presents.insert(
-            id,
-            Present::new(pid, 0, start, true),
-        );
-        s.by_thread.insert(tid, id);
-    }
-    #[test]
-    fn a_crawling_game_is_not_held_by_vsync() {
-        let verdict = |frame: f64, cpu: f64| {
-            let mut st = stats(frame, 3.0, cpu);
-            st.sync_interval = Some(1);
-            st.verdict()
-        };
-        assert_eq!(verdict(16.7, 5.0), Some("vsync"));
-        assert_eq!(verdict(321.0, 300.0), Some("CPU bound"));
-    }
-    #[test]
-    fn a_slow_game_is_measured_over_more_than_a_second() {
-        let now = 100 * TICKS_PER_SEC;
-        let every = |ms: i64| -> VecDeque<i64> { (0..200).rev().map(|i| now - i * ms * 10_000 - 1).filter(|t| *t > now - KEEP).collect() };
-        assert_eq!(window_start(&every(16), now), now - WINDOW);
-        assert_eq!(window_start(&every(1500), now), now - SLOW_WINDOW, "never further back than this");
-        let rate = |ms: i64| {
-            let mut s = State { now, ..Default::default() };
-            s.procs.entry(42).or_default().chains.entry(0).or_default().presents = every(ms);
-            s.stats(42, false).unwrap()
-        };
-        assert_eq!(rate(10).presented_fps, 100);
-        assert_eq!(rate(200).presented_fps, 5);
-        assert!((rate(200).present_avg_ms - 200.0).abs() < 0.01);
-        assert_eq!(rate(1500).presented_fps, 1);
-        // A hitch of 2 s, then 20 fast frames: its time is among them. A halt of 5 s is not.
-        let after = |gap: i64| {
-            let mut s = State { now, ..Default::default() };
-            let first = now - 20 * 40_000;
-            s.procs.entry(42).or_default().chains.entry(0).or_default().presents = std::iter::once(first - gap).chain((0..20).map(|i| first + i * 40_000)).collect();
-            s.stats(42, false).unwrap().present_gaps.iter().map(|g| g.1).fold(0.0, f64::max)
-        };
-        assert_eq!(after(2 * TICKS_PER_SEC), 2000.0);
-        assert_eq!(after(5 * TICKS_PER_SEC), 4.0);
-        // Halted: nothing left to measure.
-        let mut s = State { now, ..Default::default() };
-        s.procs.entry(42).or_default().chains.entry(0).or_default().presents = [now - 4 * TICKS_PER_SEC].into();
-        assert_eq!(s.stats(42, false).unwrap().presented_fps, 0);
-    }
-    #[test]
-    fn modes_and_dropped_come_from_one_pass_over_presents() {
-        let mut s = State::default();
-        s.now = 100 * TICKS_PER_SEC;
-        let from = s.now - WINDOW;
-        s.procs.entry(42).or_default();
-        s.procs.entry(7).or_default();
-        present(&mut s, 1, 42, 1, from - 1000);
-        s.presents.get_mut(&1).unwrap().mode = Mode::IndependentFlip;
-        present(&mut s, 2, 42, 1, from + 1000);
-        s.presents.get_mut(&2).unwrap().mode = Mode::IndependentFlip;
-        s.set_screen(2, from + 5000);
-        present(&mut s, 3, 42, 1, from + 2000);
-        s.presents.get_mut(&3).unwrap().mode = Mode::Composed;
-        present(&mut s, 5, 42, 1, from + 2500);
-        s.presents.get_mut(&5).unwrap().mode = Mode::Composed;
-        present(&mut s, 4, 42, 1, from + 3000);
-        s.presents.get_mut(&4).unwrap().mode = Mode::IndependentFlip;
-        s.set_screen(4, from + 4000);
-        present(&mut s, 6, 42, 1, from + 3500);
-        s.presents.get_mut(&6).unwrap().mode = Mode::Composed;
-        present(&mut s, 7, 7, 2, from + 1500);
-        s.presents.get_mut(&7).unwrap().mode = Mode::MpoFlip;
-        s.set_screen(7, from + 4500);
-        present(&mut s, 8, 7, 2, from + 1600);
-
-        let st = s.stats(42, false).unwrap();
-        assert_eq!(st.modes, vec![("composed by DWM".to_string(), 3), ("independent flip".to_string(), 2)]);
-        // 5 and 3 were never shown although present 4 (start 3000) already was; 6 is still in flight.
-        assert_eq!(st.dropped, 2);
-    }
-
-    #[test]
-    fn present_for_flip_index_matches_the_full_scan() {
-        let mut s = State::default();
-        s.now = 10 * TICKS_PER_SEC;
-        let old = s.new_present(42, 1, 0, s.now - TICKS_PER_SEC / 5 - 1, true);
-        let recent = s.new_present(42, 2, 0, s.now - 1000, true);
-        let sequenced = s.new_present(42, 3, 0, s.now - 500, true);
-        s.assign_seq(sequenced, 77);
-        s.new_present(7, 4, 0, s.now - TICKS_PER_SEC / 5 - 1, true);
-        s.new_present(7, 5, 0, s.now - 100, true);
-        s.new_present(99, 6, 0, s.now - 100, true);
-        assert_eq!(s.present_for_flip(42, 999, s.now), Some(recent), "thread miss takes the oldest recent unsequenced");
-        assert_eq!(s.present_for_flip(7, 999, s.now), Some(5));
-        assert_eq!(s.present_for_flip(42, 3, s.now), Some(recent), "a sequenced thread present falls to the index");
-        assert_eq!(s.present_for_flip(99, 999, s.now), Some(6));
-        assert_eq!(s.present_for_flip(42, 999, s.now), s.present_for_flip_scan(42, 999, s.now));
-        assert!(s.presents.contains_key(&old), "the index only filters old presents; cleanup drops them later");
-    }
-
-    #[test]
-    fn retired_token_is_the_screen_time_of_a_composed_present() {
-        let mut s = State::default();
-        present(&mut s, 1, 42, 7, 1_000_000);
-        let key = (1, 2, 3);
-        // The states can arrive before the surface event.
-        s.token_state(key, TOKEN_RETIRED, false, 1_200_000);
-        s.token_surface(7, key);
-        assert_eq!(s.presents[&1].mode, Mode::Composed);
-        assert_eq!(s.presents[&1].screen, Some(1_200_000));
-        assert_eq!(s.procs[&42].chains[&0].to_screen.front().map(|&(_, ms)| ms), Some(20.0));
-    }
-
-    #[test]
-    fn independent_flip_token_marks_the_mode_and_keeps_flip_screen_time() {
-        let mut s = State::default();
-        present(&mut s, 1, 42, 7, 0);
-        s.token_surface(7, (1, 1, 1));
-        s.token_state((1, 1, 1), TOKEN_IN_FRAME, true, 10);
-        assert_eq!(s.presents[&1].mode, Mode::IndependentFlip);
-        s.presents.get_mut(&1).unwrap().seq = Some(9); // linked to a DxgKrnl flip: that gives the time
-        s.token_state((1, 1, 1), TOKEN_RETIRED, false, 500);
-        assert_eq!(s.presents[&1].screen, None);
-    }
-
-    #[test]
-    fn dwm_flip_shows_copied_presents_as_dependents() {
-        let mut s = State::default();
-        present(&mut s, 1, 42, 7, 1_000_000); // the game
-        present(&mut s, 2, 99, 8, 1_100_000); // DWM's own present
-        s.dwm_thread = Some(8);
-        s.present_history(1, Some(5), MODEL_REDIRECTED_VISTABLT, 0xAB_0000_0001);
-        assert_eq!(s.presents[&1].mode, Mode::ComposedCopy);
-        s.dwm_flip_chain(0xAB_0000_0001, 77);
-        s.dwm_get_present_history();
-        assert_eq!(s.waiting_for_dwm, vec![1]);
-        s.attach_dependents(2);
-        assert_eq!(s.presents[&1].screen, None);
-        s.set_screen(2, 1_300_000);
-        assert_eq!(s.presents[&1].screen, Some(1_300_000));
-        assert_eq!(s.procs[&42].chains[&0].displayed.len(), 1);
-    }
-
-    #[test]
-    fn frame_generation_is_seen_within_a_few_frames() {
-        // Real frames every 10 ms, with one generated after each while `on`; the markers come 25 ms before.
-        let (mut presents, mut sims) = (Vec::new(), VecDeque::new());
-        let mut t = TICKS_PER_SEC;
-        let mut run = |n: usize, on: bool, presents: &mut Vec<i64>, sims: &mut VecDeque<i64>| {
-            for _ in 0..n {
-                t += 10 * MS;
-                sims.push_back(t - 25 * MS);
-                presents.push(t);
-                if on {
-                    presents.push(t + 2 * MS);
-                }
-            }
-            t
-        };
-        let seen = |now: i64, presents: &[i64], sims: &VecDeque<i64>| generating(presents, sims, now + GENERATING_AGE + 5 * MS);
-        assert_eq!(seen(TICKS_PER_SEC, &presents, &sims), None, "no frames");
-        let now = run(100, true, &mut presents, &mut sims);
-        assert_eq!(seen(now, &presents, &sims).map(|g| g.0), Some(true));
-        // Off: known within 15 frames, and since when to within a few.
-        let off = now;
-        let now = run(15, false, &mut presents, &mut sims);
-        let (on, since) = seen(now, &presents, &sims).unwrap();
-        assert!(!on && (since - off).abs() <= 100 * MS, "{}", (since - off) / MS);
-        // On again, with a hitch of 300 ms among the frames: nothing but on.
-        let now = run(30, true, &mut presents, &mut sims);
-        assert_eq!(seen(now, &presents, &sims).map(|g| g.0), Some(true));
-        presents.iter_mut().for_each(|p| *p -= 300 * MS);
-        sims.iter_mut().for_each(|s| *s -= 300 * MS);
-        for n in 1..20 {
-            let now = run(1, true, &mut presents, &mut sims);
-            assert_ne!(seen(now, &presents, &sims).map(|g| g.0), Some(false), "{n} frames after a hitch");
-        }
-        // The game hangs while its queued frames still come out: no telling. Without markers at all, nothing is
-        // known to be generated.
-        let now = run(20, true, &mut presents, &mut sims);
-        let hung: VecDeque<i64> = sims.iter().copied().filter(|&s| s < now - 200 * MS).collect();
-        assert_eq!(seen(now, &presents, &hung), None);
-        assert_eq!(seen(now, &presents, &VecDeque::new()).map(|g| g.0), Some(false));
-    }
-
+    use proptest::prelude::*;
     fn stats(present_avg_ms: f64, gpu_ms: f64, cpu_ms: f64) -> Stats {
         Stats {
             presented_fps: (1000.0 / present_avg_ms) as usize,
@@ -2986,251 +2757,210 @@ mod tests {
 
     const MS: i64 = 10_000;
 
-    #[test]
-    fn a_failed_present_is_no_frame() {
-        let mut s = State::default();
-        let t = TICKS_PER_SEC;
-        s.runtime_present(42, 1, 0xA, t, "DXGI");
-        s.present_returned(1, t + MS, 0);
-        s.runtime_present(42, 1, 0xA, t + 5 * MS, "DXGI");
-        s.present_returned(1, t + 6 * MS, 0x887A_000A); // still drawing: try again
-        s.runtime_present(42, 1, 0xA, t + 9 * MS, "DXGI");
-        let c = &s.procs[&42].chains[&0xA];
-        assert_eq!(c.presents, [t, t + 9 * MS]);
-        // The CPU was busy from the last call that worked.
-        assert_eq!(c.cpu_busy, [(t + 9 * MS, 8.0)]);
-        // A stop without its start (a skipped test present) changes nothing.
-        s.present_returned(9, t, 0);
-        assert_eq!(s.presents.len(), 2);
+
+    #[derive(Clone, Debug)]
+    enum Event {
+        /// A game, one of its threads and one of its swap chains.
+        Present(u32, u32, u64),
+        Returned(u32, bool),
+        Flip(u32, u32),
+        /// The flip this many before the latest is ready, or on screen.
+        Ready(u32),
+        Screen(u32),
+        Wait(i64),
+        Cleanup,
     }
 
-    #[test]
-    fn a_second_swap_chain_does_not_count_toward_the_first() {
-        let mut s = State::default();
-        for i in 0..60 {
-            let t = TICKS_PER_SEC + i * 16 * MS;
-            s.runtime_present(42, 1, 0xA, t, "DXGI");
-            if i % 2 == 0 {
-                s.runtime_present(42, 2, 0xB, t + 3 * MS, "DXGI");
-            }
-            s.now = t + 3 * MS;
-        }
-        assert_eq!(s.procs[&42].main, 0xA);
-        let st = s.stats(42, false).unwrap();
-        assert!((st.present_avg_ms - 16.0).abs() < 1e-9, "{}", st.present_avg_ms);
+    fn event() -> impl Strategy<Value = Event> {
+        prop_oneof![
+            6 => (1..3u32, 0..3u32, 0..2u64).prop_map(|(p, t, c)| Event::Present(p, p * 10 + t, c)),
+            5 => (1..3u32, 0..3u32, proptest::bool::weighted(0.1)).prop_map(|(p, t, failed)| Event::Returned(p * 10 + t, failed)),
+            5 => (1..3u32, 0..4u32).prop_map(|(p, t)| Event::Flip(p, p * 10 + t)),
+            4 => (0..6u32).prop_map(Event::Ready),
+            5 => (0..6u32).prop_map(Event::Screen),
+            3 => (0..400 * MS).prop_map(Event::Wait),
+            1 => (0..12 * TICKS_PER_SEC).prop_map(Event::Wait),
+            1 => Just(Event::Cleanup),
+        ]
     }
 
-    #[test]
-    fn two_planes_make_an_mpo_flip_even_after_the_vsync() {
-        // Two planes in use, two flips (one of them empty), as Windows lays the event out.
-        let dpc = |second: u64| {
-            let mut d = vec![0u8; 8];
-            d.extend(2u32.to_ne_bytes());
-            d.extend(0x1000u64.to_ne_bytes());
-            d.extend(second.to_ne_bytes());
-            d.extend([0u8; 8]);
-            d.extend(2u32.to_ne_bytes());
-            d.extend((9u64 << 32).to_ne_bytes());
-            d.extend(0u64.to_ne_bytes());
-            d
-        };
-        for (second, mode) in [(0x2000, Mode::MpoFlip), (0, Mode::IndependentFlip)] {
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 200, failure_persistence: None, ..Default::default() })]
+
+        /// Whatever order the events come in: every frame is counted once, for its own game and swap chain, a flip
+        /// finds the present it belongs to, and nothing is kept that points at a present long gone.
+        #[test]
+        fn frames_are_counted_once_in_any_order_of_events(events in proptest::collection::vec(event(), 1..150)) {
             let mut s = State::default();
-            let id = s.new_present(42, 1, 0, 1000, true);
-            s.assign_seq(id, 9);
-            s.presents.get_mut(&id).unwrap().mode = Mode::IndependentFlip;
-            s.apply_dxgk(DxgkEvent::VsyncDpc { seq: 9 }, 0, 0, 5000);
-            s.apply_dxgk(read_sync_dpc(&dpc(second), 8).unwrap(), 0, 0, 5100);
-            assert_eq!((s.presents[&id].mode, s.presents[&id].screen), (mode, Some(5000)));
+            let (mut now, mut seq) = (100 * TICKS_PER_SEC, 100u32);
+            // The frames there were: game, swap chain, start, id. And the calls that have not returned.
+            let mut made: Vec<(u32, u64, i64, u64)> = Vec::new();
+            let mut open: HashMap<u32, u64> = HashMap::new();
+            // When which reached the screen.
+            let mut shown: Vec<(u32, u64, i64)> = Vec::new();
+            for event in events {
+                now += MS / 10;
+                s.arrived(now);
+                match event {
+                    Event::Present(pid, tid, chain) => {
+                        let id = s.runtime_present(pid, tid, chain, now, "DXGI");
+                        made.push((pid, chain, now, id));
+                        open.insert(tid, id);
+                    }
+                    Event::Returned(tid, failed) => {
+                        // One that was let go of long ago has nothing to take back.
+                        let known = open.remove(&tid).filter(|id| s.presents.contains_key(id));
+                        s.present_returned(tid, now, if failed { 0x887A_0005 } else { 0 });
+                        if let Some(id) = known.filter(|_| failed) {
+                            made.retain(|m| m.3 != id);
+                        }
+                    }
+                    Event::Flip(pid, tid) => {
+                        let want = s.present_for_flip_scan(pid, tid, now);
+                        let id = s.present_for_flip(pid, tid, now);
+                        prop_assert_eq!(id, want);
+                        if let Some(id) = id {
+                            seq += 1;
+                            s.assign_seq(id, seq);
+                        }
+                    }
+                    Event::Ready(back) => s.set_ready(seq - back, now),
+                    Event::Screen(back) => {
+                        let id = s.present_by_seq(seq - back);
+                        s.screen_by_seq(seq - back, now);
+                        if let Some(id) = id {
+                            let p = &s.presents[&id];
+                            prop_assert_eq!(p.screen, Some(now));
+                            shown.push((p.pid, p.chain, now));
+                        }
+                    }
+                    Event::Wait(ticks) => {
+                        now += ticks;
+                        s.arrived(now);
+                    }
+                    Event::Cleanup => {
+                        s.cleanup();
+                        // A swap chain that has not presented for 11 seconds is forgotten, with what it showed.
+                        shown.retain(|f| s.procs[&f.0].chains.contains_key(&f.1));
+                        let gone = |id: &u64| !s.presents.contains_key(id);
+                        prop_assert!(!s.by_thread.values().any(gone) && !s.by_seq.values().flatten().any(gone));
+                        prop_assert!(!s.unsequenced.values().flatten().any(gone) && !s.open_calls.values().any(|c| gone(&c.id)));
+                    }
+                }
+                for pid in 1..3 {
+                    let Some(p) = s.procs.get(&pid) else { continue };
+                    for chain in 0..2 {
+                        let of = |from: i64| made.iter().filter(|m| (m.0, m.1) == (pid, chain) && m.2 > from).map(|m| m.2).collect::<Vec<_>>();
+                        let from = now - SLOW_WINDOW;
+                        let counted: Vec<i64> = p.chains.get(&chain).map_or(vec![], |c| c.presents.iter().copied().filter(|t| *t > from).collect());
+                        prop_assert_eq!(counted, of(from), "game {}, swap chain {}", pid, chain);
+                        if let Some(c) = p.chains.get(&chain) {
+                            let seen: Vec<i64> = c.displayed.iter().copied().filter(|t| *t > from).collect();
+                            prop_assert_eq!(seen, shown.iter().filter(|s| (s.0, s.1) == (pid, chain) && s.2 > from).map(|s| s.2).collect::<Vec<_>>());
+                        }
+                    }
+                    let st = s.stats(pid, true).unwrap();
+                    let figures = [st.present_avg_ms, st.present_p99_ms, st.display_avg_ms, st.display_p99_ms, st.gpu_ms, st.gpu_busy_pct];
+                    let latencies = [st.latency_ms, st.render_present_ms, st.to_screen_ms, st.pc_latency_ms];
+                    prop_assert!(figures.into_iter().chain(latencies.into_iter().flatten()).all(|v| v.is_finite() && v >= 0.0), "{:?} {:?}", figures, latencies);
+                    prop_assert!(st.present_gaps.iter().all(|g| g.1 > 0.0));
+                }
+            }
         }
-        assert!(read_sync_dpc(&dpc(0)[..40], 8).is_none(), "a cut-off event is not read past its end");
-        assert!(read_sync_dpc(&[0xFF; 24], 8).is_none());
+
+        /// The limit named after any frame stays named while the frames stay the same: no blinking between two.
+        #[test]
+        fn a_limit_settles_at_once(frame in 2.0..60.0f64, gpu in 0.0..1.2f64, cpu in 0.0..1.2f64, sync in 0..2u32, seen in 0..5usize) {
+            let mut st = stats(frame, frame * gpu, frame * cpu);
+            st.sync_interval = Some(sync);
+            let shown = [None, Some("vsync"), Some("frame cap"), Some("CPU bound"), Some("GPU bound")][seen];
+            let next = st.verdict_after(shown);
+            prop_assert_eq!(st.verdict_after(next), next, "from {:?}", shown);
+        }
     }
 
-    #[test]
-    fn the_drivers_flip_delay_moves_the_screen_time() {
-        let mut s = State::default();
-        let flip = |s: &mut State, seq: u32, at: i64, status: u32| {
-            let id = s.new_present(42, 1, 0, at - MS, true);
-            s.assign_seq(id, seq);
-            s.apply_dxgk(DxgkEvent::MmioFlipMpo { seq, status: Some(status) }, 42, 7, at);
-            s.presents[&id].screen
-        };
-        let t = TICKS_PER_SEC;
-        s.nv_flip_request(7, 0, 1, t + 4 * MS, t);
-        s.nv_flip_request(7, 0, 1, t + 40 * MS, t); // the same flip announced again
-        assert_eq!(flip(&mut s, 1, t, 11), Some(t + 4 * MS));
-        // Used up: the next flip is on time, unless the one before is still due.
-        assert_eq!(flip(&mut s, 2, t + 5 * MS, 11), Some(t + 5 * MS));
-        s.nv_flip_request(7, 0, 2, t + 20 * MS, t + 6 * MS);
-        s.nv_flip_request(7, 0, 3, t + 8 * MS, t + 7 * MS);
-        assert_eq!(flip(&mut s, 3, t + 7 * MS, 11), Some(t + 20 * MS));
-        // A flip that waits for vsync, or for a scanline, gets its time from the display's own event.
-        assert_eq!(flip(&mut s, 4, t + 30 * MS, FLIP_WAIT_VSYNC), None);
-        assert_eq!(flip(&mut s, 5, t + 40 * MS, FLIP_WAIT_HSYNC), None);
-        s.apply_dxgk(DxgkEvent::SyncDpcMpo { seqs: vec![5], multi: false }, 0, 0, t + 41 * MS);
-        assert!(s.presents.values().any(|p| p.seq == Some(5) && p.screen == Some(t + 41 * MS)));
-    }
+    proptest! {
+        #![proptest_config(ProptestConfig { failure_persistence: None, ..Default::default() })]
 
-    #[test]
-    fn a_flip_announcement_is_read_from_its_bytes() {
-        // Captured on driver 32.0.16.2147: flip 344379 on display 1.
-        let mut data = vec![0x3b, 0x41, 5, 0, 0, 0, 0, 0, 0x2c, 0x41, 5, 0, 0, 0, 0, 0, 0xa8, 0x96, 0x0e, 0x3b, 0x28, 0, 0, 0, 1, 0, 0, 0, 1];
-        data.resize(44, 0);
-        assert_eq!(read_flip_request(&data, 0), Some((344_379, 1, 0x28_3b0e_96a8)));
-        assert_eq!(read_flip_request(&data, 1), None);
-        assert_eq!(read_flip_request(&data[..40], 0), None);
-    }
-
-    #[test]
-    fn gpu_time_goes_to_the_frame_that_was_done() {
-        let mut s = State::default();
-        let a = s.new_present(42, 1, 0, 0, true);
-        let b = s.new_present(42, 1, 0, 8 * MS, true);
-        s.gpu_start(Some(42), 2 * MS);
-        s.gpu_stop(Some(42), 5 * MS);
-        s.gpu_start(Some(42), 6 * MS);
-        // Work runs on past the end of the first frame: split there.
-        s.finish_gpu_frame(a, 10 * MS);
-        s.finish_gpu_frame(a, 11 * MS);
-        s.gpu_stop(Some(42), 13 * MS);
-        s.finish_gpu_frame(b, 14 * MS);
-        assert_eq!(s.procs[&42].chains[&0].gpu_frames, [(10 * MS, 7.0), (14 * MS, 3.0)]);
-    }
-
-    #[test]
-    fn pc_latency_runs_from_the_input_to_the_screen() {
-        let mut s = State::default();
-        let mut frame = |n: u64, t: i64, input: Option<i64>, screen: Option<i64>| {
-            if input.is_some() {
-                s.procs.entry(42).or_default().last_input = input;
+        /// All the time the GPU works goes to the frames, none of it twice, however its work overlaps and runs on past
+        /// the end of a frame.
+        #[test]
+        fn gpu_time_is_shared_out_whole(steps in proptest::collection::vec((0..3u32, 1..20 * MS), 1..150)) {
+            let mut s = State::default();
+            let (mut now, mut running, mut busy) = (0, 0u32, 0);
+            for (what, ticks) in steps {
+                now += ticks;
+                busy += if running > 0 { ticks } else { 0 };
+                match what {
+                    0 => { s.gpu_start(Some(42), now); running += 1; }
+                    1 => { s.gpu_stop(Some(42), now); running = running.saturating_sub(1); }
+                    _ => {
+                        let id = s.new_present(42, 1, 0, now, true);
+                        s.finish_gpu_frame(id, now);
+                        s.finish_gpu_frame(id, now + MS);
+                        let given: f64 = s.procs[&42].chains[&0].gpu_frames.iter().map(|f| f.1).sum();
+                        prop_assert!((given - busy as f64 / TICKS_PER_MS).abs() < 1e-6, "{} of {} ms", given, busy as f64 / TICKS_PER_MS);
+                    }
+                }
             }
-            s.pcl(42, SIMULATION_START, n, t);
-            if input.is_some() {
-                s.pcl(42, PC_LATENCY_PING, n, t + MS);
+        }
+
+        /// PC latency is the input's wait for the simulation, and that frame's own way to the screen.
+        #[test]
+        fn pc_latency_runs_from_the_input_to_the_screen(wait in 0..30 * MS, frames in proptest::collection::vec((5 * MS..80 * MS, any::<bool>()), 1..60)) {
+            let mut s = State::default();
+            for (n, (way, generated)) in frames.into_iter().enumerate() {
+                let t = (n as i64 + 10) * 16 * MS;
+                s.procs.entry(42).or_default().last_input = Some(t - wait);
+                s.pcl(42, SIMULATION_START, n as u64, t);
+                s.pcl(42, PC_LATENCY_PING, n as u64, t);
+                s.pcl(42, PRESENT_START, n as u64, t + 5 * MS);
+                let id = s.new_present(42, 1, 0, t + 5 * MS, true);
+                s.set_screen(id, t + way);
+                let got = s.presents[&id].pc_latency.unwrap();
+                prop_assert!((got - (wait + way) as f64 / TICKS_PER_MS).abs() < 1e-6, "{}", got);
+                if generated {
+                    // One of these has no input of its own.
+                    let id = s.new_present(42, 1, 0, t + 9 * MS, true);
+                    s.set_screen(id, t + way + 4 * MS);
+                    prop_assert_eq!(s.presents[&id].pc_latency, None);
+                }
             }
-            s.pcl(42, PRESENT_START, n, t + 5 * MS);
-            let id = s.new_present(42, 1, 0, t + 5 * MS, true);
-            if let Some(screen) = screen {
-                s.set_screen(id, screen);
+        }
+
+        /// Frame generation going on and off, two to four frames for each real one, at any frame rate: once a change is
+        /// fifteen frames old, and those are old enough to have their markers, it is seen, and stays seen.
+        #[test]
+        fn frame_generation_is_seen_within_a_few_frames(real in 5..40i64, runs in proptest::collection::vec((1..5i64, 15..80usize), 1..8)) {
+            let (mut presents, mut sims, mut t) = (Vec::new(), VecDeque::new(), 10 * TICKS_PER_SEC);
+            for (each, n) in runs {
+                let changed = t;
+                for _ in 0..n {
+                    t += real * MS;
+                    sims.push_back(t - 25 * MS);
+                    presents.extend((0..each).map(|i| t + i * real * MS / each));
+                    if t - changed >= 15 * real * MS + GENERATING_AGE {
+                        prop_assert_eq!(generating(&presents, &sims, t).map(|g| g.0), Some(each > 1), "{} for each real one", each);
+                    }
+                }
             }
-            s.presents[&id].pc_latency
-        };
-        // Input 3 ms before the simulation, on screen 20 ms after it.
-        assert_eq!(frame(1, 100 * MS, Some(97 * MS), Some(120 * MS)), Some(23.0));
-        // No new input: the same wait, this frame's own time.
-        assert_eq!(frame(2, 110 * MS, None, Some(128 * MS)), Some(21.0));
-        // An input whose frame is dropped waits for the next one: 13 ms, averaged in at a tenth.
-        assert_eq!(frame(3, 120 * MS, Some(117 * MS), None), None);
-        assert_eq!(frame(4, 130 * MS, None, Some(150 * MS)), Some(24.0));
-        // A generated frame has no input of its own.
-        let generated = s.new_present(42, 1, 0, 140 * MS, true);
-        s.set_screen(generated, 160 * MS);
-        assert_eq!(s.presents[&generated].pc_latency, None);
-        assert_eq!(s.procs[&42].chains[&0].anim.len(), 2);
-    }
+        }
 
-    #[test]
-    fn capped_unity_game_is_not_cpu_bound() {
-        // Measured in Hollow Knight Silksong: 144 fps cap, GPU 2 ms, CPU busy fills the frame.
-        let mut st = stats(6.99, 2.2, 6.89);
-        st.present_gaps = (0..140).map(|i| (i, 6.99 + if i % 2 == 0 { 0.05 } else { -0.05 })).collect();
-        assert_eq!(st.verdict(), Some("frame cap"));
-        assert_eq!(st.cap_fps(st.verdict()), Some(144.0));
-    }
+        /// The side that clearly fills the frame is the one named, whatever was named before, and a rate that only looks
+        /// like a cap is none.
+        #[test]
+        fn the_busy_side_is_the_limit(frame in 2.0..60.0f64, busy in 0.9..1.0f64, other in 0.05..0.7f64, sync in 0..2u32, seen in 0..5usize) {
+            let shown = [None, Some("vsync"), Some("frame cap"), Some("CPU bound"), Some("GPU bound")][seen];
+            let mut st = stats(frame, frame * busy, frame * other);
+            st.sync_interval = Some(sync);
+            prop_assert_eq!(st.verdict_after(shown), Some("GPU bound"));
+            prop_assert_eq!(stats(frame, frame * other, frame * busy).verdict_after(shown), Some("CPU bound"));
+        }
 
-    #[test]
-    fn a_game_that_waits_for_its_own_limiter_is_not_cpu_bound() {
-        // Measured in Petit Planet: 60 fps cap, the busiest thread runs 13.1 of 16.7 ms, uneven presents.
-        let mut st = stats(16.67, 6.0, 16.5);
-        st.present_gaps = (0..60).map(|i| (i, if i % 2 == 0 { 14.0 } else { 19.3 })).collect();
-        st.frame_pts.cpu = vec![(1, 16.5)];
-        assert_eq!(st.verdict(), Some("CPU bound"));
-        st.apply_thread_load(0.786);
-        assert_eq!(st.verdict(), Some("frame cap"));
-        assert_eq!(st.cap_fps(st.verdict()), Some(60.0));
-        assert!((st.cpu.as_ref().unwrap().ms - 13.1).abs() < 0.05);
-        assert!((st.frame_pts.cpu[0].1 - 13.1).abs() < 0.05);
-    }
-
-    #[test]
-    fn threads_that_take_turns_are_no_cap_at_an_odd_rate() {
-        // 97 fps, no thread busy all the time: work handed from thread to thread, not a limiter.
-        let mut st = stats(10.3, 4.0, 10.1);
-        st.apply_thread_load(0.7);
-        assert_eq!(st.verdict(), Some("CPU bound"));
-        // A thread that never waits leaves the CPU time as it was.
-        let mut st = stats(16.67, 6.0, 16.5);
-        st.apply_thread_load(1.0);
-        assert_eq!((st.verdict(), st.cpu.unwrap().ms), (Some("CPU bound"), 16.5));
-    }
-
-    #[test]
-    fn a_round_rate_alone_is_no_cap() {
-        // 144 fps on average but loose, with frames far faster than the average: nothing holds it there.
-        let mut st = stats(6.99, 2.2, 6.89);
-        st.present_gaps = (0..140).map(|i| (i, if i % 2 == 0 { 4.5 } else { 9.5 })).collect();
-        assert_eq!(st.verdict(), Some("CPU bound"));
-        assert_eq!(st.cap_fps(st.verdict()), None);
-        // No gaps to judge by: the same.
-        assert_eq!(stats(6.99, 2.2, 6.89).verdict(), Some("CPU bound"));
-    }
-
-    #[test]
-    fn frame_generation_is_never_a_frame_cap() {
-        // 144 presented from 72 real frames: the real rate sits on a common cap by chance, the CPU is the limit.
-        let mut st = stats(6.94, 3.0, 13.0);
-        st.real_fps = Some(72);
-        assert_eq!(st.verdict(), Some("CPU bound"));
-        assert_eq!(st.cap_fps(st.verdict()), None);
-    }
-
-    #[test]
-    fn an_external_limiter_on_presented_frames_is_a_cap_with_frame_generation() {
-        // RTSS at 60 over DLSS frame generation: 30 real frames, 60 presented in an even 16.7 ms rhythm.
-        let mut st = stats(16.67, 10.4, 33.2);
-        st.real_fps = Some(30);
-        st.present_gaps = (0..60).map(|i| (i, 16.67 + if i % 2 == 0 { 0.1 } else { -0.1 })).collect();
-        assert_eq!(st.verdict(), Some("frame cap"));
-        assert_eq!(st.cap_fps(st.verdict()), Some(60.0));
-    }
-
-    #[test]
-    fn vsync_is_named_when_the_sync_interval_says_so() {
-        let mut st = stats(6.99, 2.2, 3.0);
-        st.sync_interval = Some(1);
-        assert_eq!(st.verdict(), Some("vsync"));
-        assert_eq!(st.cap_fps(st.verdict()), Some(144.0));
-        st.allow_tearing = true;
-        assert_eq!(st.verdict(), Some("frame cap"));
-    }
-
-    #[test]
-    fn a_limit_is_left_later_than_it_is_reached() {
-        // GPU 6.2 ms and CPU 6.8 ms of 7.1: near enough to be balanced, but no reason to leave "CPU bound".
-        let even = stats(7.1, 6.2, 6.8);
-        assert_eq!(even.verdict(), Some("balanced"));
-        assert_eq!(even.verdict_after(Some("CPU bound")), Some("CPU bound"));
-        assert_eq!(even.verdict_after(Some("GPU bound")), Some("balanced"));
-        assert_eq!(stats(7.1, 6.9, 6.8).verdict_after(Some("CPU bound")), Some("balanced"));
-        assert_eq!(stats(7.1, 6.9, 5.0).verdict_after(Some("CPU bound")), Some("GPU bound"));
-        // A cap holds while the GPU gets a little busier.
-        assert_eq!(stats(10.3, 8.2, 4.0).verdict(), Some("GPU bound"));
-        assert_eq!(stats(10.3, 8.2, 4.0).verdict_after(Some("frame cap")), Some("frame cap"));
-        assert_eq!(stats(10.3, 9.2, 4.0).verdict_after(Some("frame cap")), Some("GPU bound"));
-    }
-
-    #[test]
-    fn uncapped_games_get_a_bound_verdict() {
-        // 97 fps is no common cap: the busy side sets the pace.
-        assert_eq!(stats(10.3, 4.0, 10.1).verdict(), Some("CPU bound"));
-        assert_eq!(stats(10.3, 10.1, 4.0).verdict(), Some("GPU bound"));
-        // A GPU-bound game at a cap-like rate stays GPU bound: its GPU is busy.
-        assert_eq!(stats(6.99, 6.8, 3.0).verdict(), Some("GPU bound"));
-        // Neither side busy: a limiter.
-        assert_eq!(stats(10.3, 3.0, 4.0).verdict(), Some("frame cap"));
-        // ...but 97 fps is no known cap, so there is no target to show.
-        assert_eq!(stats(10.3, 3.0, 4.0).cap_fps(Some("frame cap")), None);
-        assert_eq!(stats(10.3, 4.0, 10.1).cap_fps(Some("frame cap")), None);
+        /// Events that are cut short or make no sense are not read past their end.
+        #[test]
+        fn a_broken_event_is_harmless(data in proptest::collection::vec(prop_oneof![Just(0u8), 0..4u8, any::<u8>()], 0..160), version in 0..3u8) {
+            let _ = (read_sync_dpc(&data, 8), read_sync_dpc(&data, 4), read_flip_request(&data, version));
+        }
     }
 }

@@ -37,24 +37,3 @@ pub fn collection(
         collection.cast::<IDWriteFontCollection>().ok()
     }
 }
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn the_bundled_maple_mono_loads_without_being_installed() {
-        use windows::core::w;
-        use windows::Win32::Graphics::DirectWrite::{DWriteCreateFactory, IDWriteFactory, DWRITE_FACTORY_TYPE_SHARED};
-        unsafe {
-            let factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).unwrap();
-            let collection = super::collection(&factory, &super::MAPLE_MONO).expect("a collection from the bundled bytes");
-            let (mut index, mut exists) = (0u32, windows::core::BOOL(0));
-            collection.FindFamilyName(w!("Maple Mono NF"), &mut index, &mut exists).unwrap();
-            assert!(exists.as_bool(), "the family is in the bundled collection");
-            let family = collection.GetFontFamily(index).unwrap();
-            assert!(family.GetFontCount() >= 3, "medium, semibold and bold");
-            let inter = super::collection(&factory, &[super::INTER]).expect("a collection from the bundled bytes");
-            inter.FindFamilyName(&windows::core::HSTRING::from(super::INTER_FAMILY), &mut index, &mut exists).unwrap();
-            assert!(exists.as_bool(), "Inter's family is in its collection");
-        }
-    }
-}

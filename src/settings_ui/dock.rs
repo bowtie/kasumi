@@ -650,44 +650,23 @@ impl Settings {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+mod tests {
     use super::*;
+    use proptest::prelude::*;
 
-    /// The preview in a window of its own, over `settings`.
-    pub(crate) fn preview_window(settings: &gpui::Entity<Settings>, w: f32, cx: &mut gpui::TestAppContext) -> gpui::VisualTestContext {
-        let settings = settings.clone();
-        let window = cx.add_window(|_, cx| Preview { _changes: cx.observe(&settings, |_, _, cx| cx.notify()), settings });
-        let cx = gpui::VisualTestContext::from_window(window.into(), cx);
-        cx.simulate_resize(size(px(w + GAP + MARGIN), px(height_for(w, PAD) + 2.0 * MARGIN)));
-        cx
-    }
+    proptest! {
+        #![proptest_config(ProptestConfig { failure_persistence: None, ..Default::default() })]
 
-    #[test]
-    fn the_preview_goes_where_it_fits() {
-        // On a 1920 wide screen, with the settings at the left, the right and in the middle.
-        assert_eq!(pick(Side::Right, (200, 1364), 712, 420), (Side::Right, 712));
-        assert_eq!(pick(Side::Right, (1300, 264), 712, 420), (Side::Left, 712));
-        assert_eq!(pick(Side::Left, (770, 770), 712, 420), (Side::Left, 712), "it stays while it fits");
-        // Wider than either side: the roomier one, as wide as that is.
-        assert_eq!(pick(Side::Left, (700, 850), 1200, 420), (Side::Right, 850));
-        assert_eq!(pick(Side::Right, (200, 90), 712, 420), (Side::Left, 420), "never narrower than the least");
-        // About the same room on both sides: no jumping back and forth.
-        assert_eq!(pick(Side::Left, (770, 790), 1200, 420), (Side::Left, 770));
-        assert_eq!(pick(Side::Right, (790, 770), 1200, 420), (Side::Right, 770));
-    }
-
-    #[test]
-    fn it_vanishes_into_the_settings() {
-        assert_eq!((vanishing(0.0), vanishing(1.0)), ((0.0, 1.0), (1.0, 0.0)));
-        let way: Vec<_> = (0..=50).map(|i| vanishing(i as f32 / 50.0)).collect();
-        assert!(way.windows(2).all(|w| w[1].0 > w[0].0 && w[1].1 < w[0].1), "{way:?}");
-    }
-
-    #[test]
-    fn its_screen_stays_16_to_9() {
-        for w in [420.0, 712.0, 1400.0] {
-            assert!((width_for(height_for(w, PAD), PAD) - w).abs() < 0.01);
+        /// The preview is as wide as asked wherever it fits, on the side it is on if it fits there, and never wider than the
+        /// room there is, down to its least width.
+        #[test]
+        fn the_preview_goes_where_it_fits(right in any::<bool>(), room in (0..3000i32, 0..3000i32), want in 420..2000i32) {
+            let now = if right { Side::Right } else { Side::Left };
+            let on = |side: Side| if side == Side::Right { room.1 } else { room.0 };
+            let (side, w) = pick(now, room, want, 420);
+            prop_assert_eq!(w, want.min(on(side)).max(420));
+            prop_assert!(w == want || (room.0 < want && room.1 < want), "it fits on the other side");
+            prop_assert!(side == now || on(now) < want, "it changed sides for nothing");
         }
-        assert_eq!(height_for(664.0, PAD), 384.0);
     }
 }

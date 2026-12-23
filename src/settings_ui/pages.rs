@@ -387,6 +387,7 @@ impl Settings {
                     let active = page.of_tab() == p;
                     h_flex()
                         .id(("tab", i))
+                        .debug_selector(move || format!("tab-{i}"))
                         .flex_1()
                         .h_full()
                         .gap(px(6.0))

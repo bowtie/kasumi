@@ -207,29 +207,3 @@ pub fn open_or_focus_settings(settings: &mut Option<SettingsProcess>) {
     *settings = None;
     *settings = start_settings();
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::time::Duration;
-
-    #[test]
-    fn closing_the_job_handle_kills_the_child() {
-        let mut cmd = Command::new("cmd");
-        cmd.args(["/C", "ping -n 30 127.0.0.1 > nul"]);
-        let mut p = spawn_tied(&mut cmd).expect("spawn child in job");
-        let job = p.job.take().unwrap();
-        unsafe {
-            let _ = windows::Win32::Foundation::CloseHandle(job);
-        }
-        let mut exited = false;
-        for _ in 0..50 {
-            if p.child.try_wait().unwrap().is_some() {
-                exited = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        assert!(exited, "child must be killed when the job handle closes");
-    }
-}

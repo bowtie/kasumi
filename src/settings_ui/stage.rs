@@ -517,3 +517,37 @@ fn overlay_row(at: f32, hover: f32) -> gpui::Stateful<Div> {
         )
         .child(switch(th().green, true, at))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig { failure_persistence: None, ..Default::default() })]
+
+        /// A widget dropped among the others stays where it was dropped, what it doesn't cover stays too, and making room for
+        /// it never puts one of the others over another.
+        #[test]
+        fn making_room_covers_nothing_else(spots in proptest::array::uniform3(0..9usize), shown in any::<[bool; 3]>(), moved in 0..3usize, old in 0..9usize, bar in any::<bool>()) {
+            let screen = ScreenRect { left: 0.0, top: 0.0, k: 1.0, w: 1600.0, h: 900.0 };
+            let mut cfg = Config { style: if bar { PanelStyle::Bar } else { PanelStyle::Card }, bar_notch: false, ..Config::default() };
+            (cfg.show_panel, cfg.latency.shown, cfg.pacing.shown) = (shown[0], shown[1], shown[2]);
+            for (part, spot) in Part::ALL.into_iter().zip(spots) {
+                part.set_spot(&mut cfg, SPOTS[spot]);
+            }
+            let (moved, before) = (Part::ALL[moved], cfg.clone());
+            screen.make_room(moved, SPOTS[old], &mut cfg);
+            for a in Part::ALL {
+                if a == moved || !a.shown(&before) || !moved.shown(&before) || !screen.overlap(a, moved, &before) {
+                    prop_assert_eq!(screen.origin(a, &cfg), screen.origin(a, &before), "{:?} moved for nothing", a);
+                }
+                for b in Part::ALL {
+                    if a != b && a.shown(&cfg) && b.shown(&cfg) && screen.overlap(a, b, &cfg) {
+                        prop_assert!(screen.overlap(a, b, &before), "{:?} is over {:?} now", a, b);
+                    }
+                }
+            }
+        }
+    }
+}

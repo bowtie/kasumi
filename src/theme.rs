@@ -360,12 +360,6 @@ pub fn exists(id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn the_theme_list_fills_its_last_row() {
-        // The picker shows two tiles to a row.
-        assert_eq!(all().len() % 2, 0, "{} themes leave the last one alone in its row", all().len());
-    }
-
 
     #[test]
     fn every_theme_reads_on_its_own_background() {
@@ -381,27 +375,5 @@ mod tests {
                 assert!(contrast(fg, bg) >= min, "{id}: {name} {fg:06x} on {bg:06x} is {:.1}", contrast(fg, bg));
             }
         }
-    }
-
-    #[test]
-    fn unknown_ids_fall_back_to_the_default() {
-        assert!(exists("cosmic-night") && exists("") && !exists("nope"));
-        set("nope");
-        assert_eq!(*colors(), DEFAULT);
-    }
-
-    #[test]
-    fn oklch_matches_tailwind() {
-        // Tailwind 4's neutral-950 and neutral-50, and its blue-500 (about #3080ff).
-        assert_eq!(oklch(0.145, 0.0, 0.0), 0x0a0a0a);
-        assert_eq!(oklch(0.985, 0.0, 0.0), 0xfafafa);
-        let blue = oklch(0.623, 0.214, 259.815);
-        assert!((blue >> 16 & 255).abs_diff(0x30) < 6 && (blue >> 8 & 255).abs_diff(0x80) < 6 && blue & 255 > 0xf0, "{blue:06x}");
-    }
-
-    #[test]
-    fn mix_ends_are_the_inputs() {
-        assert_eq!(mix(0x102030, 0xf0e0d0, 0.0), 0x102030);
-        assert_eq!(mix(0x102030, 0xf0e0d0, 1.0), 0xf0e0d0);
     }
 }

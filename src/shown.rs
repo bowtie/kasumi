@@ -158,27 +158,27 @@ impl Shown {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_widget_fades_both_ways_and_turns_back_where_it_is() {
-        let (mut fade, t) = (Fade::hidden(), Instant::now());
-        assert_eq!(fade.step(true, t), 0.0);
-        let half = fade.step(true, t + WIDGET / 2);
-        assert!((half - 0.5).abs() < 0.01, "{half}");
-        assert!((fade.step(false, t + WIDGET / 2) - half).abs() < 0.01, "no jump");
-        assert_eq!(fade.step(false, t + WIDGET), 0.0, "half the way takes half the time");
-        assert_eq!(Fade::default().step(true, t), 1.0, "a new one is simply there");
-    }
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig { failure_persistence: None, ..Default::default() })]
 
-    #[test]
-    fn a_figure_switched_off_leaves_its_room_last() {
-        let (mut shown, mut cfg, t) = (Shown::default(), Config { style: PanelStyle::Card, ..Config::default() }, Instant::now());
-        shown.step(&cfg, t);
-        assert!(!shown.moving());
-        assert_eq!(shown.card(&cfg).height, cfg.panel_height());
-        cfg.toggle_group(BarGroup::Gpu);
-        shown.step(&cfg, t.checked_sub(FIGURE / 2).unwrap_or(t));
-        assert!(shown.room(&cfg, BarGroup::Gpu) > shown.seen(&cfg, BarGroup::Gpu));
-        shown.step(&cfg, t);
-        assert_eq!(Shown::default().card(&cfg).height, cfg.panel_height(), "an empty one is at rest");
+        /// Switched back and forth at any moment, it goes on from where it is without a jump, says it is moving until it
+        /// is there, and ends where the switch is.
+        #[test]
+        fn a_fade_never_jumps_or_stops_short(steps in proptest::collection::vec((proptest::bool::ANY, 0u64..400), 1..30)) {
+            let mut now = Instant::now();
+            let mut fade = Fade::default();
+            let mut last = fade.way(steps[0].0, now);
+            assert_eq!(last, steps[0].0 as u8 as f32, "a new one is simply there");
+            for (on, ms) in steps {
+                assert!((fade.way(on, now) - last).abs() < 0.001, "a jump as it is switched");
+                now += Duration::from_millis(ms);
+                let at = fade.way(on, now);
+                assert!((at - last).abs() <= ms as f32 / WIDGET.as_millis() as f32 + 0.001, "{last} to {at} in {ms} ms");
+                let there = at == on as u8 as f32;
+                assert!(there || fade.0.unwrap().moving(WIDGET, now), "stopped at {at}");
+                assert!(there || ms < WIDGET.as_millis() as u64, "not there after {ms} ms");
+                last = at;
+            }
+        }
     }
 }

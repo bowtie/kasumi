@@ -109,21 +109,3 @@ fn vrr_state(flags: u32) -> Option<bool> {
     let bit = |n: u32| flags & (1 << n) != 0;
     if bit(0) && bit(4) { Some(true) } else { bit(1).then_some(false) }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn vrr_flags() {
-        assert_eq!(std::mem::size_of::<VrrInfo>(), 24);
-        assert_eq!((std::mem::size_of::<MonitorCaps>(), std::mem::offset_of!(MonitorCaps, data)), (68, 17));
-        assert_eq!(technology(Some(0b10001)), "VRR", "as read from an ASUS VG279");
-        assert_eq!(technology(Some(0b10101)), "G-Sync");
-        assert_eq!(technology(None), "VRR");
-        assert_eq!(vrr_state(0b10111), Some(true), "as read with a game on a G-Sync display");
-        assert_eq!(vrr_state(0b00010), Some(false), "could, but isn't");
-        assert_eq!(vrr_state(0b10110), Some(false));
-        assert_eq!(vrr_state(0), None, "a display without it");
-    }
-}

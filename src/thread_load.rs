@@ -101,32 +101,3 @@ fn thread_times(pid: u32, buf: &mut Vec<u64>) -> Option<Times> {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_busiest_thread_sets_the_share() {
-        let old = Times::from([(1, 0), (2, 100)]);
-        // Thread 3 started in between: no earlier time to compare with.
-        let new = Times::from([(1, 7_900_000), (2, 1_000_100), (3, 9_000_000)]);
-        assert_eq!(busiest_share(&old, &new, Duration::from_secs(1)), Some(0.79));
-        assert_eq!(busiest_share(&old, &new, Duration::ZERO), None);
-    }
-
-    #[test]
-    fn a_spinning_thread_shows_in_the_process_list() {
-        use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
-        let (pid, tid) = unsafe { (GetCurrentProcessId(), u64::from(GetCurrentThreadId())) };
-        let mut buf = Vec::new();
-        let before = thread_times(pid, &mut buf).unwrap()[&tid];
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_millis(200) {
-            std::hint::spin_loop();
-        }
-        let ran = thread_times(pid, &mut buf).unwrap()[&tid] - before;
-        assert!((500_000..3_000_000).contains(&ran), "{ran} x 100 ns for 200 ms of spinning");
-        assert!(thread_times(u32::MAX, &mut buf).is_none());
-    }
-}

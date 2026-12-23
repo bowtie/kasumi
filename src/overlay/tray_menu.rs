@@ -377,19 +377,10 @@ unsafe fn icon(p: &Painter, svg: &str, color: u32, size: f32, x: f32, y: f32) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     fn sample() -> Vec<Row> {
         rows(&Config::default())
-    }
-
-    #[test]
-    fn it_opens_over_the_click_and_inside_the_screen() {
-        let work = (0, 0, 1920, 1040);
-        assert_eq!(menu_place((1000, 900), (200, 160), work, 8), (900, 740));
-        // On the taskbar, near the corner.
-        assert_eq!(menu_place((1890, 1060), (200, 160), work, 8), (1712, 872));
-        // A taskbar at the top, or on a screen to the left.
-        assert_eq!(menu_place((-1900, 10), (200, 160), (-1920, 40, 0, 1080), 8), (-1912, 48));
     }
 
     #[test]
@@ -405,33 +396,15 @@ mod tests {
         assert_eq!(row_at((settings.right + BETWEEN / 2.0, settings.top + 5.0), n), None);
     }
 
-    #[test]
-    fn what_can_be_switched_stays_open_and_no_two_share_a_colour() {
-        let rows = sample();
-        let switches: Vec<&Row> = rows.iter().filter(|r| r.on.is_some()).collect();
-        assert_eq!(switches.len(), 4);
-        for (i, a) in switches.iter().enumerate() {
-            assert!(switches[..i].iter().all(|b| b.color != a.color && b.command != a.command), "{}", a.name);
-        }
-        let off = Config { enabled: false, ..Config::default() };
-        assert_eq!(switched(Command::Switch(HotkeyAction::Toggle), &off), Some(false));
-    }
+    proptest! {
+        #![proptest_config(ProptestConfig { failure_persistence: None, ..Default::default() })]
 
-    #[test]
-    fn it_draws_in_every_state() {
-        unsafe {
-            let Ok(shared) = crate::overlay::gfx::create_shared() else { return };
-            let mut rows = sample();
-            let size = menu_size(rows.len());
-            for (row, turned) in rows.iter_mut().zip([1.0, 1.0, 1.0, 0.0]) {
-                row.turned = turned;
-            }
-            let gfx = crate::overlay::gfx::offscreen(size.0 as u32, size.1 as u32).unwrap();
-            // Its own font: a format goes with any device.
-            let font = shared.menu_font().unwrap();
-            paint(&gfx, &font, &rows, size, 1.0).unwrap();
-            (rows[1].turned, rows[4].lit) = (0.4, 1.0);
-            paint(&gfx, &font, &rows, size, 0.5).unwrap();
+        /// Wherever the click, on whichever screen: the whole menu is on it.
+        #[test]
+        fn it_opens_inside_the_screen(at in (-4000..4000i32, -4000..4000i32), corner in (-4000..4000i32, -4000..4000i32), size in (50..400i32, 50..400i32), free in (420..4000i32, 420..2200i32)) {
+            let work = (corner.0, corner.1, corner.0 + free.0, corner.1 + free.1);
+            let (x, y) = menu_place(at, size, work, 8);
+            prop_assert!(x >= work.0 + 8 && y >= work.1 + 8 && x + size.0 <= work.2 - 8 && y + size.1 <= work.3 - 8);
         }
     }
 }

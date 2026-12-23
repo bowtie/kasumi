@@ -346,8 +346,8 @@ impl Window {
         let Some(last) = self.frames.back().map(|f| f.0) else { return };
         let gap = (start - last).max(0);
         self.frames.iter_mut().for_each(|f| f.0 += gap);
-        // The hitches in it were already counted.
-        self.hitch_seen = self.hitch_seen.min(last) + gap;
+        // What was in it is over: a hitch from before the pause is no news after it.
+        self.hitch_seen = last + gap;
     }
 }
 
@@ -447,190 +447,174 @@ pub fn slice_maxima(frames: impl Iterator<Item = (i64, f32)>, slice: f64, out: &
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
     use std::collections::BTreeMap;
 
-    #[test]
-    fn ring_lows_are_the_mean_of_the_slowest_frames() {
-        // 990 frames at 10 ms, 9 at 20 ms and one at 40 ms, one every 10 ms.
-        let mut frames: VecDeque<(i64, f32)> = VecDeque::new();
-        let mut t = 0i64;
-        for ms in std::iter::repeat_n(10.0f32, 990).chain(std::iter::repeat_n(20.0, 9)).chain([40.0]) {
-            t += (ms as f64 * TICKS_PER_MS) as i64;
-            frames.push_back((t, ms));
-        }
-        let r = ring_stats(&frames, [1.0, 0.1]);
-        // Average 10.12 ms.
-        assert!((r.avg_fps.unwrap() - 1000.0 / 10.12).abs() < 0.01);
-        // The slowest 1% is 10 frames: nine at 20 ms and the 40 ms one, mean 22 ms. The 0.1% is the one at 40 ms.
-        assert!((r.lows[0].unwrap() - 1000.0 / 22.0).abs() < 0.01, "{:?}", r.lows);
-        // The 0.1% would be that one frame: no figure.
-        assert_eq!(r.lows[1], None);
-        // Of 10120 ms, the 40 ms frame is over 2.5 times the average.
-        assert!((r.stutter.unwrap() - 100.0 * 40.0 / 10120.0).abs() < 0.001, "{:?}", r.stutter);
-        // Twice the frames: the two slowest.
-        let twice: VecDeque<(i64, f32)> = frames.iter().chain(&frames).copied().collect();
-        assert!((ring_stats(&twice, [1.0, 0.1]).lows[1].unwrap() - 25.0).abs() < 0.01);
+    #[derive(Clone, Debug)]
+    enum Step {
+        /// Frames of this kind: how many records of them, how many in each, and their time. Each record holds the last few
+        /// of the one before again.
+        Play(Source, usize, usize, u32),
+        /// A single one of so many ms.
+        Slow(u32),
+        Halt,
+        NewGame,
     }
 
-    #[test]
-    fn the_lows_cover_a_minute_of_one_kind_of_times() {
-        let rec = Record::parse("name=game");
-        let mut hist = History::default();
-        let start = now_ticks() - 100 * 10_000_000;
-        let mut t = start;
-        // `n` frames of `ms`, sent as `source`.
-        let mut send = |hist: &mut History, source: Source, n: usize, ms: f32| {
-            let fp = (0..n).map(|_| { t += (ms as f64 * TICKS_PER_MS) as i64; (t, ms) }).collect();
-            hist.ingest(&rec, Frames { fp, source, ..Default::default() });
-        };
-        // 90 s at 200 fps: the last minute is kept.
-        send(&mut hist, Source::Present, 18_000, 5.0);
-        assert_eq!(hist.lows(LOW_CUTOFFS).span_secs.round(), 60.0);
-        // Unsteady times go to the graphs, not to the lows.
-        send(&mut hist, Source::Unsteady, 10, 50.0);
-        assert_eq!(hist.lows(LOW_CUTOFFS).lows[0].map(f32::round), Some(200.0));
-        assert_eq!(hist.pframes.back().unwrap().1, 50.0);
-        hist.note_hitches();
-        assert_eq!(hist.fresh_hitch(), None);
-        send(&mut hist, Source::Present, 1, 30.0);
-        hist.note_hitches();
-        assert_eq!(hist.hitches.len(), 1);
+    fn step() -> impl Strategy<Value = Step> {
+        let source = prop_oneof![4 => Just(Source::Present), 4 => Just(Source::Screen), 1 => Just(Source::Away), 1 => Just(Source::Unsteady)];
+        prop_oneof![
+            10 => (source, 1..20usize, 1..30usize, 4..50u32).prop_map(|(s, n, each, ms)| Step::Play(s, n, each, ms)),
+            2 => (50..400u32).prop_map(Step::Slow),
+            1 => Just(Step::Halt),
+            1 => Just(Step::NewGame),
+        ]
     }
 
-    #[test]
-    fn a_menu_without_frame_generation_leaves_the_figures_alone() {
-        let rec = Record::parse("name=game");
-        let mut hist = History::default();
-        let mut t = now_ticks() - 900 * 10_000_000;
-        // Records of 50 ms, as in the game. `late` of them pass before a switch is noticed.
-        let mut play = |hist: &mut History, on: bool, secs: f32, ms: f32, late: usize| {
-            let since = Some(t);
-            for i in 0..(secs * 20.0) as usize {
-                let source = if on != (i < late) { Source::Screen } else { Source::Present };
-                let fp = (0..(50.0 / ms) as usize).map(|_| { t += (ms as f64 * TICKS_PER_MS) as i64; (t, ms) }).collect();
-                hist.ingest(&rec, Frames { fp, source, since, ..Default::default() });
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 100, failure_persistence: None, ..Default::default() })]
+
+        /// Through menus, frame generation going on and off, time in the background and new games: each window holds the
+        /// newest frames of its own kind, none twice and none missing, for a minute at most, and the figures are theirs.
+        #[test]
+        fn the_windows_hold_the_last_minute_of_their_own_frames(steps in proptest::collection::vec(step(), 1..40)) {
+            let mut hist = History::default();
+            let mut t = now_ticks() - 3600 * 10_000_000;
+            let (mut game, mut kind, mut unsteady) = (0, 0, false);
+            // Every frame of each kind there was in this game, and the last record.
+            let mut all: [Vec<f32>; 2] = Default::default();
+            let mut last: Vec<(i64, f32)> = Vec::new();
+            for step in steps {
+                let (source, records, each, ms) = match step {
+                    Step::Play(source, n, each, ms) => (source, n, each, ms),
+                    Step::Slow(ms) => ([Source::Present, Source::Screen][kind], 1, 1, ms),
+                    Step::Halt => (Source::Present, 0, 0, 0),
+                    Step::NewGame => {
+                        (game, kind, unsteady, all) = (game + 1, 0, false, Default::default());
+                        last.clear();
+                        (Source::Present, 0, 0, 0)
+                    }
+                };
+                let rec = Record::parse(&format!("name=game{game}"));
+                if records == 0 {
+                    hist.ingest(&rec, Frames::default());
+                }
+                for _ in 0..records {
+                    let new: Vec<(i64, f32)> = (0..each).map(|_| { t += ms as i64 * 10_000; (t, ms as f32) }).collect();
+                    match source {
+                        Source::Present | Source::Screen => {
+                            kind = (source == Source::Screen) as usize;
+                            all[kind].extend(new.iter().map(|f| f.1));
+                        }
+                        Source::Unsteady => unsteady = true,
+                        _ => {}
+                    }
+                    // What overlaps is of the same kind: another kind starts a record of its own.
+                    let fp = last.iter().copied().chain(new.clone()).collect();
+                    hist.ingest(&rec, Frames { fp, source, ..Default::default() });
+                    hist.note_hitches();
+                    last = new[new.len().saturating_sub(5)..].to_vec();
+                }
+                last.clear();
+                for (window, all) in hist.windows.iter().zip(&all) {
+                    let held: Vec<f32> = window.frames.iter().map(|f| f.1).collect();
+                    prop_assert!(all.ends_with(&held), "not the newest {} of its {}", held.len(), all.len());
+                    prop_assert!(window.frames.iter().zip(window.frames.iter().skip(1)).all(|(a, b)| a.0 < b.0), "out of order");
+                    prop_assert!(window.secs() <= 60.0, "{} s", window.secs());
+                    // Only times that count for neither kind make it hold less.
+                    let sum = |f: &[f32]| f.iter().map(|ms| *ms as f64).sum::<f64>();
+                    prop_assert!(unsteady || held.len() == all.len() || sum(&held) >= 60_000.0, "{} of {} ms", sum(&held), sum(all));
+                }
+                prop_assert!(hist.hitches.iter().zip(hist.hitches.iter().skip(1)).all(|(a, b)| a.end < b.end), "a hitch counted twice");
+                // The figures, worked out again the long way.
+                let mut ms: Vec<f64> = hist.windows[hist.shown].frames.iter().map(|f| f.1 as f64).collect();
+                ms.sort_by(|a, b| b.total_cmp(a));
+                let fps = |part: &[f64]| 1000.0 * part.len() as f64 / part.iter().sum::<f64>();
+                let got = hist.lows(LOW_CUTOFFS);
+                let slowest = |p: f64| Some((ms.len() as f64 * p).round() as usize).filter(|n| *n >= LOW_MIN_FRAMES).map(|n| fps(&ms[..n]));
+                let want = [(ms.len() >= 2).then(|| fps(&ms)), slowest(0.01), slowest(0.001)];
+                for (got, want) in [got.avg_fps, got.lows[0], got.lows[1]].into_iter().zip(want) {
+                    prop_assert_eq!(got.is_some(), want.is_some());
+                    prop_assert!(got.zip(want).is_none_or(|(g, w)| (g as f64 - w).abs() < 0.01), "{:?} for {:?}", got, want);
+                }
             }
-        };
-        let figures = |hist: &History| { let r = hist.lows(LOW_CUTOFFS); (r.avg_fps.unwrap().round(), r.lows[0].unwrap().round(), r.span_secs.round()) };
-        // The game starts without it for a moment, then runs at 200 fps with it.
-        play(&mut hist, false, 0.5, 10.0, 0);
-        play(&mut hist, true, 50.0, 5.0, 0);
-        assert_eq!(figures(&hist), (200.0, 200.0, 50.0));
-        // Menus at 100 fps, noticed a moment late: nothing of them gets into the figures, and nothing is lost.
-        for _ in 0..4 {
-            let before = hist.lows(LOW_CUTOFFS);
-            play(&mut hist, false, 2.0, 10.0, 4);
-            assert_eq!(hist.lows(LOW_CUTOFFS), before);
-            play(&mut hist, true, 0.5, 5.0, 4);
         }
-        assert_eq!(figures(&hist), (200.0, 200.0, 51.0));
-        // Off for good: its own figures, once there are ten seconds of them.
-        play(&mut hist, false, 30.0, 10.0, 4);
-        let (avg, low, secs) = figures(&hist);
-        assert_eq!((avg, low), (100.0, 100.0));
-        assert!((36.0..=39.0).contains(&secs), "{secs}");
-        // Back on: the old ones again, after a few seconds.
-        play(&mut hist, true, 2.0, 5.0, 4);
-        assert_eq!(figures(&hist).0, 100.0);
-        play(&mut hist, true, 2.0, 5.0, 0);
-        assert_eq!(figures(&hist), (200.0, 200.0, 55.0));
-        hist.note_hitches();
-        assert_eq!(hist.hitches.len(), 0);
     }
 
-    #[test]
-    fn a_late_real_frame_is_no_spike_with_frame_generation() {
-        // The usual time, the slow one and the frames per real one: the hitch, if it is one.
-        let seen = |usual: f32, slow: f32, ratio: f32| {
+    proptest! {
+        #![proptest_config(ProptestConfig { failure_persistence: None, ..Default::default() })]
+
+        /// Menus without frame generation, however many, leave the figures as they are.
+        #[test]
+        fn a_short_menu_leaves_the_figures_alone(ms in 2..20u32, slower in 2..5u32, menus in proptest::collection::vec((1..50usize, 1..60usize), 1..12)) {
+            let rec = Record::parse("name=game");
+            let mut hist = History::default();
+            let mut t = now_ticks() - 3600 * 10_000_000;
+            // So many records of 50 ms.
+            let mut play = |hist: &mut History, source: Source, records: usize, ms: u32| {
+                for _ in 0..records {
+                    let fp = (0..(50 / ms).max(1)).map(|_| { t += ms as i64 * 10_000; (t, ms as f32) }).collect();
+                    hist.ingest(&rec, Frames { fp, source, ..Default::default() });
+                }
+            };
+            play(&mut hist, Source::Screen, 400, ms);
+            let figures = |hist: &History| { let r = hist.lows(LOW_CUTOFFS); (r.avg_fps, r.lows[0]) };
+            let before = figures(&hist);
+            for (menu, back) in menus {
+                play(&mut hist, Source::Present, menu * 50 / (ms * slower).max(50) as usize, ms * slower);
+                prop_assert_eq!(figures(&hist), before);
+                play(&mut hist, Source::Screen, back, ms);
+                prop_assert_eq!(figures(&hist), before);
+            }
+        }
+
+        /// A frame is a spike when the delay is longer than a real frame takes, with frame generation and without.
+        #[test]
+        fn a_spike_is_judged_against_a_real_frame(usual in 2.0..30.0f32, ratio in 1..5u32, delay in 0.0..3.0f32) {
+            prop_assume!((delay - 1.0).abs() > 0.02);
             let rec = Record::parse(&format!("name=game\u{1f}ratio={ratio}"));
             let mut hist = History::default();
-            let mut t = now_ticks() - 3 * 10_000_000;
-            let source = if ratio > 1.05 { Source::Screen } else { Source::Present };
+            let mut t = now_ticks() - 60 * 10_000_000;
+            let slow = usual + usual * ratio as f32 * delay;
+            let source = if ratio > 1 { Source::Screen } else { Source::Present };
             let fp = (0..200).map(|i| if i == 150 { slow } else { usual }).map(|ms| { t += (ms as f64 * TICKS_PER_MS) as i64; (t, ms) }).collect();
             hist.ingest(&rec, Frames { fp, source, ..Default::default() });
-            hist.lag = 0.0;
             hist.note_hitches();
-            hist.fresh_hitch()
-        };
-        // Measured in Silver Palace: a real frame of 20 instead of 12 ms, all of the delay in one 6 ms gap.
-        assert_eq!(seen(6.0, 14.0, 2.0), None);
-        assert_eq!(seen(6.0, 14.0, 1.0), Some(14.0), "without frame generation that is over twice the usual");
-        // The same delay with three generated frames for each real one.
-        assert_eq!(seen(3.0, 11.0, 4.0), None);
-        // A real frame that takes over twice its time.
-        assert_eq!(seen(6.0, 20.0, 2.0), Some(20.0));
-        assert_eq!(seen(16.7, 48.0, 1.0), Some(48.0));
-    }
-
-    #[test]
-    fn a_scale_does_not_flip_between_two_steps() {
-        let from = |target: f32, need: f32| Scale { target, ..Default::default() }.next(need, 114.0);
-        assert_eq!(from(16.5, 18.0), 22.0);
-        assert_eq!(from(22.0, 16.0), 22.0);
-        assert_eq!(from(22.0, 13.9), 16.5);
-        assert_eq!(from(110.0, 16.0), 16.5);
-    }
-
-    #[test]
-    fn time_in_the_background_pauses_the_window() {
-        let rec = Record::parse("name=game");
-        let mut hist = History::default();
-        let mut t = now_ticks() - 400 * 10_000_000;
-        let mut send = |hist: &mut History, source: Source, secs: f32, ms: f32| {
-            let fp = (0..(secs * 1000.0 / ms) as usize).map(|_| { t += (ms as f64 * TICKS_PER_MS) as i64; (t, ms) }).collect();
-            hist.ingest(&rec, Frames { fp, source, ..Default::default() });
-        };
-        let span = |hist: &History| hist.lows(LOW_CUTOFFS).span_secs.round();
-        send(&mut hist, Source::Screen, 39.9, 5.0);
-        send(&mut hist, Source::Screen, 0.1, 20.0);
-        hist.note_hitches();
-        assert_eq!(hist.hitches.len(), 5);
-        let before = hist.lows(LOW_CUTOFFS);
-        // Two minutes away at 30 fps, then a halt's record, which has no frames: nothing moves.
-        send(&mut hist, Source::Away, 120.0, 33.3);
-        send(&mut hist, Source::Present, 0.0, 5.0);
-        assert_eq!(hist.lows(LOW_CUTOFFS), before);
-        // Back: it goes on from where it was, and still covers a minute at most.
-        send(&mut hist, Source::Away, 1.2, 5.0);
-        send(&mut hist, Source::Screen, 10.0, 5.0);
-        assert_eq!(span(&hist), 50.0);
-        hist.note_hitches();
-        assert_eq!(hist.hitches.len(), 0, "over a minute old, and not counted again");
-        send(&mut hist, Source::Screen, 30.0, 5.0);
-        assert_eq!(span(&hist), 60.0);
-        // Unsteady times in front of the player still let old figures go.
-        send(&mut hist, Source::Unsteady, 70.0, 5.0);
-        assert_eq!(hist.windows[1].frames.len(), 0);
-    }
-
-    #[test]
-    fn slice_maxima_match_the_btree_merge() {
-        let frames = [(0i64, 1.0f32), (100, 2.0), (150, 3.0), (900, 0.5), (1100, 4.0), (5000, 5.0)];
-        let slice = 1000.0;
-        let mut got = Vec::new();
-        slice_maxima(frames.into_iter(), slice, &mut got);
-        let mut old: BTreeMap<i64, f32> = BTreeMap::new();
-        for (t, ms) in frames {
-            let m = old.entry((t as f64 / slice).floor() as i64).or_insert(0.0);
-            *m = m.max(ms);
+            prop_assert_eq!(hist.hitches.iter().map(|h| h.ms).collect::<Vec<_>>(), if delay > 1.0 { vec![slow] } else { vec![] });
         }
-        assert_eq!(got, old.into_iter().collect::<Vec<_>>());
-    }
 
-    #[test]
-    fn easing_toward_a_target_is_the_same_however_often_it_steps() {
-        let target = 100.0f32;
-        let value_at = |hz: f32| {
-            let mut v = 0.0f32;
-            for _ in 0..hz as usize {
-                v += (target - v) * ease_rate(0.03, 1.0 / hz);
+        /// The graph's scale does not go back and forth for frames that are about as long.
+        #[test]
+        fn a_scale_does_not_flip(need in 1.0..400.0f32, wobble in proptest::collection::vec(1.0..1.1f32, 2..40), height in 60.0..300.0f32) {
+            let mut scale = Scale::default();
+            let mut last = 0.0;
+            for w in wobble {
+                scale.target = scale.next(need * w, height);
+                prop_assert!(scale.target >= last, "{} after {}", scale.target, last);
+                last = scale.target;
             }
-            v
-        };
-        let base = value_at(EASE_HZ);
-        for hz in [EASE_HZ / 2.0, EASE_HZ, EASE_HZ * 2.0] {
-            let v = value_at(hz);
-            assert!((v - base).abs() <= base * 0.01, "{hz} Hz: {v} vs {base}");
+        }
+
+        /// Drawn in fewer steps, no frame goes missing from the graph: each slice of time has its longest.
+        #[test]
+        fn a_slice_keeps_its_longest_frame(frames in proptest::collection::vec((1..400_000i64, 0.1..100.0f32), 0..300), slice in 10_000.0..2_000_000.0f64) {
+            let mut t = 0;
+            let frames: Vec<(i64, f32)> = frames.into_iter().map(|(gap, ms)| { t += gap; (t, ms) }).collect();
+            let mut want: BTreeMap<i64, f32> = BTreeMap::new();
+            for (t, ms) in &frames {
+                let m = want.entry((*t as f64 / slice).floor() as i64).or_insert(0.0);
+                *m = m.max(*ms);
+            }
+            let mut got = Vec::new();
+            slice_maxima(frames.into_iter(), slice, &mut got);
+            prop_assert_eq!(got, want.into_iter().collect::<Vec<_>>());
+        }
+
+        /// Numbers ease at the same speed however often they are drawn.
+        #[test]
+        fn easing_does_not_depend_on_the_refresh_rate(rate in 0.01..0.3f32, hz in 30..500u32) {
+            let after_a_second = |hz: u32| (0..hz).fold(0.0f32, |v, _| v + (100.0 - v) * ease_rate(rate, 1.0 / hz as f32));
+            prop_assert!((after_a_second(hz) - after_a_second(72)).abs() < 0.1);
         }
     }
 }
