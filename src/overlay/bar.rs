@@ -39,7 +39,7 @@ pub const BAR_LIMIT_FADE: Duration = Duration::from_millis(220);
 const BAR_FIT_RATE: f32 = 11.0;
 
 /// How long a Bar group takes to grow in or shrink out.
-pub const BAR_ANIM: Duration = Duration::from_millis(280);
+pub const BAR_ANIM: Duration = Duration::from_millis(400);
 
 /// How much of the Bar's surface is on the screen (96-dpi units): all of it, unless the work area is
 /// narrower, as at a high scale on a small display.
@@ -215,7 +215,7 @@ fn game_groups(rec: &Record, hist: &History, cfg: &Config, limit: [f32; 2]) -> V
             BarGroup::Fps => says.fps(cfg.fps_shown, lost.is_some()),
             BarGroup::Api => match (lost, rec.s("api")) {
                 (Some(notice), _) => badge(notice, th().orange),
-                (None, Some(api)) => badge(api_short(api), th().blue),
+                (None, Some(api)) => badge(api_short(api), th().api()),
                 (None, None) => continue,
             },
             BarGroup::Frame => says.frame(),
@@ -224,7 +224,7 @@ fn game_groups(rec: &Record, hist: &History, cfg: &Config, limit: [f32; 2]) -> V
             BarGroup::Gpu | BarGroup::Cpu | BarGroup::Vram | BarGroup::Ram => says.load(group),
             BarGroup::Latency => says.latency(),
             // Only on the Card.
-            BarGroup::Spike | BarGroup::Graph | BarGroup::Limit => continue,
+            BarGroup::Mode | BarGroup::Spike | BarGroup::Graph | BarGroup::Limit => continue,
         };
         out.push((group, vec![piece]));
     }
@@ -361,7 +361,9 @@ pub unsafe fn draw_figures(gfx: &Gfx, cfg: &Config, laid: &Laid) -> Result<()> {
         };
         if growing {
             let size = 0.55 + 0.45 * k;
-            p.moved(size, (middle * (1.0 - size), cy * (1.0 - size)), k * seen, draw)?;
+            // Gone before its neighbours close in on it.
+            let faded = ((k - 0.4) / 0.6).max(0.0);
+            p.moved(size, (middle * (1.0 - size), cy * (1.0 - size)), faded * seen, draw)?;
         } else if seen < 1.0 {
             p.moved(1.0, (0.0, 0.0), seen, draw)?;
         } else {
@@ -411,14 +413,14 @@ mod tests {
         let (mut bar, cfg) = (BarState::default(), Config::default());
         let group = |g| (g, vec![badge("x", 0)]);
         let progress = |bar: &BarState, g| bar.groups.iter().find(|b| b.group == g).map(|b| b.progress);
-        bar.step_groups(vec![group(BarGroup::Fps)], &cfg, 0.07);
+        bar.step_groups(vec![group(BarGroup::Fps)], &cfg, 0.1);
         assert_eq!(progress(&bar, BarGroup::Fps), Some(1.0));
         // Half way in, half way out again, gone.
-        bar.step_groups(vec![group(BarGroup::Fps), group(BarGroup::Lows)], &cfg, 0.14);
+        bar.step_groups(vec![group(BarGroup::Fps), group(BarGroup::Lows)], &cfg, 0.2);
         assert!((progress(&bar, BarGroup::Lows).unwrap() - 0.5).abs() < 0.01);
-        bar.step_groups(vec![group(BarGroup::Fps)], &cfg, 0.07);
+        bar.step_groups(vec![group(BarGroup::Fps)], &cfg, 0.1);
         assert!((progress(&bar, BarGroup::Lows).unwrap() - 0.25).abs() < 0.01);
-        bar.step_groups(vec![group(BarGroup::Fps)], &cfg, 0.14);
+        bar.step_groups(vec![group(BarGroup::Fps)], &cfg, 0.2);
         assert_eq!(progress(&bar, BarGroup::Lows), None);
     }
 

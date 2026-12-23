@@ -8,7 +8,6 @@ use crate::overlay::style::{cpu_color, gpu_color, rect, rgb, th};
 use crate::overlay::widget::{bottleneck, cell, HEAD_CY, lost_notice, PAD, pill, PLOT_RADIUS, SCALE_FADE, scroll_points, swatch, tallest, time_scale, view_end, widget_frame};
 use kasumi::design::{bright, soft};
 use kasumi::config::Config;
-use kasumi::theme::mix;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Dxgi::DXGI_PRESENT;
 use windows::core::Result;
@@ -16,7 +15,7 @@ use windows::core::Result;
 /// The stages of a frame, each in its own colour of the theme: (label, colour). Present has no line
 /// in the graph (it is a short span), only its number and its part of the latency bar.
 pub fn stage_colors() -> [(&'static str, u32); 4] {
-    [("Simulation", th().blue), ("Render submit", th().yellow), ("Present", th().green), ("To screen", th().magenta)]
+    [("Simulation", th().simulation()), ("Render submit", th().submit()), ("Present", th().present()), ("To screen", th().to_screen())]
 }
 
 /// The lines of the latency graph: series, colour, strength of the fill. Three that say where the time
@@ -131,7 +130,7 @@ pub unsafe fn draw_latency(gfx: &Gfx, rec: &Record, w: f32, h: f32, cfg: &Config
             (s[3].0, s[3].1, ms("to_screen"), false),
             ("GPU busy", gpu_color(), gpu_ms, false),
             ("CPU busy", cpu_color(), cpu_ms, false),
-            ("GPU latency", mix(gpu_color(), th().blue, 0.5), ms("gpu_lat"), false),
+            ("GPU latency", th().gpu_latency(), ms("gpu_lat"), false),
             ("Total latency", bright(), total, false),
             ("PC latency", th().comment, ms("pc_lat"), true),
         ]

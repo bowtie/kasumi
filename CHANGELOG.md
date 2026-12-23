@@ -16,6 +16,7 @@
 - **Your game in the preview.** The preview shows a faded picture of the game Kasumi follows, or your wallpaper when there is none, so you can see how the widgets read over it. Pictures are only taken while the settings window is in front. The followed game has a card at the top of the widgets.
 - **A preview beside the window.** The preview is a piece of its own that comes out of the settings, fades into them again, and moves along with them, on the right or, without room there, on the left, also while you drag them. Drag its outer corner to make it bigger or smaller; it keeps its shape and remembers its size. Resetting the settings brings its first size back. The settings look the same with and without it, with the overlay's switch at the top.
 - **A livelier preview.** Dragging a widget shows the spots it can snap to, and it glides into place. A widget dropped on another swaps places with it, or the other moves to the nearest free spot.
+- **A Card you can arrange.** Drag its GPU, CPU, VRAM and RAM rows into the order you want. The display mode at its top right has its own switch; without that and the graphics API the Card gets shorter.
 
 ### Changed
 - **Reordering you can see.** Drag a figure in the Bar's list and its row moves up and down with the pointer while the others make way. The figures in the Bar slide to their new places as you do.
@@ -23,7 +24,7 @@
 - **Settings open at once.** The window is made ready in the background after Kasumi starts, so the first click on the tray icon no longer waits for it.
 - **Changes you can follow.** Switching between Card and Bar turns the panel from one into the other, in the preview and over the game. Widgets you move glide to their new place over the game too, and in the preview they jump onto a spot as soon as you drag them near one, with the overlay following along. The ticks and small boxes in the settings move when clicked.
 - **Pickers without pop-ups.** The themes open in the window itself, two to a row with a way back, and the game picker folds out under the game's card.
-- **A tidier settings window.** The stats panel is a Card or a Bar, picked at the top of its options. Both list their figures in the same order, each with its own ticks, and the graphics API, frame time and bottleneck have switches in both. *Game / System* and *Live / Hitch* are one small box on the figure's row, and starting and closing have a card of their own.
+- **A tidier settings window.** The stats panel is a Card or a Bar, picked at the top of its options. Each lists its figures with its own ticks, and the graphics API, frame time and bottleneck have switches in both. *Game / System* and *Live / Hitch* are one small box on the figure's row, and starting and closing have a card of their own.
 - **Panels that are easier to read over a game.** Text in the Card and the widgets loses the dark outline that filled its small letters, and is brighter; names and units are a size larger.
 - **A Bar that is easier to read.** Its letters lose their dark outline, the numbers are brighter and the units larger, and the frame time has two decimals below 10 ms. A figure glides to its new width as soon as its number gains or loses a digit.
 - **Graphs show spikes whole.** Their scale grows to fit the tallest frame and settles back once it has left, instead of cutting it off at the top. Frame pacing always has five times to read it by and latency six.
@@ -39,6 +40,7 @@
 - **Graphs draw evenly at any refresh rate.** 90 Hz, 144 Hz and 240 Hz displays now redraw the graphs at a steady rate (90, 72 and 120 times a second) rather than dropping to uneven steps.
 - **The bottleneck holds still.** In a game near the line between two answers it could change several times a second. *CPU bound* now stays until the GPU takes as long as the CPU, and the other way round, and another answer shows once it was the limit for most of the last 5 seconds. What holds the graphics card back (*power limit* and the like) is held the same way, and the Card's highlight fades instead of blinking.
 - **A small update icon.** When a newer version is out, Windows shows a notification from the tray, once per version and never over a game; clicking it opens the update. In the settings, a message drops out from under the title bar for a few seconds, and a download icon beside Kasumi's version leads to the update in the settings. The preview's button moves along as the preview opens, closes or changes sides.
+- **Everything fades in and out.** A figure you tick, a widget you switch on or off and the whole overlay fade over the game and in the preview, while what is left closes up. The Card's list follows the Card from top to bottom, and the stats panel's options always stay open.
 - **Clicking a widget in the preview** points at its card in the settings: the card's icon lights up and hops. The guidelines only show while you drag.
 
 ### Faster

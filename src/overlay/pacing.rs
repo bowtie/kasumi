@@ -73,7 +73,7 @@ pub unsafe fn draw_pacing_graph(gfx: &Gfx, rec: &Record, hist: &mut History, w: 
             point.Y = plot.bottom - (point.Y / top).clamp(0.0, 1.0) * (plot.bottom - plot.top);
         }
         time_scale(&p, plot, top)?;
-        let drawn = p.clipped_fade_in(plot, PLOT_RADIUS, SCALE_FADE.0, SCALE_FADE.1, || p.curve(plot, &pts, th().blue, 0.5));
+        let drawn = p.clipped_fade_in(plot, PLOT_RADIUS, SCALE_FADE.0, SCALE_FADE.1, || p.curve(plot, &pts, th().pacing_graph(), 0.5));
         gfx.scratch.borrow_mut().points = pts;
         drawn?;
     }
@@ -131,7 +131,7 @@ pub unsafe fn draw_pacing(gfx: &Gfx, rec: &Record, hist: &mut History, w: f32, h
             let low = ring.lows[i];
             let color = low.map_or(th().comment, |low| lows_color(low, avg, i == 0));
             let frac = low.map_or(0.0, |low| if avg > 0.0 { low / avg } else { 0.0 });
-            p.bar(rect(left + 8.0, cy - 2.5, w - PAD - 64.0, cy + 2.5), frac, if color == bright() { th().blue } else { color })?;
+            p.bar(rect(left + 8.0, cy - 2.5, w - PAD - 64.0, cy + 2.5), frac, if color == bright() { th().pacing_graph() } else { color })?;
             p.text_right(&low.map_or("–".to_string(), |low| format!("{low:.1}")), &g.f_head, w - PAD, cy, color)?;
         }
 

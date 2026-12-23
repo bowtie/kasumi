@@ -645,7 +645,7 @@ impl Settings {
 
     /// Whether something in the preview is on its way somewhere, so it needs another draw.
     fn preview_moving(&self) -> bool {
-        self.shape_turning() || self.bar_slides.moving() || self.glides.iter().chain([&self.landing_glide]).flatten().any(Glide::moving)
+        self.shape_turning() || self.shown.moving() || self.part_fades.iter().any(Fade::moving) || self.panel_slides.moving() || self.glides.iter().chain([&self.landing_glide]).flatten().any(Glide::moving)
     }
 }
 

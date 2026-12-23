@@ -48,8 +48,8 @@ impl Figures<'_> {
         let (name, value, tint) = match (generated, shown) {
             (Some((kind, real)), FpsShown::Both) => (kind, format!("{screen} / {real}"), frame_gen_color(self.rec)),
             (Some((kind, _)), FpsShown::Screen) => (kind, screen.into(), frame_gen_color(self.rec)),
-            (Some((_, real)), FpsShown::Real) => ("FPS".into(), real.into(), th().green),
-            (None, _) => ("FPS".into(), screen.into(), th().green),
+            (Some((_, real)), FpsShown::Real) => ("FPS".into(), real.into(), th().fps()),
+            (None, _) => ("FPS".into(), screen.into(), th().fps()),
         };
         chip(&name, value, tint, color, 0.0)
     }
@@ -59,7 +59,7 @@ impl Figures<'_> {
             Some(ms) => (ms_text(ms), th().red),
             None => (self.rec.f("pms").or(self.rec.f("ms")).map_or("–".into(), frame_text), th().fg),
         };
-        chip("FT", format!("{text} ms"), th().yellow, color, 0.0)
+        chip("FT", format!("{text} ms"), th().frame(), color, 0.0)
     }
 
     pub fn lows(&self) -> BarPiece {
@@ -68,7 +68,7 @@ impl Figures<'_> {
         let [one, tenth] = ring.lows;
         // Tinted by the slower of the two, which says more about stutter.
         let color = tenth.map_or(th().fg, |l| lows_color(l, average, false));
-        chip("LOW", format!("{} / {}", num(one, 0), num(tenth, 0)), th().yellow, color, 0.0)
+        chip("LOW", format!("{} / {}", num(one, 0), num(tenth, 0)), th().lows(), color, 0.0)
     }
 
     pub fn latency(&self) -> BarPiece {
@@ -76,16 +76,16 @@ impl Figures<'_> {
             (Some(l), ts) => Some(l + ts.unwrap_or(0.0)),
             (None, ts) => ts,
         };
-        chip("LAT", format!("{} ms", num(total, 0)), th().accent, th().dim, 0.0)
+        chip("LAT", format!("{} ms", num(total, 0)), th().latency(), th().dim, 0.0)
     }
 
     pub fn gpu(&self) -> BarPiece {
         // Never a warning: a game that uses the whole GPU is as it should be.
-        self.usage("GPU", th().teal, "gpu_util", self.limit[0], |_| th().dim)
+        self.usage("GPU", th().gpu(), "gpu_util", self.limit[0], |_| th().dim)
     }
 
     pub fn cpu(&self) -> BarPiece {
-        self.usage("CPU", th().orange, "cpu_pct", self.limit[1], load)
+        self.usage("CPU", th().cpu(), "cpu_pct", self.limit[1], load)
     }
 
     fn usage(&self, name: &str, color: u32, key: &str, limit: f32, warn: fn(f32) -> u32) -> BarPiece {
@@ -96,9 +96,9 @@ impl Figures<'_> {
     /// VRAM or RAM: what the game uses, or the whole system by choice; red when the whole system is nearly full.
     pub fn memory(&self, group: BarGroup) -> BarPiece {
         let (name, color, keys, system) = if group == BarGroup::Vram {
-            ("VRAM", th().blue, ["vram_used", "vram_total", "vram_game"], self.system[0])
+            ("VRAM", th().vram(), ["vram_used", "vram_total", "vram_game"], self.system[0])
         } else {
-            ("RAM", th().magenta, ["ram_used", "ram_total", "ram_game"], self.system[1])
+            ("RAM", th().ram(), ["ram_used", "ram_total", "ram_game"], self.system[1])
         };
         let [used, total, game] = keys.map(|k| self.rec.f(k));
         let pct = used.zip(total).filter(|&(_, t)| t > 0.0).map(|(u, t)| u / t * 100.0);

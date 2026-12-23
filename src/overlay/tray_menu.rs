@@ -76,9 +76,9 @@ fn rows(cfg: &Config) -> Vec<Row> {
     };
     vec![
         row(Command::Switch(HotkeyAction::Toggle), "Overlay", Some(include_str!("../../assets/icons/power.svg")), th().green),
-        row(Command::Switch(HotkeyAction::Panel), "Stats panel", None, th().blue),
-        row(Command::Switch(HotkeyAction::Latency), "Latency", None, th().orange),
-        row(Command::Switch(HotkeyAction::Pacing), "Frame pacing", None, th().teal),
+        row(Command::Switch(HotkeyAction::Panel), "Stats panel", None, th().stats_panel()),
+        row(Command::Switch(HotkeyAction::Latency), "Latency", None, th().latency_widget()),
+        row(Command::Switch(HotkeyAction::Pacing), "Frame pacing", None, th().pacing_widget()),
         row(Command::Settings, "Settings", Some(include_str!("../../assets/icons/sliders-horizontal.svg")), th().accent),
         row(Command::Quit, "Quit", Some(include_str!("../../assets/icons/x.svg")), th().red),
     ]

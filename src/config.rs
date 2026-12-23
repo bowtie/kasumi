@@ -24,6 +24,23 @@ fn keys(groups: &[BarGroup]) -> Vec<String> {
     groups.iter().map(|g| g.key().to_string()).collect()
 }
 
+/// The groups of `own` in the order of `keys`; one that isn't there comes after what is before it in `own`.
+fn arranged(keys: &[String], own: &[BarGroup]) -> Vec<BarGroup> {
+    let mut order: Vec<BarGroup> = Vec::new();
+    for key in keys {
+        if let Some(g) = BarGroup::from_key(key).filter(|g| own.contains(g) && !order.contains(g)) {
+            order.push(g);
+        }
+    }
+    for (i, &g) in own.iter().enumerate() {
+        if !order.contains(&g) {
+            let before = i.checked_sub(1).and_then(|b| order.iter().position(|o| *o == own[b]));
+            order.insert(before.map_or(0, |b| b + 1), g);
+        }
+    }
+    order
+}
+
 fn t() -> bool { true }
 
 /// Panel geometry shared by the overlay and its preview (96-dpi units).
@@ -121,7 +138,7 @@ impl FpsShown {
     }
 }
 
-/// What the stats panel can show: `BarGroup::LIST` for the Card, `design::GROUPS` for the Bar.
+/// What the stats panel can show: all of it on the Card, `design::GROUPS` in the Bar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BarGroup {
     /// The fps: always shown.
@@ -142,6 +159,8 @@ pub enum BarGroup {
     Latency,
     /// The render API as a badge ("DX12", "Vulkan").
     Api,
+    /// How the frames get on the screen ("Independent flip"), at the Card's top right.
+    Mode,
     /// The frame graph, on the Card.
     Graph,
     /// What limits the frame rate: words on the Card, a light on the GPU's and the CPU's figure in the Bar.
@@ -152,7 +171,7 @@ pub enum BarGroup {
 
 impl BarGroup {
     /// Every group, in the default order.
-    pub const ALL: [BarGroup; 12] = [
+    pub const ALL: [BarGroup; 13] = [
         BarGroup::Api,
         BarGroup::Fps,
         BarGroup::Frame,
@@ -165,29 +184,17 @@ impl BarGroup {
         BarGroup::Graph,
         BarGroup::Limit,
         BarGroup::Spike,
+        BarGroup::Mode,
     ];
 
-    /// Every group in the order the settings window lists them, which is the same for every shape until the user
-    /// rearranges the Bar. The Card can show them all.
-    pub const LIST: [BarGroup; 12] = [
-        BarGroup::Api,
-        BarGroup::Fps,
-        BarGroup::Frame,
-        BarGroup::Lows,
-        BarGroup::Latency,
-        BarGroup::Gpu,
-        BarGroup::Cpu,
-        BarGroup::Vram,
-        BarGroup::Ram,
-        BarGroup::Graph,
-        BarGroup::Spike,
-        BarGroup::Limit,
-    ];
+    /// The Card's hardware rows, in the usual order.
+    pub const HARDWARE: [BarGroup; 4] = [BarGroup::Gpu, BarGroup::Cpu, BarGroup::Vram, BarGroup::Ram];
 
     /// The name the config file and the settings list use.
     pub fn key(self) -> &'static str {
         match self {
             BarGroup::Api => "api",
+            BarGroup::Mode => "mode",
             BarGroup::Fps => "fps",
             BarGroup::Frame => "frame",
             BarGroup::Lows => "lows",
@@ -206,6 +213,7 @@ impl BarGroup {
     pub fn name(self) -> &'static str {
         match self {
             BarGroup::Api => "Graphics API",
+            BarGroup::Mode => "Display mode",
             BarGroup::Fps => "FPS",
             BarGroup::Frame => "Frame time",
             BarGroup::Lows => "Lows",
@@ -427,10 +435,14 @@ pub struct Config {
     /// The Bar's groups in the order the user arranged them (keys, see `BarGroup::key`). Groups missing from the list
     /// go where they usually are.
     pub bar_order: Vec<String>,
+    /// The Card's hardware rows in the order the user arranged them, the same way.
+    pub card_order: Vec<String>,
     /// Which frame rate the FPS is with frame generation, in the Card and the Bar.
     pub fps_shown: FpsShown,
     /// What the Card shows besides the fps.
     pub show_api: bool,
+    /// The display mode at the top right.
+    pub show_mode: bool,
     pub show_graph: bool,
     pub show_frame: bool,
     pub show_lows: bool,
@@ -490,6 +502,8 @@ impl Default for Config {
             bar_frame_hitch: false,
             bar_order: Vec::new(),
             show_api: t(),
+            show_mode: t(),
+            card_order: Vec::new(),
             show_graph: t(),
             show_frame: t(),
             show_lows: t(),
@@ -571,6 +585,35 @@ pub fn place(fx: f32, fy: f32, work: (i32, i32, i32, i32), w: i32, h: i32, scale
     (x.round() as i32, y.round() as i32)
 }
 
+/// Where the Card's parts are, in 96-dpi units.
+pub struct CardLayout {
+    /// Where the frame section starts, under the line with the API and the display mode, and its height.
+    pub section_top: f32,
+    pub section: f32,
+    /// The middle of the first hardware row; the others follow `ROW` apart.
+    pub first_row: f32,
+    /// The middle of the last line.
+    pub footer: f32,
+    pub height: f32,
+}
+
+impl CardLayout {
+    pub const ROW: f32 = 32.0;
+
+    /// With so much of the top line, the graph, the hardware rows (their number) and the last line. In between two whole states, as while
+    /// a figure comes or goes in the preview, everything is in between too.
+    pub fn new(header: f32, graph: f32, rows: f32, footer: f32) -> CardLayout {
+        let section = 82.0 + 46.0 * graph;
+        let section_top = 14.0 + 40.0 * header;
+        let end = section_top + section;
+        // The first row brings the space above it along.
+        let (first, more) = (rows.min(1.0), (rows - 1.0).max(0.0) * Self::ROW);
+        let line = end + 40.0 + 20.0 * first + more;
+        let without = end + 14.0 + 36.0 * first + more;
+        CardLayout { section_top, section, first_row: end + 32.0, footer: line, height: without + (line + 18.0 - without) * footer }
+    }
+}
+
 impl Config {
     pub fn path() -> PathBuf {
         if let Some(path) = std::env::var_os("KASUMI_CONFIG") {
@@ -637,21 +680,17 @@ impl Config {
 
     /// Every group the Bar has, in the order the user chose (shown or not).
     pub fn bar_order(&self) -> Vec<BarGroup> {
-        let own = crate::design::GROUPS;
-        let mut order: Vec<BarGroup> = Vec::new();
-        for key in &self.bar_order {
-            if let Some(g) = BarGroup::from_key(key).filter(|g| own.contains(g) && !order.contains(g)) {
-                order.push(g);
-            }
-        }
-        for (i, &g) in own.iter().enumerate() {
-            if !order.contains(&g) {
-                // After what comes before it in the usual order.
-                let before = i.checked_sub(1).and_then(|b| order.iter().position(|o| *o == own[b]));
-                order.insert(before.map_or(0, |b| b + 1), g);
-            }
-        }
-        order
+        arranged(&self.bar_order, &crate::design::GROUPS)
+    }
+
+    /// The Card's hardware rows in the order the user chose (shown or not).
+    pub fn card_rows(&self) -> Vec<BarGroup> {
+        arranged(&self.card_order, &BarGroup::HARDWARE)
+    }
+
+    /// The figures of the stats panel that can change places, in its shape: all of the Bar's, the Card's hardware rows.
+    pub fn movable(&self) -> Vec<BarGroup> {
+        if self.style == PanelStyle::Card { self.card_rows() } else { self.bar_order() }
     }
 
     /// Whether a group is switched on in the Bar, or None for one that has no switch there (the fps always
@@ -661,7 +700,7 @@ impl Config {
             // Not a figure of its own there, but the light on the GPU's and the CPU's.
             return Some(self.marks_limit());
         }
-        (!matches!(g, BarGroup::Fps | BarGroup::Graph | BarGroup::Spike)).then(|| self.bar_shown.iter().any(|k| k == g.key()))
+        (!matches!(g, BarGroup::Fps | BarGroup::Graph | BarGroup::Spike | BarGroup::Mode)).then(|| self.bar_shown.iter().any(|k| k == g.key()))
     }
 
     /// Switches a group on or off in the Bar (one that always shows ignores it).
@@ -696,6 +735,7 @@ impl Config {
             BarGroup::Spike => self.show_spike,
             BarGroup::Limit => self.show_verdict,
             BarGroup::Api => self.show_api,
+            BarGroup::Mode => self.show_mode,
             BarGroup::Fps => return None,
         })
     }
@@ -715,6 +755,7 @@ impl Config {
             BarGroup::Spike => &mut self.show_spike,
             BarGroup::Limit => &mut self.show_verdict,
             BarGroup::Api => &mut self.show_api,
+            BarGroup::Mode => &mut self.show_mode,
             BarGroup::Fps => return,
         };
         *switch = !on;
@@ -741,22 +782,25 @@ impl Config {
         if self.style == PanelStyle::Card { self.toggle_card_group(g) } else { self.toggle_bar_group(g) }
     }
 
-    /// The settings window's list, what the stats panel can show in its shape: the Bar's groups in the order they show
-    /// there, then what lights up in them.
+    /// The settings window's list, what the stats panel can show in its shape: the Card's figures from its top to its
+    /// bottom, or the Bar's in the order they show there, then what lights up in them.
     pub fn group_list(&self) -> Vec<BarGroup> {
         match self.style {
-            PanelStyle::Card => BarGroup::LIST.to_vec(),
+            PanelStyle::Card => {
+                let top = [BarGroup::Api, BarGroup::Mode, BarGroup::Fps, BarGroup::Frame, BarGroup::Graph, BarGroup::Lows];
+                top.into_iter().chain(self.card_rows()).chain([BarGroup::Latency, BarGroup::Spike, BarGroup::Limit]).collect()
+            }
             PanelStyle::Bar => self.bar_order().into_iter().chain([BarGroup::Limit]).collect(),
         }
     }
 
-    /// Moves group `from` to where `to` is in the Bar's order.
-    pub fn move_bar_group(&mut self, from: BarGroup, to: BarGroup) {
-        let mut order = self.bar_order();
+    /// Moves group `from` to where `to` is, among those that can change places.
+    pub fn move_group(&mut self, from: BarGroup, to: BarGroup) {
+        let mut order = self.movable();
         let (Some(a), Some(b)) = (order.iter().position(|&g| g == from), order.iter().position(|&g| g == to)) else { return };
         let g = order.remove(a);
         order.insert(b, g);
-        self.bar_order = keys(&order);
+        *(if self.style == PanelStyle::Card { &mut self.card_order } else { &mut self.bar_order }) = keys(&order);
     }
 
     /// Estimated Bar width for the shown sections (the overlay measures the real one).
@@ -814,27 +858,14 @@ impl Config {
 
     /// Height of the Card for the enabled sections, in 96-dpi units.
     pub fn panel_height(&self) -> f32 {
-        let sec_top = 54.0;
-        let sec_h = if self.show_graph { 128.0 } else { 82.0 };
-        let divider_y = sec_top + sec_h + 12.0;
-        let first_cy = divider_y + 20.0;
-        let rows = [self.show_gpu, self.show_cpu, self.show_vram, self.show_ram];
-        let row_count = rows.iter().filter(|&&b| b).count();
-        let mut panel_h = if row_count > 0 {
-            first_cy + (row_count as f32 - 1.0) * 32.0 + 18.0
-        } else {
-            // Nothing under the frame section: the panel ends just below it, with no divider.
-            sec_top + sec_h + 14.0
-        };
-        if self.footer_shown() {
-            let footer_cy = if row_count > 0 {
-                first_cy + (row_count as f32 - 1.0) * 32.0 + 28.0
-            } else {
-                divider_y + 28.0
-            };
-            panel_h = panel_h.max(footer_cy + 18.0);
-        }
-        panel_h
+        self.card_layout().height
+    }
+
+    /// Where the Card's parts are for the enabled sections.
+    pub fn card_layout(&self) -> CardLayout {
+        let part = |on: bool| if on { 1.0 } else { 0.0 };
+        let rows = [self.show_gpu, self.show_cpu, self.show_vram, self.show_ram].map(part).iter().sum();
+        CardLayout::new(part(self.show_api || self.show_mode), part(self.show_graph), rows, part(self.footer_shown()))
     }
 
     /// Whether the Card has its last row: latency, spike and bottleneck.
@@ -910,7 +941,7 @@ mod tests {
     fn bar_groups_follow_the_chosen_order() {
         let mut c = Config::default();
         assert_eq!(c.bar_order()[0], BarGroup::Api, "the API leads by default");
-        c.move_bar_group(BarGroup::Latency, BarGroup::Fps);
+        c.move_group(BarGroup::Latency, BarGroup::Fps);
         let order = c.bar_order();
         assert_eq!(order.iter().position(|&g| g == BarGroup::Latency), Some(1));
         assert_eq!(order.len(), crate::design::GROUPS.len());
@@ -951,7 +982,7 @@ mod tests {
         assert!(!c.bar_groups().contains(&BarGroup::Lows), "lows start off: the Card has them");
         assert_eq!(c.bar_group_on(BarGroup::Fps), None, "the fps always shows");
         c.toggle_bar_group(BarGroup::Lows);
-        c.move_bar_group(BarGroup::Latency, BarGroup::Api);
+        c.move_group(BarGroup::Latency, BarGroup::Api);
         let groups = c.bar_groups();
         assert_eq!(groups[0], BarGroup::Latency);
         c.bar_notch = true;
@@ -1099,7 +1130,9 @@ mod tests {
             }
         }
         let bar = Config { style: PanelStyle::Bar, ..Config::default() };
-        assert!(BarGroup::LIST.starts_with(&bar.group_list()[..9]), "row by row as the Card's");
+        let mut lists = [Config::default().group_list(), bar.group_list()].map(|l| l.len());
+        lists[0] -= 3; // Those that share a line.
+        assert_eq!(lists[0], lists[1], "as many lines");
     }
 
     #[test]
@@ -1111,6 +1144,22 @@ mod tests {
         assert_eq!(c.panel_height(), 54.0 + 128.0 + 14.0);
         c.show_spike = true;
         assert!(c.panel_height() > 54.0 + 128.0 + 14.0, "the spike alone has its row");
+        c.show_api = false;
+        assert_eq!(c.card_layout().section_top, 54.0, "the display mode keeps the top line");
+        c.show_mode = false;
+        assert_eq!(c.card_layout().section_top, 14.0, "nothing above the frame section");
+    }
+
+    #[test]
+    fn the_cards_rows_change_places_among_themselves() {
+        let mut c = Config::default();
+        c.move_group(BarGroup::Ram, BarGroup::Gpu);
+        assert_eq!(c.card_rows(), [BarGroup::Ram, BarGroup::Gpu, BarGroup::Cpu, BarGroup::Vram]);
+        assert_eq!(c.group_list()[6..10], c.card_rows());
+        let before = c.clone();
+        c.move_group(BarGroup::Lows, BarGroup::Gpu);
+        assert_eq!(c, before, "the others stay");
+        assert_eq!(c.bar_order(), Config::default().bar_order(), "nor does the Bar change");
     }
 
     #[test]

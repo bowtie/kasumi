@@ -87,7 +87,7 @@ pub unsafe fn frame_graph(p: &Painter, r: D2D_RECT_F, hist: &mut History, room: 
     let pts = std::mem::take(&mut s.points);
     drop(scratch);
     // Points just outside the view keep the curve continuous at the edges; the caller's clip hides them.
-    let result = p.curve(r, &pts, th().blue, fill);
+    let result = p.curve(r, &pts, th().graph(), fill);
     p.gfx.scratch.borrow_mut().points = pts;
     result
 }

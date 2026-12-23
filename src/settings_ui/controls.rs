@@ -372,11 +372,10 @@ pub(super) fn slide_switch(k: usize, labels: [&'static str; 2], on: usize, moved
         .into_any_element()
 }
 
-/// One figure of a list as a row in its colour: its tick (`on`: None for one that can't be switched off) and its name, in
+/// One figure of a list as a row in its colour: its tick and its name, in
 /// the Bar after a grip to drag it by. Quiet while it doesn't show. `level` is how far it is drawn ticked and `grip` how
-/// far its grip is out (0 to 1), in between while the shape changes. The caller makes the click flip it.
-pub(super) fn tick_row(id: impl Into<gpui::ElementId>, name: &'static str, hex: u32, on: Option<bool>, level: f32, grip: f32) -> gpui::Stateful<Div> {
-    let shown = on.unwrap_or(true);
+/// far its grip is out (0 to 1), in between after a click and while the shape changes. The caller makes the click flip it.
+pub(super) fn tick_row(id: impl Into<gpui::ElementId>, name: &'static str, hex: u32, level: f32, grip: f32) -> gpui::Stateful<Div> {
     h_flex()
         .id(id)
         .h(px(32.0))
@@ -387,19 +386,24 @@ pub(super) fn tick_row(id: impl Into<gpui::ElementId>, name: &'static str, hex: 
         .rounded(px(6.0))
         .cursor_pointer()
         .bg(mix(rgb(th().bg_deep).opacity(0.6), rgb(hex).opacity(0.12), level))
-        .hover(move |s| s.bg(if shown { rgb(hex).opacity(0.2) } else { rgb(th().bg_deep) }))
+        // Changes along with the tick, as the pointer is on the row it clicks.
+        .hover(move |s| s.bg(mix(rgb(th().bg_deep), rgb(hex).opacity(0.2), level)))
         .when(grip > 0.0, |d| d.child(div().flex_none().overflow_hidden().w(px(14.0 * grip)).mr(px(-9.0 * (1.0 - grip))).opacity(grip).child(icon("grip", 14.0, th().faint))))
         .child(
             div()
                 .flex_none()
                 .size(px(14.0))
                 .rounded(px(4.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(rgb(hex).opacity(level))
-                .when(level > 0.0, |d| d.child(icon("check", 10.0, th().bg_deep).opacity(level)))
-                .when(level == 0.0, |d| d.border_1().border_color(rgb(th().faint))),
+                .relative()
+                .border_1()
+                .border_color(mix(rgb(th().faint), rgb(hex), level))
+                // The colour grows from the middle to the edges, then the check is drawn on it from left to right.
+                .when(level > 0.0, |d| {
+                    let (fill, drawn) = (14.0 * (0.4 + 0.6 * (level / 0.7).min(1.0)), ((level - 0.35) / 0.65).max(0.0));
+                    let inset = (14.0 - fill) / 2.0 - 1.0;
+                    d.child(div().absolute().left(px(inset)).top(px(inset)).size(px(fill)).rounded(px(4.0)).bg(rgb(hex).opacity((level / 0.5).min(1.0))))
+                        .child(div().absolute().left(px(1.0)).top(px(1.0)).h(px(10.0)).w(px(10.0 * drawn)).overflow_hidden().child(icon("check", 10.0, th().bg_deep)))
+                }),
         )
         .child(
             div()
@@ -409,17 +413,17 @@ pub(super) fn tick_row(id: impl Into<gpui::ElementId>, name: &'static str, hex: 
                 .whitespace_nowrap()
                 .overflow_hidden()
                 .text_ellipsis()
-                .font_weight(if shown { FontWeight::MEDIUM } else { FontWeight::NORMAL })
+                .font_weight(FontWeight::MEDIUM)
                 .text_color(mix(rgb(th().muted), rgb(th().text), level))
                 .child(name),
         )
 }
 
-/// The ticks and small boxes just clicked: what each showed before, and since when it shows something else.
+/// The small boxes just clicked: what each showed before, and since when it shows something else.
 #[derive(Default)]
 pub(super) struct Flips(std::collections::HashMap<&'static str, (&'static str, std::time::Instant)>);
 
-/// How long a tick or a small box takes to change.
+/// How long a small box takes to change.
 const FLIP: Duration = Duration::from_millis(200);
 
 impl Flips {

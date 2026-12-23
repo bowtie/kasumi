@@ -126,6 +126,15 @@ impl ScreenRect {
     }
 }
 
+/// The stats panel's size now, while a figure comes or goes (96-dpi units).
+fn panel_size_now(cfg: &Config, shown: &Shown) -> (f32, f32) {
+    let (w, h) = cfg.panel_size();
+    match cfg.style {
+        PanelStyle::Card => (w, shown.card(cfg).height),
+        PanelStyle::Bar => (bar_places(cfg, shown).1, h),
+    }
+}
+
 /// The nine spots a widget can be at.
 const SPOTS: [(f32, f32); 9] = [(0.0, 0.0), (0.5, 0.0), (1.0, 0.0), (0.0, 0.5), (0.5, 0.5), (1.0, 0.5), (0.0, 1.0), (0.5, 1.0), (1.0, 1.0)];
 
@@ -228,11 +237,12 @@ impl Settings {
         let mut order: Vec<Part> = Part::ALL.into_iter().filter(|&p| p != self.selected).collect();
         order.push(self.selected);
         let mut parts: Vec<gpui::AnyElement> = Vec::new();
-        let slides = self.bar_slides.clone();
+        self.step_slides();
+        let (slides, shown) = (self.panel_slides.clone(), self.shown.clone());
         let make_panel = |cfg: &Config| {
             with_preview_scale(k, || match cfg.style {
-                PanelStyle::Card => preview_panel(cfg),
-                PanelStyle::Bar => preview_bar(cfg, &slides),
+                PanelStyle::Card => preview_panel(cfg, &slides, &shown),
+                PanelStyle::Bar => preview_bar(cfg, &slides, &shown),
             })
         };
         let make_preview = |part: Part| match part {
@@ -270,9 +280,16 @@ impl Settings {
             let frame = div().absolute().left(left).top(top).right(right).bottom(bottom).border_color(color);
             round_free_corners(frame, attached, px(radius * k + 3.0)).border_l(line[0]).border_t(line[1]).border_r(line[2]).border_b(line[3])
         };
+        // A widget's size now, and its middle with that: what grows keeps to its spot.
+        let size_now = |part: Part| if part == Part::Panel { panel_size_now(&cfg, &shown) } else { part.size(&cfg) };
+        let middle_now = |part: Part| {
+            let ((x, y), (fx, fy)) = (screen.origin(part, &cfg), part.spot(&cfg));
+            let ((full_w, full_h), (w, h)) = (part.size(&cfg), size_now(part));
+            (x + fx * (full_w - w) + w / 2.0, y + fy * (full_h - h) + h / 2.0)
+        };
         // From a widget's middle to its top-left on the stage.
         let place = |part: Part, (x, y): (f32, f32)| {
-            let (w, h) = part.size(&cfg);
+            let (w, h) = size_now(part);
             (px(screen.left + (x - w / 2.0) * k), px(screen.top + (y - h / 2.0) * k))
         };
         let heading = |part: Part, held: bool| Heading { style: if part == Part::Panel { cfg.style } else { PanelStyle::Card }, attached: part == Part::Panel && cfg.notched(), spot: (!held).then(|| part.spot(&cfg)) };
@@ -290,7 +307,7 @@ impl Settings {
         // Switched-off widgets stay on the stage, faded, so they can still be clicked and placed.
         for part in order {
             let held = held.filter(|h| h.0 == part);
-            let mut middle = screen.middle(part, &cfg);
+            let mut middle = middle_now(part);
             if let Some((_, (x, y))) = held {
                 // Where it will land: the widget itself, drawn again, so the outline is exactly as big as it is.
                 let (lx, ly) = place(part, Glide::step(&mut self.landing_glide, heading(part, false), middle));
@@ -303,7 +320,7 @@ impl Settings {
                         .child(frame_for(part, rgb(th().accent).opacity(0.7).into()))
                         .into_any_element(),
                 );
-                let (w, h) = part.size(&cfg);
+                let (w, h) = size_now(part);
                 middle = (x + w / 2.0, y + h / 2.0);
             }
             let (ox, oy) = place(part, Glide::step(&mut self.glides[part as usize], heading(part, held.is_some()), middle));
@@ -321,7 +338,7 @@ impl Settings {
                     .top(oy)
                     .cursor_grab()
                     // Off (the overlay or this widget): it stays where it would be, faded.
-                    .opacity(if cfg.enabled && part.shown(&cfg) { 1.0 } else { 0.3 })
+                    .opacity(0.3 + 0.7 * self.part_fades[part as usize].step(cfg.enabled && part.shown(&cfg), std::time::Instant::now()))
                     .child(preview)
                     .child(frame)
                     .on_mouse_down(
@@ -330,9 +347,6 @@ impl Settings {
                             this.close_games(cx);
                             this.selected = part;
                             this.set_page(Page::Widgets);
-                            if part == Part::Panel && this.open != Some(part) {
-                                this.toggle_card(part);
-                            }
                             this.pick_up(part, this.on_screen(ev.position));
                             cx.stop_propagation();
                             cx.notify();
@@ -393,17 +407,6 @@ impl Settings {
     fn on_screen(&self, at: gpui::Point<gpui::Pixels>) -> (f32, f32) {
         let (x, y) = self.stage_at;
         self.screen.units(at - point(px(x), px(y)))
-    }
-
-    /// Opens a widget card, or closes it if it is open; the one open before closes.
-    pub(super) fn toggle_card(&mut self, part: Part) {
-        let next = if self.open == Some(part) { None } else { Some(part) };
-        for (i, p) in Part::ALL.into_iter().enumerate() {
-            if (self.open == Some(p)) != (next == Some(p)) {
-                self.card_anim[i] += 1;
-            }
-        }
-        self.open = next;
     }
 
     /// Starts dragging `part` with the pointer at `at` (units on the screen).

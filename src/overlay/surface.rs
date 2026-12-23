@@ -5,6 +5,7 @@ use crate::overlay::MARGIN;
 use crate::overlay::gfx::{create_graphics, create_layer, Gfx, Shared};
 use windows::Win32::Foundation::{COLORREF, HMODULE, HWND};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+use windows::Win32::Graphics::DirectComposition::{IDCompositionEffect, IDCompositionEffectGroup};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, HWND_NOTOPMOST, HWND_TOPMOST, LWA_ALPHA, SetLayeredWindowAttributes, SetWindowPos, ShowWindow, SW_HIDE,
     SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_EX_LAYERED, WS_EX_NOACTIVATE,
@@ -30,6 +31,9 @@ pub struct Surface {
     pub last_pos: Option<(i32, i32)>,
     /// Whether the static layer must be drawn again: new numbers, a new size or place, or an animation.
     pub dirty: bool,
+    /// How much of all of it shows (0 to 1), and what sets that while it is part way.
+    opacity: f32,
+    fade: Option<IDCompositionEffectGroup>,
 }
 
 /// A child DirectComposition visual with its own small swap chain, for the part that moves every
@@ -72,7 +76,7 @@ impl Surface {
         )?;
         SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA)?;
         let gfx = create_graphics(sh, hwnd, w, h, scale)?;
-        Ok(Surface { hwnd, gfx, graph: None, w, h, shown: false, revealed: false, last_pos: None, dirty: true, z_asked: None })
+        Ok(Surface { hwnd, gfx, graph: None, w, h, shown: false, revealed: false, last_pos: None, dirty: true, z_asked: None, opacity: 1.0, fade: None })
     }
 
     /// Creates the graph layer over `r` (96-dpi units inside the surface).
@@ -151,6 +155,28 @@ impl Surface {
                 self.set_graph_shown(false);
             }
         }
+    }
+
+    /// Fades all of it, the graph too. In full it has no effect on it at all.
+    pub unsafe fn set_opacity(&mut self, opacity: f32) -> Result<()> {
+        if self.opacity == opacity {
+            return Ok(());
+        }
+        self.opacity = opacity;
+        if opacity >= 1.0 {
+            self.fade = None;
+            self.gfx._visual.SetEffect(None::<&IDCompositionEffect>)?;
+        } else {
+            if self.fade.is_none() {
+                let fade = self.gfx._dcomp.CreateEffectGroup()?;
+                self.gfx._visual.SetEffect(&fade)?;
+                self.fade = Some(fade);
+            }
+            if let Some(fade) = &self.fade {
+                fade.SetOpacity2(opacity)?;
+            }
+        }
+        self.gfx._dcomp.Commit()
     }
 
     /// Shows a surface marked shown, once its layers are drawn.

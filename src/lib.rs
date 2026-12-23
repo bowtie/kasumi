@@ -14,6 +14,7 @@ pub mod quit;
 pub mod update;
 pub mod vrr;
 pub mod settings_ui;
+pub mod shown;
 pub mod slides;
 pub mod status;
 pub mod theme;

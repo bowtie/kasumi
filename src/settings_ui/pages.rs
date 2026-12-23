@@ -16,7 +16,7 @@ const DRAG_FROM: f32 = 4.0;
 /// that rests there doesn't have the two swap back and forth.
 const ROW_HOLD: f32 = 0.1;
 
-/// A row of the Bar's figures under the pressed pointer.
+/// A row of the panel's figures under the pressed pointer.
 #[derive(Clone, Copy)]
 pub(super) struct RowDrag {
     group: BarGroup,
@@ -36,24 +36,31 @@ pub(super) const PAGE_SLIDE_MS: u64 = 300;
 /// The colour that marks a figure of the stats panel, in its list and in the preview.
 pub(super) fn group_color(g: BarGroup) -> u32 {
     match g {
-        BarGroup::Api | BarGroup::Vram => th().blue,
-        BarGroup::Ram => th().magenta,
-        BarGroup::Fps => th().green,
-        BarGroup::Frame => th().yellow,
-        BarGroup::Lows => th().yellow,
-        BarGroup::Gpu => th().teal,
-        BarGroup::Cpu | BarGroup::Limit => th().orange,
-        BarGroup::Latency => th().accent,
-        BarGroup::Graph => th().blue,
-        BarGroup::Spike => th().red,
+        BarGroup::Api | BarGroup::Mode => th().api(),
+        BarGroup::Fps => th().fps(),
+        BarGroup::Frame => th().frame(),
+        BarGroup::Graph => th().graph(),
+        BarGroup::Lows => th().lows(),
+        BarGroup::Latency => th().latency(),
+        BarGroup::Spike => th().spike(),
+        BarGroup::Gpu => th().gpu(),
+        BarGroup::Cpu => th().cpu(),
+        BarGroup::Vram => th().vram(),
+        BarGroup::Ram => th().ram(),
+        BarGroup::Limit => th().limit(),
     }
 }
 
 /// The figures only the Card has, each with the one it shares a line with, so that both lists are as long.
-const BESIDE: [(BarGroup, BarGroup); 2] = [(BarGroup::Frame, BarGroup::Graph), (BarGroup::Latency, BarGroup::Spike)];
+const BESIDE: [(BarGroup, BarGroup); 3] = [(BarGroup::Api, BarGroup::Mode), (BarGroup::Frame, BarGroup::Graph), (BarGroup::Latency, BarGroup::Spike)];
 
-/// The panel's figures as a list of tick rows, the Card and the Bar each with ticks of their own. The Bar's stand in the
-/// order they show, reordered by dragging. `turn`: how far the list has changed to the shape in use (0 to 1).
+/// The figures that have a line of their own in the list, in its order.
+fn lines(c: &Config) -> Vec<BarGroup> {
+    c.group_list().into_iter().filter(|g| BESIDE.iter().all(|b| b.1 != *g)).collect()
+}
+
+/// The panel's figures as a list of tick rows, the Card and the Bar each with ticks of their own. They stand in the
+/// order they show; the Bar's and the Card's hardware rows are reordered by dragging. `turn`: how far the list has changed to the shape in use (0 to 1).
 pub(super) fn section_toggles(settings: &Settings, cfg: &Config, cx: &mut Context<Settings>) -> Div {
     let (turn, flips) = (settings.shape_turn(), &settings.flips);
     let [card, bar] = [PanelStyle::Card, PanelStyle::Bar].map(|style| Config { style, ..cfg.clone() });
@@ -61,15 +68,17 @@ pub(super) fn section_toggles(settings: &Settings, cfg: &Config, cx: &mut Contex
     // How far it is the Bar's.
     let barred = if in_bar { turn } else { 1.0 - turn };
     let half = (OPTIONS_W - 4.0) / 2.0;
+    let movable = cfg.movable();
     let mut row = |g: BarGroup| {
         let ticked = |c: &Config| if c.group_on(g).unwrap_or(true) { 1.0 } else { 0.0 };
         let only_card = BESIDE.iter().any(|b| b.1 == g);
         let level = if only_card { ticked(&card) } else { ticked(&card) + (ticked(&bar) - ticked(&card)) * barred };
-        // Just clicked: on its way from the other.
-        let level = flips.of(g.key()).map_or(level, |(_, t)| 1.0 - level + (2.0 * level - 1.0) * t);
-        let grip = if g == BarGroup::Limit || only_card { 0.0 } else { barred };
-        let movable = in_bar && g != BarGroup::Limit;
-        tick_row(g.key(), g.name(), group_color(g), cfg.group_on(g), level, grip)
+        // In one shape: on its way after a click.
+        let level = if turn < 1.0 { level } else { settings.shown.tick(cfg, g) };
+        let boxed = if turn < 1.0 { ticked(&bar) } else { level };
+        let grip = if BarGroup::HARDWARE.contains(&g) { 1.0 } else if g == BarGroup::Limit || only_card { 0.0 } else { barred };
+        let movable = movable.contains(&g);
+        tick_row(g.key(), g.name(), group_color(g), level, grip)
             .debug_selector(move || format!("figure-{}", g.key()))
             .when(movable, |row| {
                 row.cursor_grab()
@@ -82,30 +91,26 @@ pub(super) fn section_toggles(settings: &Settings, cfg: &Config, cx: &mut Contex
                 if std::mem::take(&mut this.row_dropped) {
                     return;
                 }
-                if this.cfg.group_on(g).is_some() {
-                    this.flips.start(g.key(), "");
-                }
                 this.cfg.toggle_group(g);
                 this.save();
                 cx.notify();
             }))
             // Which frame rate it is while the game generates frames.
-            .when(g == BarGroup::Fps, |row| row.child(value_box("fps-kind", cfg.fps_shown.name(), th().green, |c| c.fps_shown = c.fps_shown.next(), flips, cx)))
+            .when(g == BarGroup::Fps, |row| row.child(value_box("fps-kind", cfg.fps_shown.name(), th().fps(), |c| c.fps_shown = c.fps_shown.next(), flips, cx)))
             // What it counts, picked on the row itself while the figure shows. The Card has room for both: there the box fades
             // out as the list changes, and in again on the way back.
-            .when(barred > 0.0 && bar.group_on(g) == Some(true), |row| match g {
+            .when(barred > 0.0 && boxed > 0.0, |row| match g {
                 // Whether a recent hitch turns it red, or it only shows the current frame time.
                 BarGroup::Frame => {
-                    let kind = value_box("frame-kind", if cfg.bar_frame_hitch { "Hitch" } else { "Live" }, th().yellow, |c| c.bar_frame_hitch = !c.bar_frame_hitch, flips, cx);
+                    let kind = value_box("frame-kind", if cfg.bar_frame_hitch { "Hitch" } else { "Live" }, th().frame(), |c| c.bar_frame_hitch = !c.bar_frame_hitch, flips, cx);
                     // This row gets narrower for the one beside it: the box closes too, and leaves the name its room.
-                    row.child(div().flex_none().overflow_hidden().w(px(62.0 * barred)).ml(px(-9.0 * (1.0 - barred))).opacity(barred).child(kind))
+                    row.child(div().flex_none().overflow_hidden().w(px(62.0 * barred)).ml(px(-9.0 * (1.0 - barred))).opacity(barred * boxed).child(kind))
                 }
-                BarGroup::Vram => row.child(value_box("vram-kind", if cfg.bar_vram_system { "System" } else { "Game" }, th().blue, |c| c.bar_vram_system = !c.bar_vram_system, flips, cx).opacity(barred)),
-                BarGroup::Ram => row.child(value_box("ram-kind", if cfg.bar_ram_system { "System" } else { "Game" }, th().magenta, |c| c.bar_ram_system = !c.bar_ram_system, flips, cx).opacity(barred)),
+                BarGroup::Vram => row.child(value_box("vram-kind", if cfg.bar_vram_system { "System" } else { "Game" }, th().vram(), |c| c.bar_vram_system = !c.bar_vram_system, flips, cx).opacity(barred * boxed)),
+                BarGroup::Ram => row.child(value_box("ram-kind", if cfg.bar_ram_system { "System" } else { "Game" }, th().ram(), |c| c.bar_ram_system = !c.bar_ram_system, flips, cx).opacity(barred * boxed)),
                 _ => row,
             })
     };
-    let lines = |c: &Config| c.group_list().into_iter().filter(|g| BESIDE.iter().all(|b| b.1 != *g)).collect::<Vec<_>>();
     let mut list = v_flex().relative().gap(px(ROW_PITCH - ROW_H));
     let mut lifted = None;
     for g in lines(cfg) {
@@ -183,21 +188,21 @@ fn bring_into_view(scroll: gpui::ScrollHandle) -> gpui::Canvas<()> {
 }
 
 impl Settings {
-    /// Where the Bar's figures and the rows of their list belong now, for a new order to have them slide there.
+    /// Where the panel's figures and the rows of their list belong now, for a new order to have them slide there.
     pub(super) fn step_slides(&mut self) {
         let now = std::time::Instant::now();
-        if self.cfg.style != PanelStyle::Bar {
-            self.bar_slides.clear();
+        if !self.shown.step(&self.cfg, now) {
+            self.panel_slides.clear();
             self.row_slides.clear();
             self.row_drag = None;
-            return;
         }
-        self.bar_slides.step(&bar_places(&self.cfg), now);
-        // The list fades to the Bar's order when the shape changes.
+        let places = if self.cfg.style == PanelStyle::Bar { bar_places(&self.cfg, &self.shown).0 } else { self.shown.card_places(&self.cfg) };
+        self.panel_slides.step(&places, now);
+        // The list fades to the other order when the shape changes.
         if self.shape_clock() < 1.0 {
             self.row_slides.clear();
         } else {
-            let rows: Vec<_> = self.cfg.group_list().into_iter().enumerate().map(|(i, g)| (g, i as f32 * ROW_PITCH)).collect();
+            let rows: Vec<_> = lines(&self.cfg).into_iter().enumerate().map(|(i, g)| (g, i as f32 * ROW_PITCH)).collect();
             self.row_slides.step(&rows, now);
         }
     }
@@ -228,15 +233,17 @@ impl Settings {
         if d.at.is_none() && (y - d.pressed).abs() < DRAG_FROM {
             return;
         }
-        let order = self.cfg.bar_order();
+        // Those that change places stand together in the list.
+        let order = self.cfg.movable();
+        let first = lines(&self.cfg).iter().position(|g| order.contains(g)).unwrap_or(0) as f32;
         let Some(place) = order.iter().position(|g| *g == d.group) else { return };
-        let at = (d.from + y - d.pressed).clamp(0.0, (order.len() - 1) as f32 * ROW_PITCH);
+        let at = (d.from + y - d.pressed).clamp(first * ROW_PITCH, (first + (order.len() - 1) as f32) * ROW_PITCH);
         d.at = Some(at);
         let group = d.group;
         self.row_lifted = Some(group);
-        let over = at / ROW_PITCH;
+        let over = at / ROW_PITCH - first;
         if (over - place as f32).abs() > 0.5 + ROW_HOLD {
-            self.cfg.move_bar_group(group, order[over.round() as usize]);
+            self.cfg.move_group(group, order[over.round() as usize]);
             self.save();
         }
     }
@@ -408,12 +415,9 @@ impl Settings {
         let mut cards: Vec<gpui::AnyElement> = Vec::new();
         for (i, part) in Part::ALL.into_iter().enumerate() {
             let on = part.shown(cfg);
-            // Widgets are placed by dragging them on the preview, so only the stats panel has options
-            // to open. Frame pacing and Latency have nothing to set but on/off: a slim row whose click
-            // flips the switch, never opened or highlighted.
-            let can_open = part == Part::Panel;
-            let open = can_open && self.open == Some(part);
-            let simple = !can_open;
+            // Widgets are placed by dragging them on the preview, so only the stats panel has options, always
+            // there. Frame pacing and Latency are a slim row. A click on any of the rows flips its switch.
+            let simple = part != Part::Panel;
             let pointed = self.part_flash.filter(|(p, _)| *p == part).map(|(_, b)| b);
             let (lit, hop) = updates::hop(pointed);
             let (quiet, tone) = if on { (0.13, part.color()) } else { (0.06, th().muted) };
@@ -459,49 +463,18 @@ impl Settings {
                         })),
                 )
                 .on_click(cx.listener(move |this: &mut Settings, _: &ClickEvent, _, cx| {
-                    if simple {
-                        part.toggle(&mut this.cfg);
-                        this.save();
-                    } else {
-                        this.selected = part;
-                        this.toggle_card(part);
-                    }
+                    part.toggle(&mut this.cfg);
+                    this.save();
                     cx.notify();
                 }));
-            // Cards a step above the column; the open one lifts to the lighter surface.
+            // Cards a step above the column; the one with options lifts to the lighter surface.
             let mut card = v_flex()
                 .rounded(px(RADIUS))
-                .bg(rgb(if open { th().surface } else { th().line_soft }))
+                .bg(rgb(if simple { th().line_soft } else { th().surface }))
                 .child(header);
-            // The options slide down when the card opens and back up when it closes: the body's
-            // height, measured as it lays out, is the length of the slide.
-            let turns = self.card_anim[i];
-            if can_open && (open || turns > 0) {
-                let mut body = v_flex().flex_none().px(px(12.0)).pt(px(2.0)).pb(px(12.0)).gap(px(10.0));
-                if part == Part::Panel {
-                    body = body.child(self.shape_picker(cfg, cx)).child(section_toggles(self, cfg, cx));
-                }
-                let measured = self.body_h[i].clone();
-                let body = body.relative().child(
-                    canvas(move |b, _, _| measured.set(b.size.height.as_f32()), |_, _, _, _| {}).absolute().top_0().left_0().size_full(),
-                );
-                let full = match self.body_h[i].get() {
-                    h if h > 0.0 => h,
-                    _ => 600.0,
-                };
-                let slot = v_flex().overflow_hidden().child(body);
-                if turns == 0 {
-                    card = card.child(slot);
-                } else {
-                    card = card.child(slot.with_animation(
-                        ("card-body", i * 100_000 + turns),
-                        Animation::new(Duration::from_millis(240)).with_easing(ease_out_quint()),
-                        move |d, t| {
-                            let k = if open { t } else { 1.0 - t };
-                            d.max_h(px(k * full)).opacity(k)
-                        },
-                    ));
-                }
+            if !simple {
+                let options = v_flex().flex_none().px(px(12.0)).pt(px(2.0)).pb(px(12.0)).gap(px(10.0));
+                card = card.child(options.child(self.shape_picker(cfg, cx)).child(section_toggles(self, cfg, cx)));
             }
             cards.push(card.into_any_element());
         }
@@ -609,8 +582,8 @@ impl Settings {
             .gap(px(12.0))
             .cursor_pointer()
             .rounded_t(px(RADIUS))
-            .bg(rgb(th().line).opacity(0.5))
-            .hover(|s| s.bg(rgb(th().line).opacity(0.8)))
+            .bg(rgb(th().surface))
+            .hover(|s| s.bg(rgb(th().line).opacity(0.5)))
             .child(
                 h_flex()
                     .gap(px(10.0))
@@ -625,7 +598,7 @@ impl Settings {
                     )
                     .child(change_link()),
             )
-            .child(h_flex().h(px(6.0)).gap(px(4.0)).children([th().red, th().orange, th().yellow, th().green, th().teal, th().blue, th().magenta].map(|c| div().flex_1().h_full().rounded(px(3.0)).bg(rgb(c)))))
+            .child(h_flex().h(px(6.0)).gap(px(4.0)).children([th().red, th().orange, th().yellow, th().green, th().teal, th().cyan, th().blue, th().magenta].map(|c| div().flex_1().h_full().rounded(px(3.0)).bg(rgb(c)))))
             .on_click(cx.listener(|this: &mut Settings, _: &ClickEvent, window, cx| this.open_themes(window, cx)));
         v_flex()
             .rounded(px(RADIUS))

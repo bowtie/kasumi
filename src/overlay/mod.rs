@@ -25,7 +25,9 @@ use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use crate::overlay::bar::{bar_view_width, draw_bar};
-use crate::overlay::card::{card_graph_plot, graph_plot, draw, draw_card_graph};
+use crate::overlay::card::{card_graph_plot, graph_plot, draw, draw_card_graph, draw_moving};
+use kasumi::shown::{Fade, Shown};
+use kasumi::slides::Slides;
 use crate::overlay::gfx::{create_shared, Shared};
 use crate::overlay::history::{History, Record};
 use crate::overlay::hotkeys::{hotkey_being_recorded, HotkeySet, or_none, toggle_part, toggle_shown};
@@ -38,7 +40,7 @@ use crate::overlay::tray_menu::TrayMenu;
 use crate::overlay::turn::{draw_turn, Slide, Stage, Turn};
 use crate::overlay::widget::frame_gen_label;
 use kasumi::collector_loop::Frames;
-use kasumi::config::{Config, HotkeyAction, LATENCY_SIZE, PACING_SIZE, PanelStyle};
+use kasumi::config::{BarGroup, CardLayout, Config, HotkeyAction, LATENCY_SIZE, PACING_SIZE, PANEL_WIDTH, PanelStyle};
 use windows::Win32::Foundation::{HMODULE, HWND};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
@@ -74,6 +76,11 @@ struct Overlay {
     /// Where the panel is drawn while it changes place.
     turn_window: Surface,
     slides: [Slide; 2],
+    /// The Card's figures on their way in and out, and its rows on theirs to new places.
+    figures: Shown,
+    rows: Slides<BarGroup>,
+    /// The panel and the widgets (see `WidgetKind`) fading in and out.
+    fades: [Fade; 3],
     pacing: Surface,
     latency: Surface,
     cfg: Config,
@@ -222,10 +229,12 @@ pub unsafe fn run(text: &Mutex<(u64, String, Frames)>, settings: &mut Option<Set
         // (cfg.enabled: the hotkey, the tray menu and the settings window share it).
         let o = &overlay;
         let visible = overlay_visible(o.cfg.enabled, o.forced, o.game_in_front, o.lost_front, Instant::now());
-        idle = !visible;
-        overlay.draw_panel(visible)?;
-        overlay.draw_widget(WidgetKind::Pacing, visible)?;
-        overlay.draw_widget(WidgetKind::Latency, visible)?;
+        // Switched off, everything fades out while the game is in front; when that goes, it goes at once.
+        let present = overlay_visible(true, o.forced, o.game_in_front, o.lost_front, Instant::now());
+        overlay.draw_panel(visible, present)?;
+        overlay.draw_widget(WidgetKind::Pacing, visible, present)?;
+        overlay.draw_widget(WidgetKind::Latency, visible, present)?;
+        idle = !visible && !overlay.fades.iter().any(Fade::moving);
         if visible && !drawn_once {
             drawn_once = true;
             kasumi::collector::startup_log("overlay", "first frame drawn");
@@ -256,7 +265,7 @@ impl Overlay {
         let turn_window = Surface::create(shared, instance, w!("Kasumi moving"), TURN_AT_REST, scale)?;
         pacing.add_graph(shared, pacing_plot(PACING_SIZE.0), scale)?;
         latency.add_graph(shared, latency_graph_rect(LATENCY_SIZE.0), scale)?;
-        panel.add_graph(shared, graph_plot(), scale)?;
+        panel.add_graph(shared, graph_plot(&Config::default()), scale)?;
         kasumi::collector::startup_log("overlay", "widgets ready");
 
         let cfg = Config::load();
@@ -274,6 +283,9 @@ impl Overlay {
             turn: Turn::default(),
             turn_window,
             slides: Default::default(),
+            figures: Shown::default(),
+            rows: Slides::default(),
+            fades: std::array::from_fn(|_| Fade::hidden()),
             pacing,
             latency,
             cfg_file: cfg.clone(),
@@ -439,15 +451,35 @@ impl Overlay {
         self.game_mon.unwrap_or_else(primary_work_area)
     }
 
+    /// How much of one of `fades` shows now, or None when nothing of it does.
+    fn fade(&mut self, which: usize, on: bool, present: bool) -> Option<f32> {
+        if !present {
+            self.fades[which] = Fade::hidden();
+            return None;
+        }
+        let seen = self.fades[which].step(on, Instant::now());
+        (on || seen > 0.0).then_some(seen)
+    }
+
     /// The main panel: the Card or the Bar.
-    unsafe fn draw_panel(&mut self, visible: bool) -> Result<()> {
+    unsafe fn draw_panel(&mut self, visible: bool, present: bool) -> Result<()> {
+        let seen = self.fade(2, visible && self.cfg.show_panel, present);
         let (work, scale, cfg) = (self.work_area(), self.scale, &self.cfg);
         let panel = &mut self.panel;
         let moving = &mut self.turn_window;
-        if !(visible && cfg.show_panel) {
+        let Some(seen) = seen else {
             panel.set_shown(false);
             moving.set_shown(false);
             return Ok(());
+        };
+        panel.set_opacity(seen)?;
+        moving.set_opacity(seen)?;
+        let now = Instant::now();
+        if !self.figures.step(cfg, now) {
+            self.rows.clear();
+        }
+        if cfg.style == PanelStyle::Card {
+            self.rows.step(&self.figures.card_places(cfg), now);
         }
         if let Some((start, clock)) = self.turn.step(cfg, Instant::now()) {
             let stage = Stage::new(start, cfg, work, scale);
@@ -455,6 +487,19 @@ impl Overlay {
             moving.resize(stage.size.0, stage.size.1, scale)?;
             moving.place(stage.pos, self.game_win);
             self.turn.at = draw_turn(&moving.gfx, &self.shown, &mut self.hist, &stage, clock, scale)?;
+            moving.take_over(panel);
+            return Ok(());
+        }
+        if cfg.style == PanelStyle::Card && (self.figures.moving() || self.rows.moving()) {
+            // In the other window too, with room for all the Card can show, so it can change height without that moving.
+            let size = |h: f32| ((PANEL_WIDTH * scale).round() as i32, (h * scale).round() as i32);
+            let spot = |(w, h): (i32, i32)| cfg.panel_position(work, w, h, scale);
+            let (full, now) = (size(CardLayout::new(1.0, 1.0, 4.0, 1.0).height), size(self.figures.card(cfg).height));
+            moving.set_shown(true);
+            moving.resize(full.0 as u32, full.1 as u32, scale)?;
+            moving.place(spot(full), self.game_win);
+            let top = (spot(now).1 - spot(full).1) as f32 / scale;
+            draw_moving(&moving.gfx, &self.shown, &mut self.hist, PANEL_WIDTH, cfg, &self.figures, &self.rows, top)?;
             moving.take_over(panel);
             return Ok(());
         }
@@ -497,16 +542,17 @@ impl Overlay {
     }
 
     /// A widget: frame pacing or latency.
-    unsafe fn draw_widget(&mut self, kind: WidgetKind, visible: bool) -> Result<()> {
+    unsafe fn draw_widget(&mut self, kind: WidgetKind, visible: bool, present: bool) -> Result<()> {
+        let on = visible && match kind { WidgetKind::Pacing => self.cfg.pacing.shown, WidgetKind::Latency => self.cfg.latency.shown };
+        let seen = self.fade(kind as usize, on, present);
         let (work, scale, cfg) = (self.work_area(), self.scale, &self.cfg);
         let (surface, widget) = match kind {
             WidgetKind::Pacing => (&mut self.pacing, cfg.pacing),
             WidgetKind::Latency => (&mut self.latency, cfg.latency),
         };
-        surface.set_shown(visible && widget.shown);
-        if !surface.shown {
-            return Ok(());
-        }
+        surface.set_shown(seen.is_some());
+        let Some(seen) = seen else { return Ok(()) };
+        surface.set_opacity(seen)?;
         let pos = kasumi::config::place(widget.pos_x, widget.pos_y, work, surface.w as i32, surface.h as i32, scale);
         let pos = self.slides[kind as usize].step((widget.pos_x, widget.pos_y), work, pos, Instant::now());
         surface.place(pos, self.game_win);

@@ -236,7 +236,7 @@ unsafe fn paint(gfx: &Gfx, rec: &Record, hist: &mut History, stage: &Stage, cloc
         if let Some(laid) = laid.as_ref().filter(|_| cfg.style == PanelStyle::Bar) {
             return bar::draw_figures(gfx, cfg, laid);
         }
-        card::draw_figures(gfx, rec, hist, PANEL_WIDTH, cfg)?;
+        card::draw_figures(gfx, rec, hist, PANEL_WIDTH, cfg, &Default::default(), &Default::default())?;
         // Its moving graph has a layer of its own otherwise.
         match card_graph_plot(cfg).filter(|_| rec.s("status").is_none()) {
             Some(r) => p.moved(1.0, (r.left, r.top), 1.0, || card::draw_graph(&p, hist, r.right - r.left, r.bottom - r.top)),

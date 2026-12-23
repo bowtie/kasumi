@@ -25,6 +25,7 @@ pub struct Colors {
     pub orange: u32,
     pub red: u32,
     pub magenta: u32,
+    pub cyan: u32,
     // The settings window.
     pub bg_deep: u32,
     pub bg: u32,
@@ -59,20 +60,48 @@ const DEFAULT: Colors = Colors {
     orange: 0xff9e64,
     red: 0xf7768e,
     magenta: 0xbb9af7,
+    cyan: 0x7dcfff,
     bg_deep: 0x16161e,
     bg: 0x1a1b26,
     surface: 0x24283b,
-    line: 0x292e42,
+    line: 0x3b4261,
     line_soft: 0x1f2335,
     text: 0xc0caf5,
     text_2: 0xa9b1d6,
-    muted: 0x737aa2,
-    faint: 0x565f89,
+    muted: 0x828bb8,
+    faint: 0x737aa2,
     accent: 0x7aa2f7,
     primary: 0x7aa2f7,
     on_primary: 0x16161e,
     danger: 0xf7768e,
 };
+
+/// What each colour stands for, the same in the Card, the Bar, the widgets and the settings.
+impl Colors {
+    pub fn api(&self) -> u32 { self.blue }
+    pub fn fps(&self) -> u32 { self.green }
+    pub fn frame(&self) -> u32 { self.yellow }
+    pub fn graph(&self) -> u32 { self.cyan }
+    pub fn pacing_graph(&self) -> u32 { self.blue }
+    pub fn lows(&self) -> u32 { self.yellow }
+    pub fn latency(&self) -> u32 { self.accent }
+    pub fn spike(&self) -> u32 { self.red }
+    pub fn gpu(&self) -> u32 { self.teal }
+    pub fn cpu(&self) -> u32 { self.orange }
+    pub fn vram(&self) -> u32 { self.blue }
+    pub fn ram(&self) -> u32 { self.magenta }
+    pub fn limit(&self) -> u32 { self.orange }
+    // The stages of a frame, in the latency widget.
+    pub fn simulation(&self) -> u32 { self.blue }
+    pub fn submit(&self) -> u32 { self.yellow }
+    pub fn present(&self) -> u32 { self.green }
+    pub fn gpu_latency(&self) -> u32 { mix(self.teal, self.blue, 0.5) }
+    pub fn to_screen(&self) -> u32 { self.magenta }
+    // The three overlays, in the settings and the tray.
+    pub fn stats_panel(&self) -> u32 { self.blue }
+    pub fn latency_widget(&self) -> u32 { self.orange }
+    pub fn pacing_widget(&self) -> u32 { self.teal }
+}
 
 /// Colour `a` mixed with `b`: `t` = 0 is `a`, 1 is `b`.
 pub fn mix(a: u32, b: u32, t: f32) -> u32 {
@@ -229,6 +258,7 @@ pub fn derive(base: &crate::themes_data::Base, primary: (f32, f32, f32)) -> Colo
         orange: data[4],
         red: data[5],
         magenta: data[6],
+        cyan: open_color("cyan", shade),
         bg_deep: oklch(base.background.0 * 0.75 + 0.08, base.background.1, base.background.2),
         bg,
         surface: card,
@@ -249,7 +279,7 @@ pub fn derive(base: &crate::themes_data::Base, primary: (f32, f32, f32)) -> Colo
 /// A theme written out by hand, for a brand with a palette of its own: the surfaces, the text, the
 /// accent and the stat colours as the brand gives them.
 #[allow(clippy::too_many_arguments)]
-fn own(bg_deep: u32, bg: u32, card: u32, muted: u32, line: u32, text: u32, text_2: u32, dim: u32, faint: u32, accent: u32, on_primary: u32, stats: [u32; 7], danger: u32) -> Colors {
+fn own(bg_deep: u32, bg: u32, card: u32, muted: u32, line: u32, text: u32, text_2: u32, dim: u32, faint: u32, accent: u32, on_primary: u32, stats: [u32; 8], danger: u32) -> Colors {
     Colors {
         panel: card,
         section: muted,
@@ -264,6 +294,7 @@ fn own(bg_deep: u32, bg: u32, card: u32, muted: u32, line: u32, text: u32, text_
         orange: stats[4],
         red: stats[5],
         magenta: stats[6],
+        cyan: stats[7],
         bg_deep,
         bg,
         surface: card,
@@ -286,7 +317,7 @@ fn own(bg_deep: u32, bg: u32, card: u32, muted: u32, line: u32, text: u32, text_
 /// accent and its own accents for the stats.
 fn catppuccin() -> Colors {
     own(0x11111b, 0x11111b, 0x181825, 0x1e1e2e, 0x313244, 0xcdd6f4, 0xbac2de, 0x9399b2, 0x6c7086, 0x89b4fa, 0x11111b,
-        [0x89b4fa, 0x94e2d5, 0xa6e3a1, 0xf9e2af, 0xfab387, 0xf38ba8, 0xcba6f7], 0xf38ba8)
+        [0x89b4fa, 0x94e2d5, 0xa6e3a1, 0xf9e2af, 0xfab387, 0xf38ba8, 0xcba6f7, 0x89dceb], 0xf38ba8)
 }
 
 fn all() -> &'static [(&'static str, &'static str, Colors)] {

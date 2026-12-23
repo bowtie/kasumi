@@ -6,7 +6,9 @@ use crate::overlay::painter::Painter;
 use crate::overlay::style::{load_color, lows_color, rect, rgb, temp_color, th};
 use crate::overlay::widget::{bottleneck, frame_gen_color, frame_gen_label, frame_graph, gpu_limit, labelled, lost_notice, mode_text, PAD, spike};
 use kasumi::design::{bright, soft};
-use kasumi::config::{Config, PANEL_RADIUS, FpsShown};
+use kasumi::shown::Shown;
+use kasumi::slides::{beneath, Slides};
+use kasumi::config::{BarGroup, CardLayout, Config, PANEL_RADIUS, FpsShown};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Dxgi::DXGI_PRESENT;
 use windows::core::Result;
@@ -21,17 +23,21 @@ pub const SPARK: (f32, f32) = (342.0, 406.0);
 /// The space after a figure in the footer.
 const FIGURE_GAP: f32 = 12.0;
 
+/// How far under the top of its box the graph starts.
+const GRAPH_TOP: f32 = 68.0;
+
 /// The corners of the box with the frame rate and its graph.
 const SECTION_RADIUS: f32 = 10.0;
 
 /// The Card's frame graph in panel coordinates: the lower part of its box, edge to edge.
-pub fn graph_plot() -> D2D_RECT_F {
-    rect(PAD, 122.0, kasumi::config::PANEL_WIDTH - PAD, 182.0)
+pub fn graph_plot(cfg: &Config) -> D2D_RECT_F {
+    let top = cfg.card_layout().section_top + GRAPH_TOP;
+    rect(PAD, top, kasumi::config::PANEL_WIDTH - PAD, top + 60.0)
 }
 
 /// Where the Card has its frame graph, if it shows one.
 pub fn card_graph_plot(cfg: &Config) -> Option<D2D_RECT_F> {
-    cfg.show_graph.then(graph_plot)
+    cfg.show_graph.then(|| graph_plot(cfg))
 }
 
 /// The Card frame graph alone, in its own composition layer.
@@ -68,42 +74,58 @@ pub unsafe fn draw(gfx: &Gfx, rec: &Record, hist: &mut History, w: f32, cfg: &Co
     gfx.dc.BeginDraw();
     gfx.dc.Clear(Some(&rgb(0, 0.0)));
     Painter::new(gfx, cfg.opacity).rounded(rect(0.0, 0.0, w, cfg.panel_height()), PANEL_RADIUS, th().panel, cfg.opacity)?;
-    let fading = draw_figures(gfx, rec, hist, w, cfg)?;
+    let fading = draw_figures(gfx, rec, hist, w, cfg, &Shown::default(), &Slides::default())?;
     gfx.dc.EndDraw(None, None)?;
     gfx.swapchain.Present(0, DXGI_PRESENT(0)).ok()?;
     Ok(fading)
 }
 
-/// What stands on the Card, all but its moving graph. Returns whether it is still animating.
-pub unsafe fn draw_figures(gfx: &Gfx, rec: &Record, hist: &mut History, w: f32, cfg: &Config) -> Result<bool> {
+/// Draws the Card with its top at `top` while figures come and go (`shown`) or rows change places (`slides`), its graph too.
+pub unsafe fn draw_moving(gfx: &Gfx, rec: &Record, hist: &mut History, w: f32, cfg: &Config, shown: &Shown, slides: &Slides<BarGroup>, top: f32) -> Result<()> {
+    let p = Painter::new(gfx, cfg.opacity);
+    let (layout, graph) = (shown.card(cfg), shown.room(cfg, BarGroup::Graph));
+    gfx.dc.BeginDraw();
+    gfx.dc.Clear(Some(&rgb(0, 0.0)));
+    p.moved(1.0, (0.0, top), 1.0, || {
+        let card = rect(0.0, 0.0, w, layout.height);
+        p.rounded(card, PANEL_RADIUS, th().panel, cfg.opacity)?;
+        p.clipped(card, PANEL_RADIUS, || {
+            draw_figures(gfx, rec, hist, w, cfg, shown, slides)?;
+            if graph == 0.0 || rec.s("status").is_some() {
+                return Ok(());
+            }
+            p.moved(1.0, (PAD, layout.section_top + GRAPH_TOP), shown.seen(cfg, BarGroup::Graph), || draw_graph(&p, hist, w - 2.0 * PAD, 14.0 + 46.0 * graph))
+        })
+    })?;
+    gfx.dc.EndDraw(None, None)?;
+    gfx.swapchain.Present(0, DXGI_PRESENT(0)).ok()
+}
+
+/// What stands on the Card, all but its moving graph. `shown`: its figures on their way in and out, `slides`: its rows on
+/// their way to new places. Returns whether it is still animating.
+pub unsafe fn draw_figures(gfx: &Gfx, rec: &Record, hist: &mut History, w: f32, cfg: &Config, shown: &Shown, slides: &Slides<BarGroup>) -> Result<bool> {
     let p = Painter::new(gfx, cfg.opacity);
     let g = gfx;
 
     // Layout depends on which parts are enabled in the config. The window is larger than the panel
     // (it is fully click-through and transparent), so a shorter panel just leaves empty space.
-    let sec_top = 54.0;
-    let sec_h = if cfg.show_graph { 128.0 } else { 82.0 };
-    let divider_y = sec_top + sec_h + 12.0;
-    let first_cy = divider_y + 20.0;
-    let rows = [cfg.show_gpu, cfg.show_cpu, cfg.show_vram, cfg.show_ram];
-    let row_count = rows.iter().filter(|&&b| b).count();
-    let footer_shown = cfg.footer_shown();
-    let footer_cy = if row_count > 0 {
-        first_cy + (row_count as f32 - 1.0) * 32.0 + 28.0
-    } else {
-        divider_y + 28.0
-    };
+    let layout = shown.card(cfg);
+    let (room, seen) = (|group: BarGroup| shown.room(cfg, group), |group: BarGroup| shown.seen(cfg, group));
+    let (sec_top, sec_h, footer_cy) = (layout.section_top, layout.section, layout.footer);
 
     // Header: render API and display mode.
     let api = rec.s("api").unwrap_or("Kasumi");
-    if cfg.show_api {
-        p.text(api, &g.f_head, PAD, 27.0, bright())?;
+    if seen(BarGroup::Api) > 0.0 {
+        p.moved(1.0, (0.0, 0.0), seen(BarGroup::Api), || p.text(api, &g.f_head, PAD, 27.0, bright()).map(drop))?;
     }
     let lost = lost_notice(rec);
-    let mode = rec.s("mode").map(|m| mode_text(rec, m, false));
-    if let Some(mode) = lost.or(mode.as_deref()) {
+    let mode = rec.s("mode").filter(|_| seen(BarGroup::Mode) > 0.0).map(|m| mode_text(rec, m, false));
+    // Without that line the notice stands in for the lows, which are off then as well.
+    let headed = cfg.show_api || cfg.show_mode;
+    if let Some(mode) = lost.or(mode.as_deref()).filter(|_| headed) {
         let ok = lost.is_none() && rec.s("mode_ok") == Some("1");
-        p.text_right(mode, &g.f_text, w - PAD, 27.5, if ok { soft() } else { th().orange })?;
+        let faded = if lost.is_some() { 1.0 } else { seen(BarGroup::Mode) };
+        p.moved(1.0, (0.0, 0.0), faded, || p.text_right(mode, &g.f_text, w - PAD, 27.5, if ok { soft() } else { th().orange }).map(drop))?;
     }
 
     // Frame section: displayed fps, frame time, lows, real fps / frame generation, frame-time graph.
@@ -125,20 +147,22 @@ pub unsafe fn draw_figures(gfx: &Gfx, rec: &Record, hist: &mut History, w: f32, 
                 (None, _) => (screen, None, None),
             };
             // The numbers sit centred in the part above the graph.
-            let mid = sec_top + if cfg.show_graph { 33.0 } else { sec_h / 2.0 };
+            let mid = sec_top + 41.0 - 8.0 * room(BarGroup::Graph);
+            let frame = room(BarGroup::Frame);
             let right = p.text(fps, &g.f_big, sec.left + 12.0, mid, bright())?;
             if let Some(secs) = rec.s("halt") {
                 let x = p.text(secs, &g.f_val, right + 16.0, mid, bright())?;
                 p.text("s without a frame", &g.f_text, x + 5.0, mid + 1.0, soft())?;
             }
-            if let Some(ms) = rec.f("pms").or(rec.f("ms")).filter(|_| cfg.show_frame).map(|v| format!("{v:.1}")) {
+            if let Some(ms) = rec.f("pms").or(rec.f("ms")).filter(|_| frame > 0.0).map(|v| format!("{v:.1}")) {
                 let ms = ms.as_str();
                 let vw = p.width(ms, &g.f_val)?;
                 let cy = if kind.is_some() { mid - 11.0 } else { mid };
-                p.value_unit(ms, "ms", right + 16.0 + vw + 4.0 + p.width("ms", &g.f_text)?, cy, bright())?;
+                let end = right + 16.0 + vw + 4.0 + p.width("ms", &g.f_text)?;
+                p.moved(1.0, (0.0, 0.0), seen(BarGroup::Frame), || p.value_unit(ms, "ms", end, cy, bright()).map(drop))?;
             }
             if let Some(kind) = kind {
-                let cy = if cfg.show_frame { mid + 11.0 } else { mid };
+                let cy = mid + 11.0 * frame;
                 let x = p.text(&kind, &g.f_text, right + 16.0, cy, frame_gen_color(rec))?;
                 if let Some(real) = real {
                     let x = p.text(real, &g.f_text, x + 10.0, cy, bright())?;
@@ -147,7 +171,9 @@ pub unsafe fn draw_figures(gfx: &Gfx, rec: &Record, hist: &mut History, w: f32, 
             }
             // 1% and 0.1% lows on the right: the labels line up in one column and the values under
             // each other, so the two rows read as a table.
-            if cfg.show_lows {
+            if let Some(notice) = lost.filter(|_| !headed) {
+                p.text_right(notice, &g.f_text, sec.right - 12.0, mid, th().orange)?;
+            } else if seen(BarGroup::Lows) > 0.0 {
                 // The same figures as the frame pacing widget's.
                 let ring = hist.lows(LOW_CUTOFFS);
                 let avg = ring.avg_fps.or(rec.f("fps")).unwrap_or(0.0);
@@ -161,11 +187,14 @@ pub unsafe fn draw_figures(gfx: &Gfx, rec: &Record, hist: &mut History, w: f32, 
                     value_w = value_w.max(p.width(v, &g.f_val)?);
                     label_w = label_w.max(p.width(label, &g.f_text)?);
                 }
-                for (label, v, low, strict, cy) in &rows {
-                    let vw = p.width(v, &g.f_val)?;
-                    p.text(v, &g.f_val, sec.right - 12.0 - vw, *cy, lows_color(*low, avg, *strict))?;
-                    p.text(label, &g.f_text, sec.right - 12.0 - value_w - 8.0 - label_w, *cy + 1.4, soft())?;
-                }
+                p.moved(1.0, (0.0, 0.0), seen(BarGroup::Lows), || {
+                    for (label, v, low, strict, cy) in &rows {
+                        let vw = p.width(v, &g.f_val)?;
+                        p.text(v, &g.f_val, sec.right - 12.0 - vw, *cy, lows_color(*low, avg, *strict))?;
+                        p.text(label, &g.f_text, sec.right - 12.0 - value_w - 8.0 - label_w, *cy + 1.4, soft())?;
+                    }
+                    Ok(())
+                })?;
             }
         }
     }
@@ -180,11 +209,9 @@ pub unsafe fn draw_figures(gfx: &Gfx, rec: &Record, hist: &mut History, w: f32, 
         Ok(())
     };
     let spark = |cy: f32| rect(SPARK.0, cy - 11.0, SPARK.1, cy + 11.0);
-    let mut cy = first_cy;
-
-    // GPU: usage, busy time per frame, temperature, power, usage graph.
-    if cfg.show_gpu {
-        row("GPU", th().teal, cy, gpu_lit)?;
+    let gpu = |cy: f32| -> Result<()> {
+        // GPU: usage, busy time per frame, temperature, power, usage graph.
+        row("GPU", th().gpu(), cy, gpu_lit)?;
         if let Some(u) = rec.f("gpu_util") {
             // Never a warning: a game that uses the whole GPU is as it should be.
             p.value_unit(&format!("{u:.0}"), "%", COLS[0], cy, bright())?;
@@ -198,13 +225,13 @@ pub unsafe fn draw_figures(gfx: &Gfx, rec: &Record, hist: &mut History, w: f32, 
         if let Some((pw, color)) = gpu_power(rec) {
             p.value_unit(pw, "W", COLS[3], cy, color)?;
         }
-        p.area(spark(cy), hist.gpu.as_slices(), 100.0, th().teal)?;
-        cy += 32.0;
-    }
+        p.area(spark(cy), hist.gpu.as_slices(), 100.0, th().gpu())?;
+        Ok(())
+    };
 
     // CPU: usage, busy time per frame (Reflex), the game's share, usage graph.
-    if cfg.show_cpu {
-        row("CPU", th().orange, cy, cpu_lit)?;
+    let cpu = |cy: f32| -> Result<()> {
+        row("CPU", th().cpu(), cy, cpu_lit)?;
         if let Some(u) = rec.f("cpu_pct") {
             p.value_unit(&format!("{u:.0}"), "%", COLS[0], cy, load_color(u))?;
         }
@@ -220,18 +247,12 @@ pub unsafe fn draw_figures(gfx: &Gfx, rec: &Record, hist: &mut History, w: f32, 
                 p.text(name, &g.f_note, COLS[2] + 6.0, cy + dy, soft())?;
             }
         }
-        p.area(spark(cy), hist.cpu.as_slices(), 100.0, th().orange)?;
-        cy += 32.0;
-    }
+        p.area(spark(cy), hist.cpu.as_slices(), 100.0, th().cpu())?;
+        Ok(())
+    };
 
     // VRAM and RAM: used / total, the game's share where known, fill bar.
-    for (show, label, color, used_key, total_key, game_key) in [
-        (cfg.show_vram, "VRAM", th().blue, "vram_used", "vram_total", "vram_game"),
-        (cfg.show_ram, "RAM", th().magenta, "ram_used", "ram_total", "ram_game"),
-    ] {
-        if !show {
-            continue;
-        }
+    let memory = |cy: f32, label: &str, color: u32, [used_key, total_key, game_key]: [&str; 3]| -> Result<()> {
         row(label, color, cy, 0.0)?;
         let (used, total) = (rec.f(used_key), rec.f(total_key));
         if let (Some(used), Some(total)) = (used, total) {
@@ -244,35 +265,63 @@ pub unsafe fn draw_figures(gfx: &Gfx, rec: &Record, hist: &mut History, w: f32, 
             p.text_right(&format!("{game} GB"), &g.f_text, COLS[2], cy, bright())?;
             p.text("game", &g.f_text, COLS[2] + 6.0, cy, soft())?;
         }
-        cy += 32.0;
+        Ok(())
+    };
+    // One that passes over the others has them make way.
+    let lead = slides.lead().and_then(|l| Some((l, slides.at(l)?)));
+    for (group, to) in shown.card_places(cfg) {
+        let (open, at) = (room(group), to + slides.offset(group));
+        let under = lead.filter(|l| l.0 != group).map_or(1.0, |l| beneath((l.1, CardLayout::ROW), (at, CardLayout::ROW)));
+        let cy = layout.first_row + at;
+        let figures = || match group {
+            BarGroup::Gpu => gpu(cy),
+            BarGroup::Cpu => cpu(cy),
+            BarGroup::Vram => memory(cy, "VRAM", th().vram(), ["vram_used", "vram_total", "vram_game"]),
+            _ => memory(cy, "RAM", th().ram(), ["ram_used", "ram_total", "ram_game"]),
+        };
+        // Its strip opens and closes with it.
+        let top = cy - CardLayout::ROW / 2.0;
+        let strip = || if open < 1.0 { p.clipped(rect(0.0, top, w, top + CardLayout::ROW * open), 0.0, figures) } else { figures() };
+        p.moved(1.0, (0.0, 0.0), seen(group) * under, strip)?;
     }
 
     // Footer: latency, the slowest frame of the last 2 seconds and the bottleneck.
-    if footer_shown {
-        let end = if cfg.show_verdict { bottleneck(&p, rec, w - PAD, footer_cy)? } else { w - PAD };
+    if [BarGroup::Latency, BarGroup::Spike, BarGroup::Limit].into_iter().any(|g| room(g) > 0.0) {
+        let mut end = w - PAD;
+        if room(BarGroup::Limit) > 0.0 {
+            p.moved(1.0, (0.0, 0.0), seen(BarGroup::Limit), || {
+                end = bottleneck(&p, rec, w - PAD, footer_cy)?;
+                Ok(())
+            })?;
+        }
         let figure = |ms: f32| if ms < 100.0 { format!("{ms:.1}") } else { format!("{ms:.0}") };
         let mut figures = Vec::new();
         // Frame start -> on screen: the CPU part, then present -> scanout when it is known.
-        if cfg.show_latency && let Some(lat) = rec.f("lat") {
-            figures.push(("Latency", figure(lat + rec.f("to_screen").unwrap_or(0.0)), bright()));
+        if room(BarGroup::Latency) > 0.0 && let Some(lat) = rec.f("lat") {
+            figures.push((BarGroup::Latency, "Latency", figure(lat + rec.f("to_screen").unwrap_or(0.0)), bright()));
         }
-        if cfg.show_spike && rec.s("status").is_none() && let Some((ms, hitch)) = spike(&hist.frames, hist.ratio) {
-            figures.push(("Spike", figure(ms), if hitch { th().red } else { bright() }));
+        if room(BarGroup::Spike) > 0.0 && rec.s("status").is_none() && let Some((ms, hitch)) = spike(&hist.frames, hist.ratio) {
+            figures.push((BarGroup::Spike, "Spike", figure(ms), if hitch { th().spike() } else { bright() }));
         }
         // Beside two pills there is no room for the units, and less for the names.
         let mut need = PAD;
-        for (label, value, _) in &figures {
+        for (_, label, value, _) in &figures {
             need += p.width(label, &g.f_text)? + 8.0 + p.width(value, &g.f_text)? + 4.0 + p.width("ms", &g.f_text)? + FIGURE_GAP;
         }
         let mut x = PAD;
-        for (label, value, color) in &figures {
-            x = FIGURE_GAP
-                + if need <= end {
-                    labelled(&p, x, footer_cy, label, value, "ms", *color)?
-                } else {
-                    let x = p.text(label, &g.f_note, x, footer_cy + 0.3, soft())?;
-                    p.text(value, &g.f_text, x + 5.0, footer_cy, *color)?
-                };
+        for (group, label, value, color) in &figures {
+            let mut next = x;
+            p.moved(1.0, (0.0, 0.0), seen(*group), || {
+                next = FIGURE_GAP
+                    + if need <= end {
+                        labelled(&p, x, footer_cy, label, value, "ms", *color)?
+                    } else {
+                        let x = p.text(label, &g.f_note, x, footer_cy + 0.3, soft())?;
+                        p.text(value, &g.f_text, x + 5.0, footer_cy, *color)?
+                    };
+                Ok(())
+            })?;
+            x += (next - x) * room(*group);
         }
     }
 

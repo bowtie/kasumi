@@ -43,6 +43,7 @@ use dock::*;
 use pages::*;
 use preview::*;
 use preview_bar::*;
+use crate::shown::{Fade, Shown};
 use stage::*;
 use updates::*;
 use window::*;
@@ -137,10 +138,10 @@ impl Part {
     /// The colour of its icon.
     fn color(self) -> u32 {
         match self {
-            Part::Panel => th().blue,
+            Part::Panel => th().stats_panel(),
             // Not green: that is the overlay's own switch.
-            Part::Pacing => th().teal,
-            Part::Latency => th().orange,
+            Part::Pacing => th().pacing_widget(),
+            Part::Latency => th().latency_widget(),
         }
     }
 
@@ -191,12 +192,6 @@ struct Settings {
     path: std::path::PathBuf,
     /// The part whose spot and sections the inspector shows.
     selected: Part,
-    /// The widget card that is open, if any.
-    open: Option<Part>,
-    /// For each widget card, how many times it has opened or closed (0: never, so no slide).
-    card_anim: [usize; 3],
-    /// Each widget card's options as last laid out: how far they slide.
-    body_h: [std::rc::Rc<std::cell::Cell<f32>>; 3],
     /// Which two-way switches have been flipped since the window opened (transparency, launch, close,
     /// updates): only those slide, so none plays its slide on opening.
     switch_moved: [bool; 4],
@@ -209,8 +204,12 @@ struct Settings {
     /// When the stats panel last changed shape, for the change to be animated.
     shape_since: Option<std::time::Instant>,
     flips: Flips,
-    /// The Bar's figures changing places, in the preview and in their list, and the row being dragged there.
-    bar_slides: Slides<BarGroup>,
+    /// The stats panel's figures on their way in and out.
+    shown: Shown,
+    /// Whole widgets on their way in and out, in the preview.
+    part_fades: [Fade; 3],
+    /// The panel's figures changing places, in the preview and in their list, and the row being dragged there.
+    panel_slides: Slides<BarGroup>,
     row_slides: Slides<BarGroup>,
     row_drag: Option<RowDrag>,
     /// The row last picked up: it stays over the others until it is in its place.
@@ -390,9 +389,6 @@ impl Settings {
             behind: Behind::default(),
             path: Config::path(),
             selected: Part::Panel,
-            open: Some(Part::Panel),
-            card_anim: [0; 3],
-            body_h: Default::default(),
             switch_moved: [false; 4],
             // KASUMI_OPEN=themes or games opens that picker at launch (development builds only).
             page: if cfg!(debug_assertions) && std::env::var("KASUMI_OPEN").is_ok_and(|v| v == "themes") { Page::Themes } else { Page::Widgets },
@@ -401,7 +397,9 @@ impl Settings {
             landing_glide: None,
             shape_since: None,
             flips: Flips::default(),
-            bar_slides: Slides::default(),
+            shown: Shown::default(),
+            part_fades: Default::default(),
+            panel_slides: Slides::default(),
             row_slides: Slides::default(),
             row_drag: None,
             row_lifted: None,
@@ -555,7 +553,7 @@ impl Render for Settings {
         self.hook_preview(window, cx);
         self.fit_to_page(viewport, window, cx);
         self.step_slides();
-        if self.shape_turning() || self.flips.moving() || self.row_slides.moving() {
+        if self.shape_turning() || self.flips.moving() || self.shown.moving() || self.row_slides.moving() {
             window.request_animation_frame();
         }
         let content = v_flex()

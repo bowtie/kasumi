@@ -47,7 +47,7 @@ pub fn unit() -> u32 {
 
 /// A chip's name, on its colour.
 pub fn on_chip() -> u32 {
-    colors().bg_deep
+    colors().on_primary
 }
 
 /// How far the row's middle is from the middle of its room, so it looks centred. `notch`: None for the Bar, else
@@ -95,7 +95,7 @@ pub fn sample(g: BarGroup, cfg: &Config) -> (&'static str, &'static str, &'stati
         BarGroup::Vram => ("VRAM", if cfg.bar_vram_system { "7.9" } else { "4.1" }, "GB"),
         BarGroup::Ram => ("RAM", if cfg.bar_ram_system { "14.2" } else { "9.8" }, "GB"),
         BarGroup::Latency => ("LAT", "12", "ms"),
-        BarGroup::Graph | BarGroup::Spike | BarGroup::Limit => ("", "", ""),
+        BarGroup::Mode | BarGroup::Graph | BarGroup::Spike | BarGroup::Limit => ("", "", ""),
     }
 }
 

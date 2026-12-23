@@ -72,9 +72,9 @@ pub fn mix_rgb(a: u32, b: u32, t: f32) -> u32 {
 
 /// The GPU's and the CPU's colours, the same in every widget (the stats panel's GPU and CPU rows).
 pub fn gpu_color() -> u32 {
-    th().teal
+    th().gpu()
 }
 
 pub fn cpu_color() -> u32 {
-    th().orange
+    th().cpu()
 }

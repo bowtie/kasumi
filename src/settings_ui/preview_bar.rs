@@ -4,12 +4,12 @@ use super::*;
 use crate::design::*;
 use crate::slides::beneath;
 
-/// A chip: its name, and its value if it has one; lit up where the frame rate is limited.
-fn stat_chip(cfg: &Config, group: BarGroup) -> Div {
+/// A chip: its name, and its value if it has one; lit up by `limit` (0 to 1) where the frame rate is limited.
+fn stat_chip(cfg: &Config, group: BarGroup, limit: f32) -> Div {
     let (name, value, unit_text) = sample(group, cfg);
     let color = group_color(group);
     // In the sample the CPU limits the frame rate.
-    let lit = group == BarGroup::Cpu && cfg.marks_limit();
+    let lit = if group == BarGroup::Cpu { limit } else { 0.0 };
     let text = |t: &'static str, size: f32, weight: FontWeight, c: u32| div().flex_none().whitespace_nowrap().text_size(sp(size)).font_weight(weight).text_color(rgb(c)).child(t);
     // Text comes out up to a pixel wider here than its letters add up to: the chip keeps its width, and the value stays in
     // the middle of what the name leaves.
@@ -26,31 +26,42 @@ fn stat_chip(cfg: &Config, group: BarGroup) -> Div {
         .h(sp(CHIP.0))
         .items_center()
         .rounded(sp(CHIP.1))
-        .bg(rgb(color).opacity(if lit { CHIP_FILL.2 } else { CHIP_FILL.1 }))
+        .bg(rgb(color).opacity(CHIP_FILL.1 + (CHIP_FILL.2 - CHIP_FILL.1) * lit))
         // Its corners are its own: the chip doesn't cut them.
         .child(h_flex().h_full().flex_none().items_center().px(sp(CHIP_PAD)).rounded_l(sp(CHIP.1)).when(matches!(group, BarGroup::Api), |d| d.w_full().justify_center().rounded_r(sp(CHIP.1))).bg(rgb(color).opacity(CHIP_FILL.0)).child(text(name, TAG_PX, FontWeight::SEMIBOLD, on_chip())))
         .when(!matches!(group, BarGroup::Api), |d| d.child(value))
-        .when(lit, |d| d.child(div().absolute().left_0().top_0().size_full().rounded(sp(CHIP.1)).border_1().border_color(rgb(color))))
+        .when(lit > 0.0, |d| d.child(div().absolute().left_0().top_0().size_full().rounded(sp(CHIP.1)).border_1().border_color(rgb(color).opacity(lit))))
 }
 
-/// Where the Bar's groups start in the preview (96-dpi units), after its padding.
-pub(super) fn bar_places(cfg: &Config) -> Vec<(BarGroup, f32)> {
-    let (mut x, mut before) = (0.0, None);
-    let place = |g| {
-        x += before.map_or(0.0, |b| gap(b, g));
-        before = Some(g);
-        let at = x;
-        x += group_width(g, cfg);
-        (g, at)
-    };
-    cfg.bar_groups().into_iter().map(place).collect()
+/// Where the Bar's groups start in the preview (96-dpi units), after its padding, and how wide the whole Bar is. One on its
+/// way in or out takes as much of its room as it shows.
+pub(super) fn bar_places(cfg: &Config, shown: &Shown) -> (Vec<(BarGroup, f32)>, f32) {
+    let mut x = 0.0;
+    let mut places: Vec<(BarGroup, f32)> = Vec::new();
+    for g in cfg.bar_order() {
+        let room = shown.room(cfg, g);
+        if room == 0.0 {
+            continue;
+        }
+        // The space to the one before it, which is partly the one before that while that one goes.
+        let mut left = room;
+        for (before, _) in places.iter().rev() {
+            let there = shown.room(cfg, *before);
+            x += left * there * gap(*before, g);
+            left *= 1.0 - there;
+        }
+        places.push((g, x));
+        x += group_width(g, cfg) * room;
+    }
+    (places, x + 2.0 * sizes(cfg.bar_notch).pad)
 }
 
 /// The Bar as drawn in game (see `draw_bar` in src/overlay/bar.rs), with sample data. `slides`: its groups on their way
-/// to new places.
-pub(super) fn preview_bar(cfg: &Config, slides: &Slides<BarGroup>) -> Div {
-    let (groups, sizes) = (cfg.bar_groups(), sizes(cfg.bar_notch));
-    let wide = width(&groups, cfg.bar_notch, cfg);
+/// to new places, `shown`: those on their way in and out.
+pub(super) fn preview_bar(cfg: &Config, slides: &Slides<BarGroup>, shown: &Shown) -> Div {
+    let sizes = sizes(cfg.bar_notch);
+    let (places, wide) = bar_places(cfg, shown);
+    let limit = shown.seen(cfg, BarGroup::Limit);
     let shell = div()
         .relative()
         .w(sp(wide))
@@ -63,10 +74,12 @@ pub(super) fn preview_bar(cfg: &Config, slides: &Slides<BarGroup>) -> Div {
     let lead = slides.lead();
     let span = |g: BarGroup| slides.at(g).map(|x| (x, group_width(g, cfg)));
     // Each at its own place: side by side, what rounding each to whole pixels takes or adds would build up.
-    let chips = bar_places(cfg).into_iter().map(|(group, x)| {
+    let chips = places.into_iter().map(|(group, x)| {
         let seen = lead.filter(|l| *l != group).and_then(span).zip(span(group)).map_or(1.0, |(l, own)| beneath(l, own));
-        let chip = div().absolute().left(sp(sizes.pad + x + slides.offset(group))).top(sp(top)).w(sp(group_width(group, cfg)));
-        chip.opacity(seen).child(stat_chip(cfg, group))
+        let chip = div().absolute().left(sp(sizes.pad + x + slides.offset(group))).top(sp(top)).h(sp(CHIP.0));
+        let (wide, room) = (group_width(group, cfg), shown.room(cfg, group));
+        let chip = chip.w(sp(wide * room)).when(room < 1.0, |d| d.overflow_hidden());
+        chip.opacity(seen * shown.seen(cfg, group)).child(div().w(sp(wide)).child(stat_chip(cfg, group, limit)))
     });
     shell.children(chips)
 }
