@@ -4,17 +4,17 @@
 
 ### New
 - **A fresh look.** The overlay, the settings and the tray menu are cleaner, easier to read over a game, and move smoothly.
-- **See it before you play.** A preview beside the settings shows your overlay on top of your game or wallpaper. Drag the widgets where you want them: they snap into place and make room for each other.
-- **Make it yours.** Pick which stats to show and drag them into the order you like.
+- **Arrange your stats.** Drag them into the order you like.
 - **24 themes, 23 of them redrawn.** Each one now has its own colours everywhere, not just on the buttons. Gruvbox, Nord, Kanagawa, Rosé Pine and Flexoki are new.
 - **PC latency.** See how long it takes from your click to the frame on screen, in games with NVIDIA Reflex.
 - **Spike.** Shows the slowest frame of the last 2 seconds, so you can tell when a stutter was real.
-- **Frame generation made clear.** *DLSS 199 / 98* means 199 fps on screen, 98 of them real.
 - **Why your GPU is held back.** Kasumi tells you when it's power, heat or voltage (NVIDIA).
 - **Your busiest CPU core.** One maxed-out core can hold a game back while the whole CPU looks idle.
 - **G-Sync and VRR.** See whether they are working (NVIDIA cards).
 
 ### Better
+- **A better preview.** It now shows your game or wallpaper behind the overlay. Widgets snap into place and make room for each other.
+- **Clearer frame generation.** Both numbers sit side by side: *DLSS 199 / 98* means 199 fps on screen, 98 of them real.
 - **Starts quietly in the tray**, so it doesn't pull you out of your game. Only the very first start opens the settings. Click the tray icon to open them, or choose *Window* under *On launch*.
 - **Settings open right away**, and where you left them.
 - **Calmer numbers.** Stats and the bottleneck no longer flicker between values.
