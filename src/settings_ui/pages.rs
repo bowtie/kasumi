@@ -8,6 +8,7 @@ pub(super) const OPTIONS_W: f32 = INSPECTOR_W - 16.0 - PAGE_PAD_RIGHT - 24.0;
 /// The height of a row in the list of figures, and from one to the next.
 const ROW_H: f32 = 32.0;
 const ROW_PITCH: f32 = ROW_H + 4.0;
+const PART_GAP: f32 = 6.0;
 
 /// How far the pointer moves before a press on a row drags it.
 const DRAG_FROM: f32 = 4.0;
@@ -113,16 +114,21 @@ pub(super) fn section_toggles(settings: &Settings, cfg: &Config, cx: &mut Contex
     };
     let mut list = v_flex().relative().gap(px(ROW_PITCH - ROW_H));
     let mut lifted = None;
+    // In the Card's list, its parts stand a little apart, as on the Card: header, frame rate, hardware, last row.
+    let gap = PART_GAP * (1.0 - barred);
+    let first_hardware = lines(cfg).into_iter().find(|g| BarGroup::HARDWARE.contains(g));
+    let apart = |g: BarGroup| if g == BarGroup::Fps || g == BarGroup::Latency || Some(g) == first_hardware { gap } else { 0.0 };
     for g in lines(cfg) {
         // The one dragged, or on its way down after that, is drawn over the others and leaves its room free.
         if let Some(at) = settings.lifted_row(g) {
             let held = settings.row_drag.is_some();
             let row = row(g).when(held, |d| d.cursor_grabbing());
-            lifted = Some(div().absolute().left_0().right_0().top(px(at)).rounded(px(6.0)).bg(rgb(th().line)).shadow_md().child(row));
-            list = list.child(div().h(px(ROW_H)));
+            // Below the two gaps above the hardware rows.
+            lifted = Some(div().absolute().left_0().right_0().top(px(at + 2.0 * gap)).rounded(px(6.0)).bg(rgb(th().line)).shadow_md().child(row));
+            list = list.child(div().h(px(ROW_H)).mt(px(apart(g))));
             continue;
         }
-        let mut line = h_flex().relative().top(px(settings.row_slides.offset(g))).child(row(g).flex_1().min_w(px(0.0)));
+        let mut line = h_flex().relative().mt(px(apart(g))).top(px(settings.row_slides.offset(g))).child(row(g).flex_1().min_w(px(0.0)));
         // The Card's last row holds latency and the bottleneck; in the Bar's list the bottleneck has a line of its own.
         let footer = (g == BarGroup::Latency).then_some((g, BarGroup::Limit));
         if let Some((_, beside)) = BESIDE.iter().copied().find(|b| b.0 == g).or(footer).filter(|_| barred < 1.0) {
