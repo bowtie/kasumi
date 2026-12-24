@@ -93,6 +93,15 @@ pub struct Gfx {
 }
 
 impl Gfx {
+    /// Lets go of the window, which can be drawn to from one place at a time. The device may be gone: errors don't matter.
+    pub unsafe fn release_window(&mut self) {
+        if let Some(target) = self._target.take() {
+            let _ = target.SetRoot(None::<&IDCompositionVisual>);
+            drop(target);
+            let _ = self._dcomp.Commit();
+        }
+    }
+
     /// Gives the swap chain a new physical size.
     pub unsafe fn resize(&self, w: u32, h: u32, scale: f32) -> Result<()> {
         let g = self;

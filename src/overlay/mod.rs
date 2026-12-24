@@ -65,6 +65,21 @@ pub const MARGIN: f32 = 20.0;
 /// How long after the start the settings window is made ready, once no game is in front: the overlay comes first.
 const PRELOAD_AFTER: Duration = Duration::from_secs(2);
 
+/// How soon drawing is tried again after it failed (the driver restarts or is being updated), how long it must work after
+/// that to count as mended, and how long it may go on failing before Kasumi gives up.
+const REMAKE_AFTER: Duration = Duration::from_secs(1);
+const MENDED_AFTER: Duration = Duration::from_secs(10);
+const GIVE_UP_AFTER: Duration = Duration::from_secs(300);
+
+/// Drawing that failed.
+struct Trouble {
+    since: Instant,
+    /// When it last failed.
+    last: Instant,
+    /// Whether everything has been made again since then.
+    remade: bool,
+}
+
 /// The size of the window for the panel's changes of place while there is none.
 const TURN_AT_REST: (f32, f32) = (16.0, 16.0);
 
@@ -125,7 +140,7 @@ pub unsafe fn run(text: &Mutex<(u64, String, Frames)>, settings: &mut Option<Set
         lpszClassName: w!("KasumiWindow"),
         ..Default::default()
     });
-    let shared = create_shared()?;
+    let mut shared = create_shared()?;
     let mut overlay = Overlay::new(&shared, instance)?;
     TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
     let _tray = TrayIcon::add(overlay.panel.hwnd);
@@ -144,6 +159,7 @@ pub unsafe fn run(text: &Mutex<(u64, String, Frames)>, settings: &mut Option<Set
     let mut menu: Option<TrayMenu> = None;
     let (started, mut preload) = (Instant::now(), true);
     let mut news_checked = Instant::now();
+    let mut trouble: Option<Trouble> = None;
     loop {
         if quit.as_ref().is_some_and(|q| q.requested()) {
             kasumi::collector::startup_log("overlay", "quit requested, stopping");
@@ -155,7 +171,21 @@ pub unsafe fn run(text: &Mutex<(u64, String, Frames)>, settings: &mut Option<Set
         if TRAY_MENU.swap(false, Ordering::Relaxed) {
             // The old window goes first: its leaving is not the new one's.
             drop(menu.take());
-            menu = TrayMenu::open(&shared, &overlay.cfg).map_err(|e| eprintln!("Could not open the tray menu: {e}")).ok();
+            menu = match TrayMenu::open(&shared, &overlay.cfg) {
+                Ok(menu) => Some(menu),
+                Err(e) => {
+                    // With no game in front nothing else is drawn that would notice the device is gone.
+                    eprintln!("Could not open the tray menu: {e}");
+                    match overlay.remake(&mut shared) {
+                        Ok(()) => TrayMenu::open(&shared, &overlay.cfg).ok(),
+                        Err(_) => {
+                            let now = Instant::now();
+                            trouble.get_or_insert(Trouble { since: now, last: now, remade: false }).remade = false;
+                            None
+                        }
+                    }
+                }
+            };
         }
         if let Some((open, chosen)) = menu.as_mut().map(|m| m.step(&overlay.cfg)) {
             match chosen {
@@ -232,9 +262,37 @@ pub unsafe fn run(text: &Mutex<(u64, String, Frames)>, settings: &mut Option<Set
         let visible = overlay_visible(o.cfg.enabled, o.forced, o.game_in_front, o.lost_front, Instant::now());
         // Switched off, everything fades out while the game is in front; when that goes, it goes at once.
         let present = overlay_visible(true, o.forced, o.game_in_front, o.lost_front, Instant::now());
-        overlay.draw_panel(visible, present)?;
-        overlay.draw_widget(WidgetKind::Pacing, visible, present)?;
-        overlay.draw_widget(WidgetKind::Latency, visible, present)?;
+        if let Some(t) = &mut trouble {
+            if !t.remade {
+                if t.last.elapsed() < REMAKE_AFTER {
+                    idle = true;
+                    continue;
+                }
+                menu = None;
+                t.last = Instant::now();
+                match overlay.remake(&mut shared) {
+                    Ok(()) => t.remade = true,
+                    Err(e) if t.since.elapsed() >= GIVE_UP_AFTER => return Err(e),
+                    Err(_) => continue,
+                }
+            } else if t.last.elapsed() >= MENDED_AFTER {
+                trouble = None;
+            }
+        }
+        let drawn = overlay
+            .draw_panel(visible, present)
+            .and_then(|_| overlay.draw_widget(WidgetKind::Pacing, visible, present))
+            .and_then(|_| overlay.draw_widget(WidgetKind::Latency, visible, present));
+        if let Err(e) = drawn {
+            kasumi::collector::startup_log("overlay", &format!("drawing failed: {e}"));
+            let now = Instant::now();
+            let since = trouble.as_ref().map_or(now, |t| t.since);
+            if now.duration_since(since) >= GIVE_UP_AFTER {
+                return Err(e);
+            }
+            trouble = Some(Trouble { since, last: now, remade: false });
+            continue;
+        }
         idle = !visible && !overlay.fades.iter().any(Fade::moving);
         if visible && !drawn_once {
             drawn_once = true;
@@ -310,6 +368,21 @@ impl Overlay {
             live_at: None,
             exe_cache: (0, String::new()),
         })
+    }
+
+    /// Makes the devices and all that is drawn with them again, after the graphics driver restarted.
+    unsafe fn remake(&mut self, shared: &mut Shared) -> Result<()> {
+        *shared = create_shared()?;
+        self.remake_windows(shared)
+    }
+
+    /// Makes what the windows are drawn with again, for the devices and the scale of now.
+    unsafe fn remake_windows(&mut self, shared: &Shared) -> Result<()> {
+        let scale = self.scale;
+        self.panel.remake(shared, (WIDTH, HEIGHT), Some(graph_plot(&Config::default())), scale)?;
+        self.pacing.remake(shared, PACING_SIZE, Some(pacing_plot(PACING_SIZE.0)), scale)?;
+        self.latency.remake(shared, LATENCY_SIZE, Some(latency_graph_rect(LATENCY_SIZE.0)), scale)?;
+        self.turn_window.remake(shared, TURN_AT_REST, None, scale)
     }
 
     /// Has every window redraw its numbers on the next pass that shows it.

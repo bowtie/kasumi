@@ -20,6 +20,7 @@
 
 ### Fixed
 - Older games in a borderless window are found now, and a pinned game is followed in any window.
+- The overlay comes back after a graphics driver restart or update instead of Kasumi closing.
 
 ## 0.3.1
 

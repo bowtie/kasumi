@@ -79,6 +79,21 @@ impl Surface {
         Ok(Surface { hwnd, gfx, graph: None, w, h, shown: false, revealed: false, last_pos: None, dirty: true, z_asked: None, opacity: 1.0, fade: None })
     }
 
+    /// Makes everything it is drawn with again, on the devices of `sh`: they are new, or the scale is. `size` is the logical
+    /// size and `graph` where the graph layer goes, as at the start. The window stays, and with it the tray icon.
+    pub unsafe fn remake(&mut self, sh: &Shared, size: (f32, f32), graph: Option<D2D_RECT_F>, scale: f32) -> Result<()> {
+        let (w, h) = ((size.0 * scale).round() as u32, (size.1 * scale).round() as u32);
+        self.graph = None;
+        self.fade = None;
+        self.gfx.release_window();
+        self.gfx = create_graphics(sh, self.hwnd, w, h, scale)?;
+        (self.w, self.h, self.opacity, self.last_pos, self.dirty) = (w, h, 1.0, None, true);
+        if let Some(r) = graph {
+            self.add_graph(sh, r, scale)?;
+        }
+        Ok(())
+    }
+
     /// Creates the graph layer over `r` (96-dpi units inside the surface).
     pub unsafe fn add_graph(&mut self, sh: &Shared, r: D2D_RECT_F, scale: f32) -> Result<()> {
         let (gw, gh) = (((r.right - r.left) * scale).round() as u32, ((r.bottom - r.top) * scale).round() as u32);
