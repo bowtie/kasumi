@@ -45,7 +45,7 @@ use kasumi::config::{BarGroup, CardLayout, Config, HotkeyAction, LATENCY_SIZE, P
 use windows::Win32::Foundation::{HMODULE, HWND};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem, SetProcessDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetForegroundWindow, MSG, PeekMessageW, PM_REMOVE, RegisterClassW,
@@ -85,8 +85,9 @@ const TURN_AT_REST: (f32, f32) = (16.0, 16.0);
 
 /// The overlay's windows and everything they are drawn from.
 struct Overlay {
-    /// Physical pixels per 96-dpi unit.
+    /// Physical pixels per 96-dpi unit on the game's monitor, and when it was read for which area.
     scale: f32,
+    scale_at: Option<(Instant, (i32, i32, i32, i32))>,
     panel: Surface,
     turn: Turn,
     /// Where the panel is drawn while it changes place.
@@ -279,8 +280,8 @@ pub unsafe fn run(text: &Mutex<(u64, String, Frames)>, settings: &mut Option<Set
                 trouble = None;
             }
         }
-        let drawn = overlay
-            .draw_panel(visible, present)
+        let drawn = (if present { overlay.follow_scale(&shared) } else { Ok(()) })
+            .and_then(|_| overlay.draw_panel(visible, present))
             .and_then(|_| overlay.draw_widget(WidgetKind::Pacing, visible, present))
             .and_then(|_| overlay.draw_widget(WidgetKind::Latency, visible, present));
         if let Err(e) = drawn {
@@ -316,7 +317,7 @@ unsafe fn pump_messages() -> bool {
 
 impl Overlay {
     unsafe fn new(shared: &Shared, instance: HMODULE) -> Result<Overlay> {
-        let scale = GetDpiForSystem() as f32 / 96.0;
+        let scale = scale_of(primary_work_area());
         let mut panel = Surface::create(shared, instance, w!("Kasumi"), (WIDTH, HEIGHT), scale)?;
         kasumi::collector::startup_log("overlay", "panel ready");
         let mut pacing = Surface::create(shared, instance, w!("Kasumi frame pacing"), PACING_SIZE, scale)?;
@@ -338,6 +339,7 @@ impl Overlay {
         }
         Ok(Overlay {
             scale,
+            scale_at: None,
             panel,
             turn: Turn::default(),
             turn_window,
@@ -383,6 +385,21 @@ impl Overlay {
         self.pacing.remake(shared, PACING_SIZE, Some(pacing_plot(PACING_SIZE.0)), scale)?;
         self.latency.remake(shared, LATENCY_SIZE, Some(latency_graph_rect(LATENCY_SIZE.0)), scale)?;
         self.turn_window.remake(shared, TURN_AT_REST, None, scale)
+    }
+
+    /// Takes on the scale of the game's monitor, looking again when the game moves to another one, and once a second.
+    unsafe fn follow_scale(&mut self, shared: &Shared) -> Result<()> {
+        let area = self.work_area();
+        if self.scale_at.is_some_and(|(at, seen)| seen == area && at.elapsed() < Duration::from_secs(1)) {
+            return Ok(());
+        }
+        self.scale_at = Some((Instant::now(), area));
+        let scale = scale_of(area);
+        if scale == self.scale {
+            return Ok(());
+        }
+        self.scale = scale;
+        self.remake_windows(shared)
     }
 
     /// Has every window redraw its numbers on the next pass that shows it.
@@ -689,6 +706,18 @@ pub fn primary_work_area() -> (i32, i32, i32, i32) {
             NO_MONITOR
         }
     }
+}
+
+/// The scale (1 = 96 dpi) set for the monitor that has the middle of `area`.
+fn scale_of((l, t, r, b): (i32, i32, i32, i32)) -> f32 {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
+    let (mut dpi, mut dpi_y) = (96, 96);
+    unsafe {
+        let monitor = MonitorFromPoint(POINT { x: l + (r - l) / 2, y: t + (b - t) / 2 }, MONITOR_DEFAULTTOPRIMARY);
+        let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y);
+    }
+    dpi as f32 / 96.0
 }
 
 /// The fastest the graph layers redraw, in Hz: slower displays draw them every refresh, faster
