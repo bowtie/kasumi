@@ -8,9 +8,6 @@ pub(super) const OPTIONS_W: f32 = INSPECTOR_W - 16.0 - PAGE_PAD_RIGHT - 24.0;
 /// The height of a row in the list of figures, and from one to the next.
 const ROW_H: f32 = 32.0;
 const ROW_PITCH: f32 = ROW_H + 4.0;
-/// The room between the parts of the Card's list. The three of them make up for the one row fewer it has than the Bar's, so
-/// both are as tall, at every step from one to the other.
-const PART_GAP: f32 = ROW_PITCH / 3.0;
 
 /// How far the pointer moves before a press on a row drags it.
 const DRAG_FROM: f32 = 4.0;
@@ -62,6 +59,36 @@ fn lines(c: &Config) -> Vec<BarGroup> {
     c.group_list().into_iter().filter(|g| BESIDE.iter().all(|b| b.1 != *g)).collect()
 }
 
+/// Where a row stands in the list: its left and top edge, and its width.
+#[derive(Clone, Copy)]
+struct Spot {
+    x: f32,
+    y: f32,
+    w: f32,
+}
+
+impl Spot {
+    fn toward(self, to: Spot, t: f32) -> Spot {
+        let mix = |a: f32, b: f32| a + (b - a) * t;
+        Spot { x: mix(self.x, to.x), y: mix(self.y, to.y), w: mix(self.w, to.w) }
+    }
+}
+
+/// Where each row of the list stands in one shape. Some of the Card's figures share a line.
+fn spots(c: &Config) -> Vec<(BarGroup, Spot)> {
+    let card = c.style == PanelStyle::Card;
+    let half = (OPTIONS_W - 4.0) / 2.0;
+    let (mut spots, mut y) = (Vec::new(), 0.0);
+    for g in lines(c) {
+        match BESIDE.iter().find(|b| b.0 == g).filter(|_| card) {
+            Some(&(_, beside)) => spots.extend([(g, Spot { x: 0.0, y, w: half }), (beside, Spot { x: half + 4.0, y, w: half })]),
+            None => spots.push((g, Spot { x: 0.0, y, w: OPTIONS_W })),
+        }
+        y += ROW_PITCH;
+    }
+    spots
+}
+
 /// The panel's figures as a list of tick rows, the Card and the Bar each with ticks of their own. They stand in the
 /// order they show; the Bar's and the Card's hardware rows are reordered by dragging. `turn`: how far the list has changed to the shape in use (0 to 1).
 pub(super) fn section_toggles(settings: &Settings, cfg: &Config, cx: &mut Context<Settings>) -> Div {
@@ -70,7 +97,6 @@ pub(super) fn section_toggles(settings: &Settings, cfg: &Config, cx: &mut Contex
     let in_bar = cfg.style == PanelStyle::Bar;
     // How far it is the Bar's.
     let barred = if in_bar { turn } else { 1.0 - turn };
-    let half = (OPTIONS_W - 4.0) / 2.0;
     let movable = cfg.movable();
     let mut row = |g: BarGroup| {
         let ticked = |c: &Config| if c.group_on(g).unwrap_or(true) { 1.0 } else { 0.0 };
@@ -114,45 +140,37 @@ pub(super) fn section_toggles(settings: &Settings, cfg: &Config, cx: &mut Contex
                 _ => row,
             })
     };
-    let mut list = v_flex().relative().gap(px(ROW_PITCH - ROW_H));
+    // Each row on its way from its spot in the Card's list to the one in the Bar's: it slides and widens or narrows there.
+    // One only the Card has stays where it is and fades, under whatever comes to take its room.
+    let [in_card, in_bar] = [&card, &bar].map(spots);
+    let spot = |list: &[(BarGroup, Spot)], g: BarGroup| list.iter().find(|s| s.0 == g).map(|s| s.1);
+    let mut all: Vec<BarGroup> = in_card.iter().map(|s| s.0).filter(|g| spot(&in_bar, *g).is_none() && barred < 1.0).collect();
+    all.extend(in_bar.iter().map(|s| s.0));
+    // Those going farthest are drawn last, so they are seen on their way past the others.
+    let travel = |g: &BarGroup| spot(&in_card, *g).zip(spot(&in_bar, *g)).map_or(0.0, |(a, b)| (a.y - b.y).abs());
+    all.sort_by(|a, b| travel(a).total_cmp(&travel(b)));
+    // Both lists are this high, so nothing under them moves.
+    let mut list = div().relative().h(px(in_bar.len() as f32 * ROW_PITCH - (ROW_PITCH - ROW_H)));
     let mut lifted = None;
-    // In the Card's list, its parts stand a little apart, as on the Card: header, frame rate, hardware, last row.
-    // In whole pixels, as is the Bottleneck's own line below, or the rounding of each would change the sum on the way.
-    let gap = (PART_GAP * (1.0 - barred)).round();
-    let opened = 1.0 - gap / PART_GAP;
-    let first_hardware = lines(cfg).into_iter().find(|g| BarGroup::HARDWARE.contains(g));
-    let apart = |g: BarGroup| if g == BarGroup::Fps || g == BarGroup::Latency || Some(g) == first_hardware { gap } else { 0.0 };
-    for g in lines(cfg) {
+    for g in all {
+        let (from, to) = (spot(&in_card, g), spot(&in_bar, g));
+        let Some((from, to)) = from.zip(to.or(from)) else { continue };
+        let at = from.toward(to, barred);
+        // Gone before the row that takes its room covers half its name.
+        let seen = if spot(&in_bar, g).is_none() { (1.0 - barred / 0.4).max(0.0) } else { 1.0 };
         // The one dragged, or on its way down after that, is drawn over the others and leaves its room free.
-        if let Some(at) = settings.lifted_row(g) {
+        if let Some(y) = settings.lifted_row(g) {
             let held = settings.row_drag.is_some();
             let row = row(g).when(held, |d| d.cursor_grabbing());
-            // Below the two gaps above the hardware rows.
-            lifted = Some(div().absolute().left_0().right_0().top(px(at + 2.0 * gap)).rounded(px(6.0)).bg(rgb(th().line)).shadow_md().child(row));
-            list = list.child(div().h(px(ROW_H)).mt(px(apart(g))));
+            lifted = Some(div().absolute().left(px(at.x)).w(px(at.w)).top(px(y)).rounded(px(6.0)).bg(rgb(th().line)).shadow_md().child(row));
             continue;
         }
-        let mut line = h_flex().relative().mt(px(apart(g))).top(px(settings.row_slides.offset(g))).child(row(g).flex_1().min_w(px(0.0)));
-        // The Card's last row holds latency and the bottleneck; in the Bar's list the bottleneck has a line of its own.
-        let footer = (g == BarGroup::Latency).then_some((g, BarGroup::Limit));
-        if let Some((_, beside)) = BESIDE.iter().copied().find(|b| b.0 == g).or(footer).filter(|_| barred < 1.0) {
-            // It opens and closes at the line's end, itself as wide as ever.
-            let open = 1.0 - barred;
-            line = line.child(h_flex().flex_none().overflow_hidden().ml(px(4.0 * open)).w(px(half * open)).opacity(open).child(row(beside).flex_none().w(px(half))));
-        }
-        // That line of its own opens as the list changes to the Bar's.
-        if g == BarGroup::Limit {
-            if opened == 0.0 {
-                continue;
-            }
-            let high = (ROW_H * opened).round();
-            line = line.h(px(high)).mt(px(ROW_PITCH * opened - high - (ROW_PITCH - ROW_H))).overflow_hidden().opacity(barred);
-        }
-        list = list.child(line);
+        let top = at.y + settings.row_slides.offset(g);
+        // Solid under its tint: rows pass over each other.
+        let place = div().absolute().left(px(at.x)).top(px(top)).w(px(at.w)).rounded(px(6.0)).bg(rgb(th().line_soft));
+        list = list.child(place.opacity(seen).child(row(g)));
     }
-    list = list.children(lifted).when(settings.row_drag.is_some(), |d| d.child(follow_row(cx)));
-    // In an order of the Bar's own the names change places, so the whole list fades in.
-    list.when(turn < 1.0 && lines(&card) != lines(&bar), |d| d.opacity(turn))
+    list.children(lifted).when(settings.row_drag.is_some(), |d| d.child(follow_row(cx)))
 }
 
 /// Has the dragged row follow the pointer wherever that is, off the list too, until the button is up.
