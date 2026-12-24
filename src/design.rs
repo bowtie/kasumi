@@ -77,9 +77,17 @@ pub const GROUPS: [BarGroup; 9] = {
 };
 
 /// The space between the groups `a` and `b`, which stand side by side: those that belong together are closer.
-pub fn gap(a: BarGroup, b: BarGroup, tags: bool) -> f32 {
-    let (near, far) = if tags { (8.0, 19.0) } else { (4.0, 12.0) };
-    if family(a) == family(b) { near } else { far }
+pub fn gap(a: BarGroup, b: BarGroup, cfg: &Config) -> f32 {
+    let (near, far) = if cfg.bar_tags { (8.0, 19.0) } else { (4.0, 12.0) };
+    let apart = if family(a) == family(b) { near } else { far };
+    apart + lit_room(a, cfg)
+}
+
+/// The room after `g` that a limit's fill reaches into, whatever comes there, the next chip or the Bar's end. It is
+/// always there, so nothing moves when the chip lights.
+pub fn lit_room(g: BarGroup, cfg: &Config) -> f32 {
+    let lights = cfg.bar_tags && cfg.marks_limit() && matches!(g, BarGroup::Gpu | BarGroup::Cpu);
+    if lights { LIT_END } else { 0.0 }
 }
 
 /// Which groups belong together.
@@ -133,8 +141,8 @@ pub fn group_width(g: BarGroup, cfg: &Config) -> f32 {
 /// The width of a whole Bar of `groups` with the preview's figures (the overlay measures its own).
 pub fn width(groups: &[BarGroup], notch: bool, cfg: &Config) -> f32 {
     let figures: f32 = groups.iter().map(|g| group_width(*g, cfg)).sum();
-    let gaps: f32 = groups.windows(2).map(|w| gap(w[0], w[1], cfg.bar_tags)).sum();
-    figures + gaps + 2.0 * sizes(notch).pad
+    let gaps: f32 = groups.windows(2).map(|w| gap(w[0], w[1], cfg)).sum();
+    figures + gaps + groups.last().map_or(0.0, |g| lit_room(*g, cfg)) + 2.0 * sizes(notch).pad
 }
 
 #[cfg(test)]

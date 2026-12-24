@@ -61,12 +61,13 @@ pub(super) fn bar_places(cfg: &Config, shown: &Shown) -> (Vec<(BarGroup, f32)>, 
         let mut left = room;
         for (before, _) in places.iter().rev() {
             let there = shown.room(cfg, *before);
-            x += left * there * gap(*before, g, cfg.bar_tags);
+            x += left * there * gap(*before, g, cfg);
             left *= 1.0 - there;
         }
         places.push((g, x));
         x += group_width(g, cfg) * room;
     }
+    x += places.last().map_or(0.0, |(g, _)| lit_room(*g, cfg) * shown.room(cfg, *g));
     (places, x + 2.0 * sizes(cfg.bar_notch).pad)
 }
 
@@ -94,7 +95,8 @@ pub(super) fn preview_bar(cfg: &Config, slides: &Slides<BarGroup>, shown: &Shown
         .filter(|w| cfg.bar_tags && family(w[0].0) != family(w[1].0))
         .map(|w| {
             let (group, x) = w[1];
-            let x = sizes.pad + x + slides.offset(group) - gap(w[0].0, group, true) / 2.0;
+            let filled = if w[0].0 == BarGroup::Cpu { LIT_END * limit } else { 0.0 };
+            let x = sizes.pad + x + slides.offset(group) - (gap(w[0].0, group, cfg) - filled) / 2.0;
             let line = div().absolute().left(sp(x)).top(sp(top + (CHIP.0 - DIVIDER.0) / 2.0)).w(px(1.0)).h(sp(DIVIDER.0));
             line.bg(rgb(th().text).opacity(DIVIDER.1 * shown.seen(cfg, group)))
         })

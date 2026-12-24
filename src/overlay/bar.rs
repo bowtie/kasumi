@@ -8,7 +8,7 @@ use crate::overlay::gfx::Gfx;
 use crate::overlay::history::{History, Record};
 use crate::overlay::painter::Painter;
 use crate::overlay::style::{mix_rgb, rect, rgb, th};
-use kasumi::design::{bright, family, gap, label, lift, sizes, DIVIDER};
+use kasumi::design::{bright, family, gap, label, lift, lit_room, sizes, DIVIDER, LIT_END};
 use kasumi::config::{BarGroup, Config};
 use kasumi::slides::{beneath, Slides};
 use windows::Win32::Graphics::Direct2D::*;
@@ -252,11 +252,11 @@ fn ease(t: f32) -> f32 {
 
 /// The space before the group at `i`: the one to the group before it, or while that comes or goes, part way to the
 /// one before that.
-fn gap_before(shown: &[Shown], i: usize, tags: bool) -> f32 {
+fn gap_before(shown: &[Shown], i: usize, cfg: &Config) -> f32 {
     let (mut space, mut open) = (0.0, 1.0);
     for before in shown[..i].iter().rev() {
         let k = ease(before.progress);
-        space += open * k * gap(before.group, shown[i].group, tags);
+        space += open * k * gap(before.group, shown[i].group, cfg);
         open *= 1.0 - k;
     }
     space
@@ -326,10 +326,11 @@ pub unsafe fn lay_out(gfx: &Gfx, rec: &Record, hist: &mut History, cfg: &Config)
     let mut inner = 0.0;
     for (i, s) in shown.iter().enumerate() {
         let k = ease(s.progress);
-        inner += k * gap_before(&shown, i, cfg.bar_tags);
+        inner += k * gap_before(&shown, i, cfg);
         places.push((Some(s.group), inner));
         inner += k * s.width;
     }
+    inner += shown.last().map_or(0.0, |s| ease(s.progress) * lit_room(s.group, cfg));
     places.push((None, inner));
     let slides = &mut hist.bar.slides;
     slides.step(&places, Instant::now());
@@ -361,8 +362,9 @@ pub unsafe fn draw_figures(gfx: &Gfx, cfg: &Config, laid: &Laid) -> Result<()> {
             if family(s.group) == family(laid.shown[i - 1].group) {
                 continue;
             }
-            // In the middle of the space before the group.
-            let x = (sizes.pad + laid.at[i] - gap_before(&laid.shown, i, true) / 2.0).round();
+            // In the middle of what shows as space before the group: a limit's fill takes some of it.
+            let filled = laid.shown[i - 1].pieces.iter().map(|p| if let BarKind::Split { strength, .. } = p.kind { strength * LIT_END } else { 0.0 }).fold(0.0, f32::max);
+            let x = (sizes.pad + laid.at[i] - (gap_before(&laid.shown, i, cfg) - filled) / 2.0).round();
             let line = rect(x, cy - DIVIDER.0 / 2.0, x + 1.0, cy + DIVIDER.0 / 2.0);
             p.rounded(line, 0.0, th().text, DIVIDER.1 * ease(s.progress) * laid.seen[i])?;
         }
@@ -456,7 +458,7 @@ mod tests {
         };
         let widths = |progress| -> f32 {
             let s = shown(progress);
-            (0..s.len()).map(|i| ease(s[i].progress) * gap_before(&s, i, false)).sum()
+            (0..s.len()).map(|i| ease(s[i].progress) * gap_before(&s, i, &Config::default())).sum()
         };
         assert_eq!(widths(1.0), 28.0);
         let mut last = widths(0.0);
