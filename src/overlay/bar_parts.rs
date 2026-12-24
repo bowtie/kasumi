@@ -1,7 +1,7 @@
 //! What the Bar is made of (see `kasumi::design` for its sizes and colours).
 
 use crate::overlay::painter::Painter;
-use crate::overlay::style::rect;
+use crate::overlay::style::{mix_rgb, rect};
 use kasumi::design::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
@@ -129,19 +129,22 @@ impl Parts<'_> {
         Ok(())
     }
 
-    /// The newer look: the name on a tag of its colour, the number straight on the Bar. A limit draws a line round both,
-    /// as tall as the tag, and changes nothing else.
+    /// The newer look: the name on a tag of its colour, the number straight on the Bar. A limit fills the room behind both
+    /// with a deep shade of the colour, as tall as the tag, and the number is white on it.
     unsafe fn draw_tagged(&self, piece: &BarPiece, x: f32, cy: f32, width: f32) -> Result<()> {
         let (p, fonts, color) = (self.p, &self.p.gfx.bar, piece.color);
         let name = p.width(&piece.text, &fonts.tag)? + 2.0 * TAG_PAD;
         let head = if matches!(piece.kind, BarKind::Badge) { width } else { name };
+        let strength = if let BarKind::Split { strength, .. } = piece.kind { strength } else { 0.0 };
+        if strength > 0.0 {
+            p.rounded(rect(x, cy - TAG.0 / 2.0, x + width + LIT_END, cy + TAG.0 / 2.0), TAG.1, deep(color), strength)?;
+        }
         p.rounded(rect(x, cy - TAG.0 / 2.0, x + head, cy + TAG.0 / 2.0), TAG.1, color, 1.0)?;
         self.line(&piece.text, &fonts.tag, x + TAG_PAD, cy, on_chip())?;
-        if let BarKind::Split { tail, tail_color, strength } = &piece.kind {
-            if *strength > 0.0 {
-                p.edge(rect(x, cy - TAG.0 / 2.0, x + width + LIT_END, cy + TAG.0 / 2.0), TAG.1, color, *strength)?;
-            }
-            self.value(tail, &fonts.num, x + head + TAG_SPACE, cy, *tail_color, unit())?;
+        if let BarKind::Split { tail, tail_color, .. } = &piece.kind {
+            // Also over a warning's red: that can't be read on the fill, which says enough.
+            let white = |from| mix_rgb(from, 0xffffff, strength);
+            self.value(tail, &fonts.num, x + head + TAG_SPACE, cy, white(*tail_color), white(unit()))?;
         }
         Ok(())
     }
