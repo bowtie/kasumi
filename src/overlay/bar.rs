@@ -52,6 +52,11 @@ fn smoothstep(t: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+/// A fade at `now`, a `step` closer to `target`. It stays there once it has arrived.
+fn toward(now: f32, target: f32, step: f32) -> f32 {
+    now + (target - now).clamp(-step, step)
+}
+
 /// The room a group has: the width it heads for and the width drawn.
 struct Fit {
     group: BarGroup,
@@ -116,7 +121,7 @@ impl BarState {
         let (shows, ms) = &mut self.chip;
         *ms = spike.unwrap_or(*ms);
         let target = if spike.is_some() { 1.0 } else { 0.0 };
-        *shows = if target > *shows { (*shows + step).min(1.0) } else { (*shows - step).max(0.0) };
+        *shows = toward(*shows, target, step);
         fading |= *shows != target;
         (self.limit.map(smoothstep), (smoothstep(*shows), *ms), fading)
     }
@@ -132,7 +137,7 @@ impl BarState {
         let mut fading = false;
         for (t, which) in self.limit.iter_mut().zip(["GPU bound", "CPU bound"]) {
             let target = if verdict == Some(which) { 1.0 } else { 0.0 };
-            *t = if target > *t { (*t + step).min(1.0) } else { (*t - step).max(0.0) };
+            *t = toward(*t, target, step);
             fading |= *t != target;
         }
         fading
@@ -417,6 +422,32 @@ pub unsafe fn draw_bar(gfx: &Gfx, rec: &Record, hist: &mut History, cfg: &Config
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig { failure_persistence: None, ..Default::default() })]
+
+        /// Whatever limits come and go and however far apart the draws are: a highlight never moves away from where
+        /// the limit wants it, so one that has arrived holds still.
+        #[test]
+        fn a_limit_highlight_only_moves_towards_its_limit(draws in proptest::collection::vec((0..3usize, 0.001f32..0.05), 1..200)) {
+            let mut bar = BarState::default();
+            let mut verdict = 0;
+            for (turn, dt) in draws {
+                // Mostly the same limit as before, so that highlights arrive and stay.
+                if dt > 0.045 {
+                    verdict = turn;
+                }
+                let before = bar.limit;
+                let fading = bar.step_limits([None, Some("GPU bound"), Some("CPU bound")][verdict], dt);
+                for (i, (was, now)) in before.iter().zip(bar.limit).enumerate() {
+                    let target = if verdict == i + 1 { 1.0 } else { 0.0 };
+                    prop_assert!((target - now).abs() <= (target - was).abs(), "from {} to {} on the way to {}", was, now, target);
+                }
+                prop_assert_eq!(fading, bar.limit != [verdict == 1, verdict == 2].map(|on| on as u8 as f32));
+            }
+        }
+    }
 
     #[test]
     fn the_space_between_groups_closes_smoothly_when_one_goes() {

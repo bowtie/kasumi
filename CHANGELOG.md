@@ -12,6 +12,7 @@
 - **A calmer bottom line on the Card.** *Spike* is now a red chip beside the frame time, shown only when a frame hitches.
 - **VSync only means VSync.** Below your monitor's refresh rate, a held frame rate now shows as *FPS limit*.
 - **A tidier figure list.** Its rows glide between Card and Bar, and the small *Both*, *Live* and *Game* buttons take their row's colour and show that a click changes them.
+- **A steady limit highlight.** The lit CPU or GPU no longer shimmers, and neither does the Card's *Spike* chip.
 - **A steadier frame graph.** One long frame no longer presses the rest of the line to the bottom.
 
 ## 0.3.1
