@@ -16,9 +16,8 @@ pub struct BarSizes {
 /// A chip: its height, its corners, and the room on each side of its name and its value.
 pub const CHIP: (f32, f32) = (24.0, 7.0);
 pub const CHIP_PAD: f32 = 7.0;
-/// How strong a chip's colour is behind its name and behind its value, and behind the value where the frame rate is
-/// limited.
-pub const CHIP_FILL: (f32, f32, f32) = (0.9, 0.18, 0.4);
+/// How strong a chip's colour is behind its name and behind its value.
+pub const CHIP_FILL: (f32, f32) = (0.9, 0.18);
 /// The newer look (`Config::bar_tags`): a name's tag (its height and corners), the room on each side of the name in it,
 /// and the space between it and the number.
 pub const TAG: (f32, f32) = (18.0, 4.0);

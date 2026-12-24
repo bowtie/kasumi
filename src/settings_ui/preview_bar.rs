@@ -18,8 +18,8 @@ fn stat_chip(cfg: &Config, group: BarGroup, limit: f32) -> Div {
         .min_w(px(0.0))
         .justify_center()
         .items_baseline()
-        .child(text(value, NUM_PX, FontWeight::SEMIBOLD, if cfg.bar_tags && lit > 0.5 { on_chip() } else { bright() }))
-        .when(!unit_text.is_empty(), |d| d.child(text(unit_text, TINY_PX, FontWeight::MEDIUM, if cfg.bar_tags && lit > 0.5 { on_chip() } else { unit() }).ml(sp(UNIT_GAP))));
+        .child(text(value, NUM_PX, FontWeight::SEMIBOLD, if lit > 0.5 { on_chip() } else { bright() }))
+        .when(!unit_text.is_empty(), |d| d.child(text(unit_text, TINY_PX, FontWeight::MEDIUM, if lit > 0.5 { on_chip() } else { unit() }).ml(sp(UNIT_GAP))));
     if cfg.bar_tags {
         let api = matches!(group, BarGroup::Api);
         let tag = h_flex().h(sp(TAG.0)).flex_none().items_center().justify_center().px(sp(TAG_PAD)).rounded(sp(TAG.1)).bg(rgb(color)).child(text(name, TAG_PX, FontWeight::SEMIBOLD, on_chip()));
@@ -40,11 +40,10 @@ fn stat_chip(cfg: &Config, group: BarGroup, limit: f32) -> Div {
         .h(sp(CHIP.0))
         .items_center()
         .rounded(sp(CHIP.1))
-        .bg(rgb(color).opacity(CHIP_FILL.1 + (CHIP_FILL.2 - CHIP_FILL.1) * lit))
+        .bg(rgb(color).opacity(CHIP_FILL.1 + (1.0 - CHIP_FILL.1) * lit))
         // Its corners are its own: the chip doesn't cut them.
         .child(h_flex().h_full().flex_none().items_center().px(sp(CHIP_PAD)).rounded_l(sp(CHIP.1)).when(matches!(group, BarGroup::Api), |d| d.w_full().justify_center().rounded_r(sp(CHIP.1))).bg(rgb(color).opacity(CHIP_FILL.0)).child(text(name, TAG_PX, FontWeight::SEMIBOLD, on_chip())))
         .when(!matches!(group, BarGroup::Api), |d| d.child(value))
-        .when(lit > 0.0, |d| d.child(div().absolute().left_0().top_0().size_full().rounded(sp(CHIP.1)).border_1().border_color(rgb(color).opacity(lit))))
 }
 
 /// Where the Bar's groups start in the preview (96-dpi units), after its padding, and how wide the whole Bar is. One on its

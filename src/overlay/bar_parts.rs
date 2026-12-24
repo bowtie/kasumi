@@ -82,17 +82,19 @@ impl Parts<'_> {
         Ok(())
     }
 
-    /// The background of a chip: its first `head` in its colour, the rest in a tint of it, and lit up by `strength`.
+    /// The background of a chip: its first `head` in its colour, the rest in a tint of it. A limit fills all of it
+    /// with the colour, by `strength`.
     pub unsafe fn plate(&self, pill: D2D_RECT_F, head: f32, color: u32, strength: f32) -> Result<()> {
-        let (p, (name_a, value_a, lit_a)) = (self.p, CHIP_FILL);
-        let value_a = value_a + (lit_a - value_a) * strength;
-        p.rounded(pill, CHIP.1, color, value_a)?;
-        p.gfx.dc.PushAxisAlignedClip(&rect(pill.left, pill.top, pill.left + head, pill.bottom), D2D1_ANTIALIAS_MODE_ALIASED);
-        let filled = p.rounded(pill, CHIP.1, color, 1.0 - (1.0 - name_a) / (1.0 - value_a));
-        p.gfx.dc.PopAxisAlignedClip();
-        filled?;
-        if strength > 0.0 {
-            p.edge(pill, CHIP.1, color, strength)?;
+        let (p, (name_a, value_a)) = (self.p, CHIP_FILL);
+        let pill = p.snapped(pill);
+        p.rounded(pill, CHIP.1, color, value_a + (1.0 - value_a) * strength)?;
+        // Lit all the way, it is one shape.
+        if strength < 1.0 {
+            let filled = value_a + (1.0 - value_a) * strength;
+            p.gfx.dc.PushAxisAlignedClip(&rect(pill.left, pill.top, pill.left + head, pill.bottom), D2D1_ANTIALIAS_MODE_ALIASED);
+            let named = p.rounded(pill, CHIP.1, color, (1.0 - (1.0 - name_a) / (1.0 - filled)).max(0.0));
+            p.gfx.dc.PopAxisAlignedClip();
+            named?;
         }
         Ok(())
     }
@@ -124,7 +126,9 @@ impl Parts<'_> {
         self.plate(pill, head, color, strength)?;
         self.line(&piece.text, &fonts.tag, x + CHIP_PAD, cy, on_chip())?;
         if let BarKind::Split { tail, tail_color, .. } = &piece.kind {
-            self.value(tail, &fonts.num, x + head + CHIP_PAD, cy, *tail_color, unit())?;
+            // As dark as the name where a limit fills the chip.
+            let dark = |from| mix_rgb(from, on_chip(), strength);
+            self.value(tail, &fonts.num, x + head + CHIP_PAD, cy, dark(*tail_color), dark(unit()))?;
         }
         Ok(())
     }
