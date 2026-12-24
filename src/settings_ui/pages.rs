@@ -123,10 +123,19 @@ pub(super) fn section_toggles(settings: &Settings, cfg: &Config, cx: &mut Contex
             continue;
         }
         let mut line = h_flex().relative().top(px(settings.row_slides.offset(g))).child(row(g).flex_1().min_w(px(0.0)));
-        if let Some((_, beside)) = BESIDE.iter().find(|b| b.0 == g).filter(|_| barred < 1.0) {
+        // The Card's last row holds latency and the bottleneck; in the Bar's list the bottleneck has a line of its own.
+        let footer = (g == BarGroup::Latency).then_some((g, BarGroup::Limit));
+        if let Some((_, beside)) = BESIDE.iter().copied().find(|b| b.0 == g).or(footer).filter(|_| barred < 1.0) {
             // It opens and closes at the line's end, itself as wide as ever.
             let open = 1.0 - barred;
-            line = line.child(h_flex().flex_none().overflow_hidden().ml(px(4.0 * open)).w(px(half * open)).opacity(open).child(row(*beside).flex_none().w(px(half))));
+            line = line.child(h_flex().flex_none().overflow_hidden().ml(px(4.0 * open)).w(px(half * open)).opacity(open).child(row(beside).flex_none().w(px(half))));
+        }
+        // That line of its own opens as the list changes to the Bar's.
+        if g == BarGroup::Limit {
+            if barred == 0.0 {
+                continue;
+            }
+            line = line.h(px(ROW_H * barred)).mt(px((ROW_H - ROW_PITCH) * (1.0 - barred))).overflow_hidden().opacity(barred);
         }
         list = list.child(line);
     }
