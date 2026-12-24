@@ -874,7 +874,7 @@ impl Config {
         self.show_latency || self.show_verdict
     }
 
-    /// Loads the config, or the defaults when there is none or it cannot be parsed.
+    /// Loads the config: the defaults when there is none, and for what in it cannot be read.
     pub fn load() -> Self {
         Self::load_from(&Self::path())
     }
@@ -903,13 +903,41 @@ impl Config {
     }
 
     pub fn load_from(path: &Path) -> Self {
-        let text = std::fs::read_to_string(path).unwrap_or_default();
-        let mut c: Config = serde_json::from_str(&text).unwrap_or_default();
+        let text = read_text(path);
+        let mut c: Config = serde_json::from_str(&text).unwrap_or_else(|_| Self::salvage(&text));
         if let Ok(old) = serde_json::from_str::<OldFile>(&text) {
             old.merge(&mut c);
         }
         c.sanitize();
         c
+    }
+
+    /// Every setting of a file that can be read, the default for the others.
+    fn salvage(text: &str) -> Config {
+        /// Puts what is in `file` into the object at `at` of `all` (its keys from the top), as long as all of it still reads
+        /// as a config.
+        fn put(all: &mut serde_json::Value, at: &[&str], file: &serde_json::Map<String, serde_json::Value>) {
+            for (key, value) in file {
+                let mut with = all.clone();
+                let mut place = &mut with;
+                for k in at {
+                    place = &mut place[*k];
+                }
+                place[key.as_str()] = value.clone();
+                if Config::deserialize(&with).is_ok() {
+                    *all = with;
+                } else if let Some(inner) = value.as_object()
+                    && at.is_empty()
+                {
+                    put(all, &[key.as_str()], inner);
+                }
+            }
+        }
+        let Ok(mut all) = serde_json::to_value(Config::default()) else { return Config::default() };
+        if let Ok(serde_json::Value::Object(file)) = serde_json::from_str(text) {
+            put(&mut all, &[], &file);
+        }
+        serde_json::from_value(all).unwrap_or_default()
     }
 
     pub fn save(&self) -> std::io::Result<()> {
@@ -923,6 +951,11 @@ impl Config {
         let mut c = self.clone();
         c.sanitize();
         let text = serde_json::to_string_pretty(&c).map_err(std::io::Error::other)?;
+        // What could not be read, in part or at all, is kept beside it, not lost.
+        let before = read_text(path);
+        if !before.trim().is_empty() && serde_json::from_str::<Config>(&before).is_err() {
+            let _ = std::fs::copy(path, path.with_extension("json.unreadable"));
+        }
         let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
         std::fs::write(&tmp, text)?;
         if std::fs::rename(&tmp, path).is_err() {
@@ -932,6 +965,12 @@ impl Config {
         }
         Ok(())
     }
+}
+
+/// A file's text, empty without one. Notepad may have put a mark before it.
+fn read_text(path: &Path) -> String {
+    let bytes = std::fs::read(path).unwrap_or_default();
+    String::from_utf8_lossy(&bytes).trim_start_matches('\u{feff}').to_string()
 }
 
 #[cfg(test)]
@@ -1045,6 +1084,45 @@ mod tests {
             sound.sanitize();
             prop_assert_eq!(c, sound);
             let _ = std::fs::remove_file(&path);
+        }
+
+        /// Values that make no sense, in any of the settings: all the others stay as they were, and saving over such a file
+        /// keeps a copy of it.
+        #[test]
+        fn an_unreadable_value_costs_only_itself(on in any::<[bool; 4]>(), spot in 0.0..=1.0f32, bad in proptest::collection::btree_set((0..100usize, any::<bool>()), 1..5), junk in 0..3usize) {
+            let path = std::env::temp_dir().join(format!("kasumi-config-unreadable-{}.json", std::process::id()));
+            let kept = path.with_extension("json.unreadable");
+            let _ = std::fs::remove_file(&kept);
+            let junk = [serde_json::json!([[1]]), serde_json::json!(null), serde_json::json!([{"x": -1}])][junk].clone();
+            let mut c = Config { enabled: on[0], show_gpu: on[1], show_api: on[2], pos_x: spot, theme: "nord".into(), pinned_game: "game.exe".into(), ..Config::default() };
+            (c.pacing.shown, c.pacing.pos_y, c.hotkeys.panel) = (on[3], spot, "Alt+9".into());
+            c.sanitize();
+            let defaults = serde_json::to_value(Config::default()).unwrap();
+            let (mut file, mut want) = (serde_json::to_value(&c).unwrap(), serde_json::to_value(&c).unwrap());
+            for (i, inside) in bad {
+                let key = defaults.as_object().unwrap().keys().nth(i % defaults.as_object().unwrap().len()).unwrap();
+                match file[key].as_object().and_then(|o| o.keys().nth(i % o.len()).cloned()).filter(|_| inside) {
+                    Some(inner) => {
+                        file[key][&inner] = junk.clone();
+                        want[key][&inner] = defaults[key][&inner].clone();
+                    }
+                    None => {
+                        file[key] = junk.clone();
+                        want[key] = defaults[key].clone();
+                    }
+                }
+            }
+            let text = file.to_string();
+            std::fs::write(&path, &text).unwrap();
+            let mut want: Config = serde_json::from_value(want).unwrap();
+            want.sanitize();
+            let got = Config::load_from(&path);
+            prop_assert_eq!(&got, &want);
+            got.save_to(&path).unwrap();
+            prop_assert_eq!(std::fs::read_to_string(&kept).unwrap(), text);
+            prop_assert_eq!(Config::load_from(&path), want);
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(&kept);
         }
 
         /// Files of older versions, with whatever figures were picked: the shape in use keeps its own, numbers out of range

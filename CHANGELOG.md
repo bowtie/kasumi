@@ -25,6 +25,7 @@
 - With several graphics cards, the figures are those of the card the game runs on.
 - *Check now* says so when GitHub can't give an answer, instead of *You're up to date*.
 - The overlay has the right size on every monitor when they are scaled differently.
+- One setting Kasumi can't read no longer resets all the others, and the file as it was is kept as *config.json.unreadable*.
 
 ## 0.3.1
 
