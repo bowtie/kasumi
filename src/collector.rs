@@ -89,8 +89,13 @@ const SAME_FLIP: i64 = TICKS_PER_SEC / 2000;
 // Win32k event ids and TokenState values (PresentMon's Microsoft_Windows_Win32k.h)
 const TOKEN_COMPOSITION_SURFACE: u16 = 201;
 const TOKEN_STATE_CHANGED: u16 = 301;
-const WIN32K_EVENTS: &[u16] = &[TOKEN_COMPOSITION_SURFACE, TOKEN_STATE_CHANGED];
-const WIN32K_KEYWORDS: u64 = 0x8000_0004_0000_1000;
+// Input, as PresentMon follows it: Windows reads a mouse or keyboard, then a process takes the message.
+const INPUT_DEVICE_READ: u16 = 73;
+const RETRIEVE_INPUT_MESSAGE: u16 = 63;
+const WIN32K_EVENTS: &[u16] = &[TOKEN_COMPOSITION_SURFACE, TOKEN_STATE_CHANGED, INPUT_DEVICE_READ, RETRIEVE_INPUT_MESSAGE];
+const WIN32K_KEYWORDS: u64 = 0x8000_0004_0000_1000 | 0x0400_0000_40C0_0000;
+/// How many of the latest inputs the estimate of their latency is the mean of.
+const INPUT_SAMPLES: usize = 32;
 const TOKEN_IN_FRAME: u32 = 3;
 const TOKEN_RETIRED: u32 = 5;
 const TOKEN_DISCARDED: u32 = 6;
@@ -285,6 +290,8 @@ struct Chain {
     displayed: VecDeque<i64>,        // screen times
     to_screen: VecDeque<(i64, f64)>, // (screen time, present start -> screen ms)
     present_to_gpu: VecDeque<(i64, f64)>, // (GPU ready time, present start -> GPU work complete ms)
+    inputs: VecDeque<(i64, i64)>,   // (present start, input read) of frames not yet on screen
+    input_lat: VecDeque<f64>,       // the latest inputs' read -> screen ms
     gpu_frames: VecDeque<(i64, f64)>, // (time the frame's GPU work was done, its GPU busy ms)
     // CPU busy without Reflex, as PresentMon measures it: the time from one present call returning
     // to the next present call starting.
@@ -346,6 +353,8 @@ struct Proc {
     markers: BTreeMap<u32, u64>, // Reflex marker counts by type (diagnostics)
     last_frame: [u64; 6],        // latest FrameID seen per marker 0-5 (diagnostics)
     spans: [VecDeque<(i64, f64)>; 3], // (end timestamp, ms) of simulation, render submit and present spans
+    input_seen: i64,                  // the latest input read this process has taken
+    input_waiting: Option<i64>,       // an input it took since its last present
     present_tids: VecDeque<(i64, u32)>, // (present start, thread) of runtime presents
     present_stacks: VecDeque<(i64, Vec<u64>)>, // (present start, user-mode return addresses), newest last
 }
@@ -373,6 +382,7 @@ struct Pkt {
 #[derive(Default)]
 struct State {
     now: i64,
+    input_read: Option<i64>, // when Windows last read a mouse or keyboard
     procs: FastMap<u32, Proc>,
     pcl_events: u64,
     events: u64, // all events received (diagnostics)
@@ -786,9 +796,16 @@ unsafe fn schema_hot_offsets(rec: &EventRecord, id: u16) -> Option<HotOffsets> {
 enum Win32kEvent {
     TokenSurface { tid: u32, key: (u64, u64, u64) },
     TokenStateChanged { key: (u64, u64, u64), state: u32, indep: bool, ts: i64 },
+    InputRead { ts: i64 },
+    InputTaken { pid: u32 },
 }
 
 fn read_win32k(rec: &EventRecord, parser: &Parser) -> Option<Win32kEvent> {
+    match rec.event_id() {
+        INPUT_DEVICE_READ => return Some(Win32kEvent::InputRead { ts: rec.raw_timestamp() }),
+        RETRIEVE_INPUT_MESSAGE => return Some(Win32kEvent::InputTaken { pid: rec.process_id() }),
+        _ => {}
+    }
     let key = (num(parser, "CompositionSurfaceLuid")?, num(parser, "PresentCount")?, num(parser, "BindId")?);
     match rec.event_id() {
         TOKEN_COMPOSITION_SURFACE => Some(Win32kEvent::TokenSurface { tid: rec.thread_id(), key }),
@@ -910,6 +927,14 @@ impl State {
             let count = c.recent(ts);
             if count * 4 > p.chains.get(&p.main).map_or(0, |m| m.recent(ts)) * 5 {
                 p.main = chain;
+            }
+        }
+        // Only a frame of the game's own, on the swap chain it shows, can answer an input.
+        if generator.is_none() && chain == p.main && let Some(read) = p.input_waiting.take() {
+            let c = p.chains.entry(chain).or_default();
+            c.inputs.push_back((ts, read));
+            if c.inputs.len() > 64 {
+                c.inputs.pop_front();
             }
         }
         id
@@ -1036,6 +1061,20 @@ impl State {
                 p.pc_latency = Some(ms);
                 proc_.pc_latency.push_back((ts, ms));
                 trim_pairs(&mut proc_.pc_latency, ts);
+            }
+        }
+        // Input latency without Reflex, as PresentMon's: from Windows reading the input to the first frame on screen
+        // that was presented after the game took it. A frame never shown leaves its input to the next one.
+        if !generated {
+            let mut input = None;
+            while c.inputs.front().is_some_and(|&(at, _)| at <= start) {
+                input = c.inputs.pop_front().map(|(_, read)| read);
+            }
+            if let Some(read) = input.filter(|&read| ts > read) {
+                c.input_lat.push_back((ts - read) as f64 / TICKS_PER_MS);
+                if c.input_lat.len() > INPUT_SAMPLES {
+                    c.input_lat.pop_front();
+                }
             }
         }
         // Animation error (PresentMon's): between consecutive displayed real frames, the screen time
@@ -1232,6 +1271,18 @@ impl State {
         match ev {
             Win32kEvent::TokenSurface { tid, key } => self.token_surface(tid, key),
             Win32kEvent::TokenStateChanged { key, state, indep, ts } => self.token_state(key, state, indep, ts),
+            Win32kEvent::InputRead { ts } => self.input_read = Some(ts),
+            Win32kEvent::InputTaken { pid } => self.input_taken(pid),
+        }
+    }
+
+    /// The process took an input message: whatever was read last is its, once, for its next present.
+    fn input_taken(&mut self, pid: u32) {
+        let Some(read) = self.input_read else { return };
+        let p = self.procs.entry(pid).or_default();
+        if p.input_seen < read {
+            p.input_seen = read;
+            p.input_waiting = Some(read);
         }
     }
 
@@ -1902,6 +1953,9 @@ pub struct Stats {
     pub to_screen_ms: Option<f64>,
     /// Input to on screen, ms (games with Reflex), as NVIDIA defines PC latency.
     pub pc_latency_ms: Option<f64>,
+    /// The estimate of input latency for games without Reflex: input read to on screen, ms, the mean of the latest
+    /// inputs, which stays while there is no input.
+    pub input_latency_ms: Option<f64>,
     /// Mean absolute animation error over the last second, ms; None without screen times.
     pub anim_error_ms: Option<f64>,
     /// Presented frames of the last second that never reached the screen (only counted while frames
@@ -2715,6 +2769,7 @@ impl State {
                 let v: Vec<f64> = p.pc_latency.iter().filter(|&&(t, _)| t >= from).map(|&(_, ms)| ms).collect();
                 (!v.is_empty()).then(|| avg(&v))
             },
+            input_latency_ms: (!c.input_lat.is_empty()).then(|| c.input_lat.iter().sum::<f64>() / c.input_lat.len() as f64),
             frame_times,
             present_gaps,
             frame_pts,
@@ -2990,6 +3045,7 @@ mod tests {
             render_present_ms: None,
             to_screen_ms: None,
             pc_latency_ms: None,
+            input_latency_ms: None,
             anim_error_ms: None,
             dropped: 0,
             sync_interval: None,
@@ -3177,6 +3233,35 @@ mod tests {
                     prop_assert_eq!(s.presents[&id].pc_latency, None);
                 }
             }
+        }
+
+        /// Inputs taken at random between frames, some frames never shown: every frame on screen that answers one is
+        /// timed from the newest input it could answer, and no input is timed twice.
+        #[test]
+        fn input_latency_runs_from_the_newest_input_to_the_first_frame_shown(frames in proptest::collection::vec((any::<bool>(), any::<bool>(), MS..15 * MS), 1..80)) {
+            let mut s = State::default();
+            let mut owed = None;
+            let mut want = Vec::new();
+            for (n, (input, shown, way)) in frames.into_iter().enumerate() {
+                let t = (n as i64 + 10) * 16 * MS;
+                if input {
+                    s.apply_win32k(Win32kEvent::InputRead { ts: t - 3 * MS });
+                    s.apply_win32k(Win32kEvent::InputTaken { pid: 42 });
+                    owed = Some(t - 3 * MS);
+                }
+                // Another message of the same read is no new input.
+                s.apply_win32k(Win32kEvent::InputTaken { pid: 42 });
+                let id = s.new_present(42, 1, 0, t, true);
+                if shown {
+                    s.set_screen(id, t + way);
+                    if let Some(read) = owed.take() {
+                        want.push((t + way - read) as f64 / TICKS_PER_MS);
+                    }
+                }
+            }
+            let got: Vec<f64> = s.procs[&42].chains[&0].input_lat.iter().copied().collect();
+            let want = &want[want.len().saturating_sub(INPUT_SAMPLES)..];
+            prop_assert_eq!(&got[..], want);
         }
 
         /// Frame generation going on and off, two to four frames for each real one, at any frame rate: once a change is

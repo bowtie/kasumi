@@ -638,6 +638,8 @@ fn record(pid: u32, focused: bool, stats: Option<Stats>, apis: &mut crate::hw::A
     }
     if let Some(l) = st.pc_latency_ms {
         field("pc_lat", format!("{l:.2}"));
+    } else if let Some(l) = st.input_latency_ms {
+        field("input_lat", format!("{l:.2}"));
     }
     // The frame times: between presents, or on screen with frame generation. Without presents, whatever
     // was displayed.
