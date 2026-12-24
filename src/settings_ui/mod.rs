@@ -69,7 +69,7 @@ const RADIUS: f32 = 8.0;
 const WINDOW_H: f32 = TITLEBAR_H + 107.0 + GENERAL_H + 32.0;
 
 /// How tall the Settings tab's content is, the taller of the two (a test holds it to that).
-const GENERAL_H: f32 = 677.0;
+const GENERAL_H: f32 = 633.0;
 
 /// The settings column's pages, picked with the tabs on top.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -194,7 +194,7 @@ struct Settings {
     selected: Part,
     /// Which two-way switches have been flipped since the window opened (transparency, launch, close,
     /// updates): only those slide, so none plays its slide on opening.
-    switch_moved: [bool; 5],
+    switch_moved: [bool; 4],
     /// The settings page shown beside the sidebar.
     page: Page,
     drag: Option<Drag>,
@@ -230,6 +230,8 @@ struct Settings {
     exe_icons: std::collections::HashMap<String, Option<std::sync::Arc<gpui::Image>>>,
     /// Whether the game picker is open, under the game's card.
     game_open: bool,
+    /// Where the menu of the Bar's styles is open on the preview's stage (from a right click on the Bar).
+    style_menu: Option<(f32, f32)>,
     /// Executables of the processes running now, refreshed while the game picker is open.
     running_exes: Vec<String>,
     game_anim: usize,
@@ -397,7 +399,7 @@ impl Settings {
             behind: Behind::default(),
             path: Config::path(),
             selected: Part::Panel,
-            switch_moved: [false; 5],
+            switch_moved: [false; 4],
             // KASUMI_OPEN=themes or games opens that picker at launch (development builds only).
             page: if cfg!(debug_assertions) && std::env::var("KASUMI_OPEN").is_ok_and(|v| v == "themes") { Page::Themes } else { Page::Widgets },
             drag: None,
@@ -418,6 +420,7 @@ impl Settings {
             game_closing: false,
             live: crate::status::Live::load(),
             exe_icons: Default::default(),
+            style_menu: None,
             game_open: cfg!(debug_assertions) && std::env::var("KASUMI_OPEN").is_ok_and(|v| v == "games"),
             running_exes: Vec::new(),
             game_anim: 0,

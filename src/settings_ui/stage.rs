@@ -342,9 +342,23 @@ impl Settings {
                     .opacity(0.3 + 0.7 * self.part_fades[part as usize].step(cfg.enabled && part.shown(&cfg), std::time::Instant::now()))
                     .child(preview)
                     .child(frame)
+                    // The Bar's styles, on a right click.
+                    .when(part == Part::Panel && cfg.style == PanelStyle::Bar, |d| {
+                        d.on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(|this: &mut Settings, ev: &MouseDownEvent, _, cx| {
+                                this.close_games(cx);
+                                let (x, y) = this.stage_at;
+                                this.style_menu = Some((ev.position.x.as_f32() - x, ev.position.y.as_f32() - y));
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        )
+                    })
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this: &mut Settings, ev: &MouseDownEvent, _, cx| {
+                            this.style_menu = None;
                             this.close_games(cx);
                             this.selected = part;
                             this.set_page(Page::Widgets);
@@ -357,6 +371,51 @@ impl Settings {
             );
         }
 
+        // Opens at the pointer, upwards where there is no room below it.
+        let menu = self.style_menu.filter(|_| cfg.style == PanelStyle::Bar).map(|(x, y)| {
+            let (w, row, pad) = (112.0, 28.0, 4.0);
+            let h = 2.0 * row + 2.0 * pad;
+            let left = x.min(sl + sw - w).max(sl);
+            let top = if y + h > st + sh { y - h } else { y }.max(st);
+            let item = |name: &'static str, tags: bool| {
+                h_flex()
+                    .id(name)
+                    .h(px(row))
+                    .px(px(8.0))
+                    .justify_between()
+                    .items_center()
+                    .rounded(px(6.0))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(th().surface)))
+                    .child(name)
+                    .when(cfg.bar_tags == tags, |d| d.child(div().size(px(6.0)).rounded_full().bg(rgb(th().accent))))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this: &mut Settings, _: &MouseDownEvent, _, cx| {
+                            this.cfg.bar_tags = tags;
+                            this.style_menu = None;
+                            this.save();
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    )
+            };
+            div()
+                .absolute()
+                .left(px(left))
+                .top(px(top))
+                .w(px(w))
+                .p(px(pad))
+                .rounded(px(8.0))
+                .bg(rgb(th().line_soft))
+                .shadow_lg()
+                .text_size(px(12.5))
+                .text_color(rgb(th().text))
+                .occlude()
+                .child(item("Tags", true))
+                .child(item("Chips", false))
+        });
+
         // The game screen: dark, with the game or the wallpaper faded on it.
         let backdrop = div().absolute().left(px(sl)).top(px(st)).w(px(sw)).h(px(sh)).rounded(px(10.0)).bg(rgb(th().bg_deep)).children(self.behind());
         div()
@@ -364,7 +423,16 @@ impl Settings {
             .overflow_hidden()
             .child(backdrop)
             .children(parts)
-            .on_mouse_down(MouseButton::Left, cx.listener(|this: &mut Settings, _: &MouseDownEvent, _, cx| this.close_games(cx)))
+            .children(menu)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this: &mut Settings, _: &MouseDownEvent, _, cx| {
+                    if this.style_menu.take().is_some() {
+                        cx.notify();
+                    }
+                    this.close_games(cx)
+                }),
+            )
             .on_mouse_move(cx.listener(|this: &mut Settings, ev: &MouseMoveEvent, _, cx| {
                 if this.drag.is_some() {
                     this.drag_to(this.on_screen(ev.position));

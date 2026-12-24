@@ -504,7 +504,7 @@ mod tests {
         };
         let widths = |progress| -> f32 {
             let s = shown(progress);
-            (0..s.len()).map(|i| ease(s[i].progress) * gap_before(&s, i, &Config::default())).sum()
+            (0..s.len()).map(|i| ease(s[i].progress) * gap_before(&s, i, &Config { bar_tags: false, ..Config::default() })).sum()
         };
         assert_eq!(widths(1.0), 28.0);
         let mut last = widths(0.0);
