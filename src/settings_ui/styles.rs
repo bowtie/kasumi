@@ -16,6 +16,11 @@ impl Settings {
         self.shape_since.map_or(1.0, |t| (t.elapsed().as_secs_f32() * 1000.0 / TURN_MS as f32).min(1.0))
     }
 
+    /// The same for a change of the Bar's style.
+    pub(super) fn look_clock(&self) -> f32 {
+        self.look_since.map_or(1.0, |t| (t.elapsed().as_secs_f32() * 1000.0 / TURN_MS as f32).min(1.0))
+    }
+
     /// The same, eased.
     pub(super) fn shape_turn(&self) -> f32 {
         smooth(self.shape_clock())
@@ -23,7 +28,7 @@ impl Settings {
 
     /// Whether the change needs another draw: one past its end, so it settles.
     pub(super) fn shape_turning(&self) -> bool {
-        self.shape_since.is_some_and(|t| t.elapsed() < Duration::from_millis(TURN_MS + 40))
+        [self.shape_since, self.look_since].into_iter().flatten().any(|t| t.elapsed() < Duration::from_millis(TURN_MS + 40))
     }
 
     /// The two shapes, at the top of the stats panel's options. Each fades its own colour in and out.

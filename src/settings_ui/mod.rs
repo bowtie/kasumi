@@ -230,8 +230,13 @@ struct Settings {
     exe_icons: std::collections::HashMap<String, Option<std::sync::Arc<gpui::Image>>>,
     /// Whether the game picker is open, under the game's card.
     game_open: bool,
-    /// Where the menu of the Bar's styles is open on the preview's stage (from a right click on the Bar).
-    style_menu: Option<(f32, f32)>,
+    /// The menu of the Bar's styles (from a right click on the Bar): where it is on the preview's stage, whether it is
+    /// open, and how far it shows.
+    style_menu: (f32, f32),
+    style_open: bool,
+    style_fade: crate::shown::Fade,
+    /// When the Bar last changed its style, for the old one to fade into the new.
+    look_since: Option<std::time::Instant>,
     /// Executables of the processes running now, refreshed while the game picker is open.
     running_exes: Vec<String>,
     game_anim: usize,
@@ -420,7 +425,10 @@ impl Settings {
             game_closing: false,
             live: crate::status::Live::load(),
             exe_icons: Default::default(),
-            style_menu: None,
+            style_menu: (0.0, 0.0),
+            style_open: false,
+            style_fade: crate::shown::Fade::hidden(),
+            look_since: None,
             game_open: cfg!(debug_assertions) && std::env::var("KASUMI_OPEN").is_ok_and(|v| v == "games"),
             running_exes: Vec::new(),
             game_anim: 0,

@@ -253,9 +253,15 @@ impl Settings {
         };
         // While the stats panel changes shape: where its background is on its way from the old one, with the old figures
         // fading out and the new ones in.
-        let clock = self.shape_clock();
+        // A change of the Bar's style goes the same way as one of its shape.
+        let (shape, look) = (self.shape_clock(), self.look_clock());
+        let clock = shape.min(look);
         let mut turning = (clock < 1.0 && self.drag.is_none()).then(|| {
-            let old = Config { style: if cfg.style == PanelStyle::Card { PanelStyle::Bar } else { PanelStyle::Card }, ..cfg.clone() };
+            let old = if shape < 1.0 {
+                Config { style: if cfg.style == PanelStyle::Card { PanelStyle::Bar } else { PanelStyle::Card }, ..cfg.clone() }
+            } else {
+                Config { bar_tags: !cfg.bar_tags, ..cfg.clone() }
+            };
             let on_stage = |c: &Config| {
                 let ((x, y), (w, h)) = (screen.origin(Part::Panel, c), c.panel_size());
                 [screen.left + x * k, screen.top + y * k, w * k, h * k]
@@ -349,7 +355,8 @@ impl Settings {
                             cx.listener(|this: &mut Settings, ev: &MouseDownEvent, _, cx| {
                                 this.close_games(cx);
                                 let (x, y) = this.stage_at;
-                                this.style_menu = Some((ev.position.x.as_f32() - x, ev.position.y.as_f32() - y));
+                                this.style_menu = (ev.position.x.as_f32() - x, ev.position.y.as_f32() - y);
+                                this.style_open = true;
                                 cx.stop_propagation();
                                 cx.notify();
                             }),
@@ -358,7 +365,7 @@ impl Settings {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this: &mut Settings, ev: &MouseDownEvent, _, cx| {
-                            this.style_menu = None;
+                            this.style_open = false;
                             this.close_games(cx);
                             this.selected = part;
                             this.set_page(Page::Widgets);
@@ -372,7 +379,10 @@ impl Settings {
         }
 
         // Opens at the pointer, upwards where there is no room below it.
-        let menu = self.style_menu.filter(|_| cfg.style == PanelStyle::Bar).map(|(x, y)| {
+        let open = self.style_open && cfg.style == PanelStyle::Bar;
+        let level = self.style_fade.step(open, std::time::Instant::now());
+        let menu = (level > 0.0).then(|| {
+            let (x, y) = self.style_menu;
             let (w, row, pad) = (112.0, 28.0, 4.0);
             let h = 2.0 * row + 2.0 * pad;
             let left = x.min(sl + sw - w).max(sl);
@@ -389,21 +399,29 @@ impl Settings {
                     .hover(|s| s.bg(rgb(th().surface)))
                     .child(name)
                     .when(cfg.bar_tags == tags, |d| d.child(div().size(px(6.0)).rounded_full().bg(rgb(th().accent))))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this: &mut Settings, _: &MouseDownEvent, _, cx| {
-                            this.cfg.bar_tags = tags;
-                            this.style_menu = None;
-                            this.save();
-                            cx.stop_propagation();
-                            cx.notify();
-                        }),
-                    )
+                    // Only while open: on its way out it is no longer there to click.
+                    .when(open, |d| {
+                        d.on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this: &mut Settings, _: &MouseDownEvent, _, cx| {
+                                if this.cfg.bar_tags != tags {
+                                    this.look_since = Some(std::time::Instant::now());
+                                    this.cfg.bar_tags = tags;
+                                    this.save();
+                                }
+                                this.style_open = false;
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        )
+                    })
             };
             div()
                 .absolute()
                 .left(px(left))
-                .top(px(top))
+                // Comes down into place as it shows.
+                .top(px(top - 6.0 * (1.0 - level)))
+                .opacity(level)
                 .w(px(w))
                 .p(px(pad))
                 .rounded(px(8.0))
@@ -411,7 +429,7 @@ impl Settings {
                 .shadow_lg()
                 .text_size(px(12.5))
                 .text_color(rgb(th().text))
-                .occlude()
+                .when(open, |d| d.occlude())
                 .child(item("Tags", true))
                 .child(item("Chips", false))
         });
@@ -427,7 +445,7 @@ impl Settings {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this: &mut Settings, _: &MouseDownEvent, _, cx| {
-                    if this.style_menu.take().is_some() {
+                    if std::mem::take(&mut this.style_open) {
                         cx.notify();
                     }
                     this.close_games(cx)
