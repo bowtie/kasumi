@@ -133,7 +133,7 @@ pub(super) fn section_toggles(settings: &Settings, cfg: &Config, cx: &mut Contex
                 BarGroup::Frame => {
                     let kind = value_box("frame-kind", if cfg.bar_frame_hitch { "Hitch" } else { "Live" }, th().frame(), |c| c.bar_frame_hitch = !c.bar_frame_hitch, flips, cx);
                     // This row gets narrower for the one beside it: the box closes too, and leaves the name its room.
-                    row.child(div().flex_none().overflow_hidden().w(px(62.0 * barred)).ml(px(-9.0 * (1.0 - barred))).opacity(barred * boxed).child(kind))
+                    row.child(div().flex_none().overflow_hidden().w(px(VALUE_W * barred)).ml(px(-9.0 * (1.0 - barred))).opacity(barred * boxed).child(kind))
                 }
                 BarGroup::Vram => row.child(value_box("vram-kind", if cfg.bar_vram_system { "System" } else { "Game" }, th().vram(), |c| c.bar_vram_system = !c.bar_vram_system, flips, cx).opacity(barred * boxed)),
                 BarGroup::Ram => row.child(value_box("ram-kind", if cfg.bar_ram_system { "System" } else { "Game" }, th().ram(), |c| c.bar_ram_system = !c.bar_ram_system, flips, cx).opacity(barred * boxed)),

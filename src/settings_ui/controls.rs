@@ -448,11 +448,14 @@ impl Flips {
     }
 }
 
+/// How wide that box is: its longest word and the arrows beside it.
+pub(super) const VALUE_W: f32 = 68.0;
+
 /// What a figure counts, in a small box on its row: a click takes the next one, which rolls in from below as the last one
 /// leaves. `id` names it.
 pub(super) fn value_box(id: &'static str, value: &'static str, hex: u32, flip: fn(&mut Config), flips: &Flips, cx: &mut Context<Settings>) -> gpui::Stateful<Div> {
     const H: f32 = 22.0;
-    let line = |text: &'static str, down: f32, seen: f32| div().absolute().left_0().right(px(12.0)).top(px(down * H * 0.7)).h(px(H)).flex().items_center().justify_center().opacity(seen).child(text);
+    let line = |text: &'static str, down: f32, seen: f32| div().absolute().left_0().right(px(13.0)).top(px(down * H * 0.7)).h(px(H)).flex().items_center().justify_center().opacity(seen).child(text);
     let turning = flips.of(id);
     let t = turning.map_or(1.0, |(_, t)| t);
     div()
@@ -461,7 +464,7 @@ pub(super) fn value_box(id: &'static str, value: &'static str, hex: u32, flip: f
         .flex_none()
         .relative()
         .overflow_hidden()
-        .w(px(62.0))
+        .w(px(VALUE_W))
         .h(px(H))
         .rounded(px(5.0))
         .bg(rgb(hex).opacity(0.18))
