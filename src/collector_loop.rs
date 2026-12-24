@@ -322,7 +322,7 @@ pub fn run(stop: &AtomicBool, on_line: &mut dyn FnMut(&str, Frames) -> bool) -> 
         let fg_is_game = if fg != game.map_or(0, |(pid, _)| pid) && allowed(fg) {
             let stale = probed.as_ref().is_none_or(|(p, t, _)| *p != fg || t.elapsed() >= SCAN_INTERVAL);
             if stale {
-                let result = is_game(fg, collector.stats(fg, false).as_ref());
+                let result = is_game(fg, collector.stats(fg, false).as_ref(), !pinned.is_empty());
                 probed = Some((fg, Instant::now(), result));
                 result
             } else {
@@ -340,7 +340,7 @@ pub fn run(stop: &AtomicBool, on_line: &mut dyn FnMut(&str, Frames) -> bool) -> 
         if game.is_none() && scanned_at.is_none_or(|t| t.elapsed() >= SCAN_INTERVAL) {
             scanned_at = Some(Instant::now());
             for pid in crate::process::visible_window_pids() {
-                if pid != fg && allowed(pid) && crate::process::window_in_front(pid) && is_unfocused_game(pid, collector.stats(pid, false).as_ref()) {
+                if pid != fg && allowed(pid) && crate::process::window_in_front(pid) && is_game(pid, collector.stats(pid, false).as_ref(), !pinned.is_empty()) {
                     game = Some((pid, Instant::now()));
                     detail_at = None;
                     break;
@@ -448,12 +448,14 @@ const HALT_TIMEOUT: Duration = Duration::from_secs(60);
 /// How often to look for a game that is on screen but not focused, while none is shown.
 const SCAN_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Processes that render with the GPU but are not games.
+/// Processes that render with the GPU but are not games. Browsers and apps built on them are also told by their windows
+/// (see `process::covers_monitor`).
 const NOT_GAMES: &[&str] = &[
     "chrome", "msedge", "firefox", "opera", "brave", "vivaldi", "explorer", "dwm", "snippingtool",
     "screenclippinghost", "shellexperiencehost", "startmenuexperiencehost", "searchhost", "textinputhost",
     "applicationframehost", "windowsterminal", "code", "discord", "steamwebhelper", "obs64", "overlay", "kasumi",
-    "collector", "frametest",
+    "collector", "frametest", "vlc", "mpv", "mpc-hc64", "mpc-be64", "potplayermini64", "wmplayer", "microsoft.media.player",
+    "kodi", "powerpnt", "wallpaper32", "wallpaper64", "nvidia overlay", "nvidia share", "gamebar", "radeonsoftware",
 ];
 
 /// Kasumi goes by what its file says it is: people run it as "Kasumi (1).exe" or "Kasumi 0.2.exe" too.
@@ -462,11 +464,15 @@ fn never_a_game(pid: u32) -> bool {
     NOT_GAMES.contains(&strip_exe(&name)) || crate::process::process_path(pid).is_some_and(|p| crate::status::is_kasumi(&p))
 }
 
-/// Whether a process looks like a game: it sends Reflex markers, or it presents at least 30 fps
-/// through a direct flip mode (desktop apps are almost always composed by DWM), and it is not a
-/// known non-game.
-fn is_game(pid: u32, stats: Option<&Stats>) -> bool {
+/// Whether a process looks like a game: it sends Reflex markers, or it presents at least 30 fps, either through a
+/// direct flip mode (desktop apps are almost always composed by DWM) or in a window of its own that covers its monitor
+/// (DWM composes older games, and any without focus), and it is not a known non-game. The game the user `pinned` is one as
+/// soon as it presents anything.
+fn is_game(pid: u32, stats: Option<&Stats>, pinned: bool) -> bool {
     let Some(st) = stats else { return false };
+    if pinned {
+        return st.presented_fps > 0;
+    }
     if never_a_game(pid) {
         return false;
     }
@@ -474,19 +480,7 @@ fn is_game(pid: u32, stats: Option<&Stats>) -> bool {
         .modes
         .first()
         .is_some_and(|(m, _)| matches!(m.as_str(), "independent flip" | "MPO flip" | "fullscreen flip"));
-    st.real_fps.is_some() || (direct_flip && st.presented_fps >= 30)
-}
-
-/// `is_game` for a window without focus. Windows composes an unfocused game through DWM, so no direct
-/// flip mode shows; a window covering its monitor at 30 fps or more counts instead.
-fn is_unfocused_game(pid: u32, stats: Option<&Stats>) -> bool {
-    if is_game(pid, stats) {
-        return true;
-    }
-    if !stats.is_some_and(|s| s.presented_fps >= 30) {
-        return false;
-    }
-    !never_a_game(pid) && crate::process::covers_monitor(pid)
+    st.real_fps.is_some() || (st.presented_fps >= 30 && (direct_flip || crate::process::covers_monitor(pid)))
 }
 
 fn waiting() -> String {

@@ -18,6 +18,9 @@
 - **A steady limit highlight.** The lit CPU or GPU no longer shimmers, and neither does the Card's *Spike* chip.
 - **A steadier frame graph.** One long frame no longer presses the rest of the line to the bottom.
 
+### Fixed
+- Older games in a borderless window are found now, and a pinned game is followed in any window.
+
 ## 0.3.1
 
 ### New

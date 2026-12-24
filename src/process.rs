@@ -195,11 +195,26 @@ fn area_of(hwnd: HWND) -> Option<(i32, i32, i32, i32)> {
     }
 }
 
-/// Whether the process's main window covers its whole monitor (fullscreen or borderless).
+/// Whether the process's main window covers its whole monitor as a game's does (fullscreen or borderless). Not one with a
+/// title bar (maximized while the taskbar hides itself), one that lies over others (an overlay or a tool), or a browser's,
+/// which is also what many desktop apps are made of.
 pub fn covers_monitor(pid: u32) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetWindowLongPtrW, WS_CAPTION, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+    };
     use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
     let Some((hwnd, r)) = main_window(pid) else { return false };
     unsafe {
+        let (style, ex) = (GetWindowLongPtrW(hwnd, GWL_STYLE) as u32, GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32);
+        if style & WS_CAPTION.0 == WS_CAPTION.0 || ex & (WS_EX_LAYERED | WS_EX_TOOLWINDOW).0 != 0 {
+            return false;
+        }
+        let mut class = [0u16; 64];
+        let n = GetClassNameW(hwnd, &mut class).max(0) as usize;
+        let class = String::from_utf16_lossy(&class[..n.min(class.len())]);
+        if class.starts_with("Chrome_WidgetWin") || class.starts_with("Mozilla") {
+            return false;
+        }
         let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
         let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
         if !GetMonitorInfoW(monitor, &mut info).as_bool() {
