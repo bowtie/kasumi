@@ -136,10 +136,14 @@ impl Parts<'_> {
         let name = p.width(&piece.text, &fonts.tag)? + 2.0 * TAG_PAD;
         let head = if matches!(piece.kind, BarKind::Badge) { width } else { name };
         let strength = if let BarKind::Split { strength, .. } = piece.kind { strength } else { 0.0 };
+        let tag = |right: f32| p.snapped(rect(x, cy - TAG.0 / 2.0, right, cy + TAG.0 / 2.0));
+        // Lit all the way, it is one shape: the tag over a fill of its own colour would double their edges.
         if strength > 0.0 {
-            p.rounded(rect(x, cy - TAG.0 / 2.0, x + width + LIT_END, cy + TAG.0 / 2.0), TAG.1, color, strength)?;
+            p.rounded(tag(x + width + LIT_END), TAG.1, color, strength)?;
         }
-        p.rounded(rect(x, cy - TAG.0 / 2.0, x + head, cy + TAG.0 / 2.0), TAG.1, color, 1.0)?;
+        if strength < 1.0 {
+            p.rounded(tag(x + head), TAG.1, color, 1.0)?;
+        }
         self.line(&piece.text, &fonts.tag, x + TAG_PAD, cy, on_chip())?;
         if let BarKind::Split { tail, tail_color, .. } = &piece.kind {
             // Also over a warning's red: that can't be read on the fill, which says enough.

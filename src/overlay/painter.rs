@@ -69,6 +69,17 @@ impl<'a> Painter<'a> {
         self.gfx.dc.DrawTextLayout(pt(x, base - text.base), &text.layout, &self.brush(hex, 1.0)?, D2D1_DRAW_TEXT_OPTIONS_NONE);
         Ok(x + text.width)
     }
+    /// `r` with its edges on whole pixels of the screen, at any scale: an edge part way into a pixel shimmers as the
+    /// shape changes.
+    pub unsafe fn snapped(&self, r: D2D_RECT_F) -> D2D_RECT_F {
+        let dc = &self.gfx.dc;
+        let (mut dpi, mut dpi_y, mut at) = (96.0, 96.0, windows_numerics::Matrix3x2::identity());
+        dc.GetDpi(&mut dpi, &mut dpi_y);
+        dc.GetTransform(&mut at);
+        let k = dpi / 96.0;
+        let on = |v: f32, by: f32| ((v + by) * k).round() / k - by;
+        rect(on(r.left, at.M31), on(r.top, at.M32), on(r.right, at.M31), on(r.bottom, at.M32))
+    }
     /// A thin line just inside the edge of a rounded rectangle.
     pub unsafe fn edge(&self, r: D2D_RECT_F, radius: f32, hex: u32, a: f32) -> Result<()> {
         let inside = rect(r.left + 0.5, r.top + 0.5, r.right - 0.5, r.bottom - 0.5);
