@@ -18,12 +18,12 @@ fn stat_chip(cfg: &Config, group: BarGroup, limit: f32) -> Div {
         .min_w(px(0.0))
         .justify_center()
         .items_baseline()
-        .child(text(value, NUM_PX, FontWeight::SEMIBOLD, if cfg.bar_tags && lit > 0.5 { 0xffffff } else { bright() }))
-        .when(!unit_text.is_empty(), |d| d.child(text(unit_text, TINY_PX, FontWeight::MEDIUM, if cfg.bar_tags && lit > 0.5 { 0xffffff } else { unit() }).ml(sp(UNIT_GAP))));
+        .child(text(value, NUM_PX, FontWeight::SEMIBOLD, if cfg.bar_tags && lit > 0.5 { on_chip() } else { bright() }))
+        .when(!unit_text.is_empty(), |d| d.child(text(unit_text, TINY_PX, FontWeight::MEDIUM, if cfg.bar_tags && lit > 0.5 { on_chip() } else { unit() }).ml(sp(UNIT_GAP))));
     if cfg.bar_tags {
         let api = matches!(group, BarGroup::Api);
         let tag = h_flex().h(sp(TAG.0)).flex_none().items_center().justify_center().px(sp(TAG_PAD)).rounded(sp(TAG.1)).bg(rgb(color)).child(text(name, TAG_PX, FontWeight::SEMIBOLD, on_chip()));
-        let fill = div().absolute().left_0().right(sp(-LIT_END)).top(sp((CHIP.0 - TAG.0) / 2.0)).h(sp(TAG.0)).rounded(sp(TAG.1)).bg(rgb(deep(color)).opacity(lit));
+        let fill = div().absolute().left_0().right(sp(-LIT_END)).top(sp((CHIP.0 - TAG.0) / 2.0)).h(sp(TAG.0)).rounded(sp(TAG.1)).bg(rgb(color).opacity(lit));
         return h_flex()
             .relative()
             .w_full()

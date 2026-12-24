@@ -27,14 +27,6 @@ pub const TAG_SPACE: f32 = 5.0;
 /// How far past its number the fill behind a limiting chip reaches, into the space after it: nothing moves.
 pub const LIT_END: f32 = 5.0;
 
-/// The fill behind a limiting chip's number: a deep, rich shade of its colour, which white stands out on.
-pub fn deep(color: u32) -> u32 {
-    let channel = |shift: u32| {
-        let c = ((color >> shift) & 0xff) as f32 / 255.0;
-        ((c * c * 0.66 * 255.0).round() as u32) << shift
-    };
-    channel(16) | channel(8) | channel(0)
-}
 /// The line between two families of groups: its height and how strong the text colour is in it.
 pub const DIVIDER: (f32, f32) = (16.0, 0.24);
 /// The space between a number and its unit.
