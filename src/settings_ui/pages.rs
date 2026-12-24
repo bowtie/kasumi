@@ -52,7 +52,7 @@ pub(super) fn group_color(g: BarGroup) -> u32 {
 }
 
 /// The figures only the Card has, each with the one it shares a line with, so that both lists are as long.
-const BESIDE: [(BarGroup, BarGroup); 3] = [(BarGroup::Api, BarGroup::Mode), (BarGroup::Frame, BarGroup::Graph), (BarGroup::Lows, BarGroup::Spike)];
+const BESIDE: [(BarGroup, BarGroup); 3] = [(BarGroup::Api, BarGroup::Mode), (BarGroup::Frame, BarGroup::Spike), (BarGroup::Lows, BarGroup::Graph)];
 
 /// The figures that have a line of their own in the list, in its order.
 fn lines(c: &Config) -> Vec<BarGroup> {

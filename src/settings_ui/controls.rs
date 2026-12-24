@@ -384,7 +384,7 @@ pub(super) fn tick_row(id: impl Into<gpui::ElementId>, name: &'static str, hex: 
         .pr(px(6.0))
         .gap(px(9.0))
         .items_center()
-        .rounded(px(16.0))
+        .rounded(px(6.0))
         .cursor_pointer()
         .bg(mix(rgb(th().bg_deep).opacity(0.6), rgb(hex).opacity(0.12), level))
         // Changes along with the tick, as the pointer is on the row it clicks.
@@ -394,7 +394,7 @@ pub(super) fn tick_row(id: impl Into<gpui::ElementId>, name: &'static str, hex: 
             div()
                 .flex_none()
                 .size(px(14.0))
-                .rounded_full()
+                .rounded(px(4.0))
                 .relative()
                 .border_1()
                 .border_color(mix(rgb(th().faint), rgb(hex), level))
@@ -402,7 +402,7 @@ pub(super) fn tick_row(id: impl Into<gpui::ElementId>, name: &'static str, hex: 
                 .when(level > 0.0, |d| {
                     let (fill, drawn) = (14.0 * (0.4 + 0.6 * (level / 0.7).min(1.0)), ((level - 0.35) / 0.65).max(0.0));
                     let inset = (14.0 - fill) / 2.0 - 1.0;
-                    d.child(div().absolute().left(px(inset)).top(px(inset)).size(px(fill)).rounded_full().bg(rgb(hex).opacity((level / 0.5).min(1.0))))
+                    d.child(div().absolute().left(px(inset)).top(px(inset)).size(px(fill)).rounded(px(4.0)).bg(rgb(hex).opacity((level / 0.5).min(1.0))))
                         .child(div().absolute().left(px(1.0)).top(px(1.0)).h(px(10.0)).w(px(10.0 * drawn)).overflow_hidden().child(icon("check", 10.0, th().bg_deep)))
                 }),
         )
