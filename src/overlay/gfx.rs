@@ -124,19 +124,21 @@ pub struct Shared {
     /// Head, big, val, text, bar, mid, note.
     formats: [IDWriteTextFormat; 6],
     bar: BarFonts,
-    menu: std::cell::OnceCell<IDWriteTextFormat>,
+    menu: std::cell::OnceCell<[IDWriteTextFormat; 2]>,
 }
 
 impl Shared {
-    /// The tray menu's text, in the settings window's font: made for the first menu and kept.
-    pub unsafe fn menu_font(&self) -> Result<IDWriteTextFormat> {
+    /// The tray menu's text and its heavier one for the first row, in the settings window's font: made for the first menu
+    /// and kept.
+    pub unsafe fn menu_fonts(&self) -> Result<[IDWriteTextFormat; 2]> {
         if let Some(font) = self.menu.get() {
             return Ok(font.clone());
         }
         let inter = kasumi::fonts::collection(&self.dw, &[kasumi::fonts::INTER]);
         let family = windows::core::HSTRING::from(kasumi::fonts::INTER_FAMILY);
-        let font = text_format(&self.dw, &family, inter.as_ref(), 12.5, DWRITE_FONT_WEIGHT_MEDIUM)?;
-        Ok(self.menu.get_or_init(|| font).clone())
+        let format = |weight| text_format(&self.dw, &family, inter.as_ref(), 12.5, weight);
+        let fonts = [format(DWRITE_FONT_WEIGHT_MEDIUM)?, format(DWRITE_FONT_WEIGHT_SEMI_BOLD)?];
+        Ok(self.menu.get_or_init(|| fonts).clone())
     }
 }
 

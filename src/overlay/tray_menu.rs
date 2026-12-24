@@ -30,9 +30,9 @@ const RADIUS: f32 = 8.0;
 /// The space in a row's ends, and where a row's name starts after its icon or tick.
 const ENDS: f32 = 9.0;
 const NAME_X: f32 = ENDS + ICON + 9.0;
-const ICON: f32 = 15.0;
+const ICON: f32 = 16.0;
 /// A tick's box and the tick in it.
-const TICK: (f32, f32) = (14.0, 10.0);
+const TICK: (f32, f32) = (16.0, 12.0);
 /// A switch: its track, its knob and the space around that.
 const SWITCH: (f32, f32) = (26.0, 16.0);
 const KNOB: f32 = 10.0;
@@ -157,7 +157,8 @@ unsafe extern "system" fn menu_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
 pub struct TrayMenu {
     hwnd: HWND,
     gfx: Gfx,
-    font: IDWriteTextFormat,
+    /// The text, and the heavier one of the first row.
+    fonts: [IDWriteTextFormat; 2],
     scale: f32,
     size: (f32, f32),
     rows: Vec<Row>,
@@ -207,7 +208,7 @@ impl TrayMenu {
                 return Err(e);
             }
         };
-        let mut menu = TrayMenu { hwnd, gfx, font: shared.menu_font()?, scale, size, rows, on: None, pointer: (at.x, at.y), opened: Instant::now(), drawn: None };
+        let mut menu = TrayMenu { hwnd, gfx, fonts: shared.menu_fonts()?, scale, size, rows, on: None, pointer: (at.x, at.y), opened: Instant::now(), drawn: None };
         // Clicks elsewhere from before it opened are not its own.
         GetAsyncKeyState(VK_LBUTTON.0 as i32);
         GetAsyncKeyState(VK_RBUTTON.0 as i32);
@@ -303,12 +304,12 @@ impl TrayMenu {
             return Ok(());
         }
         let seen = (now.duration_since(self.opened).as_secs_f32() / FADE.as_secs_f32()).min(1.0);
-        paint(&self.gfx, &self.font, &self.rows, self.size, 1.0 - (1.0 - seen).powi(3))?;
+        paint(&self.gfx, &self.fonts, &self.rows, self.size, 1.0 - (1.0 - seen).powi(3))?;
         self.gfx.swapchain.Present(0, DXGI_PRESENT(0)).ok()
     }
 }
 
-unsafe fn paint(gfx: &Gfx, font: &IDWriteTextFormat, rows: &[Row], (w, h): (f32, f32), seen: f32) -> Result<()> {
+unsafe fn paint(gfx: &Gfx, [font, bold]: &[IDWriteTextFormat; 2], rows: &[Row], (w, h): (f32, f32), seen: f32) -> Result<()> {
     let p = Painter::new(gfx, 1.0);
     gfx.dc.BeginDraw();
     gfx.dc.Clear(Some(&rgb(0, 0.0)));
@@ -325,7 +326,7 @@ unsafe fn paint(gfx: &Gfx, font: &IDWriteTextFormat, rows: &[Row], (w, h): (f32,
                     p.rounded(rect(PAD + ENDS, y, w - PAD - ENDS, y + 1.0), 0.0, th().line, 1.0)?;
                 }
                 if row.lit > 0.0 {
-                    p.rounded(r, RADIUS - 3.0, th().surface, row.lit)?;
+                    p.rounded(r, RADIUS - 3.0, mix_rgb(th().bg, row.color, 0.22), row.lit)?;
                 }
                 // The icon and the name together in the middle.
                 let x = ((r.left + r.right - ICON - 7.0 - p.width(row.name, font)?) / 2.0).round();
@@ -333,17 +334,22 @@ unsafe fn paint(gfx: &Gfx, font: &IDWriteTextFormat, rows: &[Row], (w, h): (f32,
                 p.crisp(row.name, font, x + ICON + 7.0, p.baseline(font, cy)?, th().text)?;
                 continue;
             }
-            // Dark while off, in its colour while on, each a little brighter under the pointer.
+            // Dark while off, in its colour while on, each a little brighter under the pointer. The overlay itself is red
+            // while off, as its switch in the settings window is.
             let on = row.turned * row.turned * (3.0 - 2.0 * row.turned);
-            let (off_bg, on_bg) = (mix_rgb(th().bg_deep, th().surface, row.lit), mix_rgb(th().bg, row.color, 0.14 + 0.08 * row.lit));
+            let main = row.command == Command::Switch(HotkeyAction::Toggle);
+            let tint = 0.14 + 0.08 * row.lit;
+            let off_bg = if main { mix_rgb(th().bg, th().red, tint) } else { mix_rgb(th().bg_deep, th().surface, row.lit) };
+            let on_bg = mix_rgb(th().bg, row.color, tint);
             p.rounded(r, RADIUS - 3.0, mix_rgb(off_bg, on_bg, on), 1.0)?;
             let x = r.left + ENDS;
             if let Some(svg) = row.icon {
-                icon(&p, svg, mix_rgb(th().muted, row.color, on), ICON, x, cy - ICON / 2.0)?;
+                let off = if main { th().red } else { th().muted };
+                icon(&p, svg, mix_rgb(off, row.color, on), ICON, x, cy - ICON / 2.0)?;
                 let (track, top) = (r.right - ENDS - SWITCH.0, cy - SWITCH.1 / 2.0);
-                p.rounded(rect(track, top, track + SWITCH.0, top + SWITCH.1), SWITCH.1 / 2.0, mix_rgb(th().divider, row.color, on), 1.0)?;
+                p.rounded(rect(track, top, track + SWITCH.0, top + SWITCH.1), SWITCH.1 / 2.0, mix_rgb(if main { mix_rgb(th().bg, th().red, 0.3) } else { th().divider }, row.color, on), 1.0)?;
                 let x = track + INSET + on * (SWITCH.0 - KNOB - 2.0 * INSET);
-                p.rounded(rect(x, top + INSET, x + KNOB, top + INSET + KNOB), KNOB / 2.0, mix_rgb(th().muted, th().bg_deep, on), 1.0)?;
+                p.rounded(rect(x, top + INSET, x + KNOB, top + INSET + KNOB), KNOB / 2.0, mix_rgb(off, th().bg_deep, on), 1.0)?;
             } else {
                 let tick = rect(x, cy - TICK.0 / 2.0, x + TICK.0, cy + TICK.0 / 2.0);
                 p.edge(tick, 4.0, th().faint, 1.0 - on)?;
@@ -353,7 +359,8 @@ unsafe fn paint(gfx: &Gfx, font: &IDWriteTextFormat, rows: &[Row], (w, h): (f32,
                     p.moved(1.0, (0.0, 0.0), on, || icon(&p, include_str!("../../assets/icons/check.svg"), th().bg_deep, TICK.1, tick.left + inset, tick.top + inset))?;
                 }
             }
-            p.crisp(row.name, font, r.left + NAME_X, p.baseline(font, cy)?, mix_rgb(th().muted, th().text, on))?;
+            let (font, name) = if main { (bold, th().text) } else { (font, mix_rgb(th().muted, th().text, on)) };
+            p.crisp(row.name, font, r.left + NAME_X, p.baseline(font, cy)?, name)?;
         }
         Ok(())
     })?;
