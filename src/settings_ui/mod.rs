@@ -503,9 +503,15 @@ impl Settings {
         cx.notify();
     }
 
-    /// Takes a key press: the theme page's keys, or while a hotkey is being recorded, Esc
+    /// Takes a key press: Esc closes an open menu; the theme page's keys; or while a hotkey is being recorded, Esc
     /// cancels, Backspace or Delete clears the key, a combination that can be a hotkey becomes it.
     fn record_key(&mut self, ev: &KeyDownEvent, window: &Window, cx: &mut Context<Self>) {
+        if self.style_open && ev.keystroke.key == "escape" {
+            self.style_open = false;
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if self.game_open && ev.keystroke.key == "escape" {
             self.close_games(cx);
             cx.stop_propagation();
@@ -664,6 +670,9 @@ pub fn run(hidden: bool) {
                         false
                     });
                     crate::collector::startup_log("settings", "window opening");
+                    // It hears the keys from the start, also when the first click is in the preview, whose keys come here.
+                    let focus = view.read(cx).focus.clone();
+                    window.focus(&focus, cx);
                     let tab = view.downgrade();
                     cx.spawn(async move |cx| {
                         while cx.background_executor().spawn(async { wait_for_tab() }).await {

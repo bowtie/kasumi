@@ -60,6 +60,7 @@ impl Settings {
                     if this.cfg.style != style {
                         this.shape_since = Some(std::time::Instant::now());
                         this.cfg.style = style;
+                        this.style_open = false;
                     }
                     this.selected = Part::Panel;
                     this.save();

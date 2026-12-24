@@ -378,8 +378,10 @@ impl Settings {
             );
         }
 
+        // The Card has no styles: the menu goes, and does not come back with the Bar.
+        self.style_open &= cfg.style == PanelStyle::Bar;
+        let open = self.style_open;
         // Opens at the pointer, upwards where there is no room below it.
-        let open = self.style_open && cfg.style == PanelStyle::Bar;
         let level = self.style_fade.step(open, std::time::Instant::now());
         let menu = (level > 0.0).then(|| {
             let (x, y) = self.style_menu;
