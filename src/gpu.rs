@@ -1,8 +1,8 @@
 //! What Windows itself knows about the graphics card, whoever made it: the performance counters Task Manager
 //! reads (usage and memory) and the temperature some drivers hand to Windows. NVIDIA's own library
-//! (`hw::Nvml`) knows more, so with it only the game's share of the memory comes from here.
+//! (`hw::Nvml`) knows more, so for its cards only the game's share of the memory and which card that is on come from here.
 
-use crate::hw::{GpuReadout, GB};
+use crate::hw::{GpuReadout, PciPlace, GB};
 use std::collections::HashMap;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::LUID;
@@ -54,8 +54,6 @@ struct CardCounters {
     engines: Counter,
     own: Counter,
     shared: Counter,
-    game_shared: Counter,
-    cards: Vec<Card>,
 }
 
 /// A graphics card and the memory it can use, in GB.
@@ -65,11 +63,14 @@ struct Card {
     luid: LUID,
     own: f64,
     shared: f64,
+    place: Option<PciPlace>,
 }
 
 pub struct WindowsGpu {
     query: PDH_HQUERY,
     game_own: Counter,
+    game_shared: Option<Counter>,
+    cards: Vec<Card>,
     card: Option<CardCounters>,
 }
 
@@ -88,16 +89,27 @@ impl WindowsGpu {
                 PdhCloseQuery(query);
                 return None;
             };
-            let card = || {
-                Some(CardCounters {
-                    engines: Counter::add(query, w!("\\GPU Engine(*)\\Utilization Percentage"))?,
-                    own: Counter::add(query, w!("\\GPU Adapter Memory(*)\\Dedicated Usage"))?,
-                    shared: Counter::add(query, w!("\\GPU Adapter Memory(*)\\Shared Usage"))?,
-                    game_shared: Counter::add(query, w!("\\GPU Process Memory(*)\\Shared Usage"))?,
-                    cards: cards(),
-                })
-            };
-            Some(WindowsGpu { query, game_own, card: whole_card.then(card).flatten() })
+            let game_shared = Counter::add(query, w!("\\GPU Process Memory(*)\\Shared Usage"));
+            let mut gpu = WindowsGpu { query, game_own, game_shared, cards: cards(), card: None };
+            if whole_card {
+                gpu.read_whole_card();
+            }
+            Some(gpu)
+        }
+    }
+
+    /// From now on reads the card's usage, memory and temperature too.
+    pub fn read_whole_card(&mut self) {
+        let add = |path| Counter::add(self.query, path);
+        let counters = || {
+            Some(CardCounters {
+                engines: add(w!("\\GPU Engine(*)\\Utilization Percentage"))?,
+                own: add(w!("\\GPU Adapter Memory(*)\\Dedicated Usage"))?,
+                shared: add(w!("\\GPU Adapter Memory(*)\\Shared Usage"))?,
+            })
+        };
+        if self.card.is_none() {
+            self.card = counters();
         }
     }
 
@@ -116,23 +128,20 @@ impl WindowsGpu {
         };
         let game_own = of_game(self.game_own.values());
         r.vram_game_gb = (!game_own.is_empty()).then(|| game_own.iter().map(|g| g.1).sum::<f64>() / GB);
-        let Some(c) = &mut self.card else { return r };
-
-        let own = c.own.values();
-        let game_shared = of_game(c.game_shared.values());
-        let pick = |cards: &[Card]| {
-            let of_game = |k: &Card| on_card(&game_own, &k.name).unwrap_or(0.0) + on_card(&game_shared, &k.name).unwrap_or(0.0);
-            (0..cards.len()).max_by(|&a, &b| {
-                let (a, b) = (&cards[a], &cards[b]);
-                of_game(a).total_cmp(&of_game(b)).then(a.own.total_cmp(&b.own))
-            })
-        };
+        let game_shared = of_game(self.game_shared.as_ref().map(Counter::values).unwrap_or_default());
+        let own = self.card.as_ref().map(|c| c.own.values());
         // Cards get new names when their driver restarts.
-        let known = pick(&c.cards).is_some_and(|i| on_card(&own, &c.cards[i].name).is_some());
+        let known = match (&own, game_card(&self.cards, &game_own, &game_shared)) {
+            (Some(own), i) => i.or_else(|| largest(&self.cards)).is_some_and(|i| on_card(own, &self.cards[i].name).is_some()),
+            (None, i) => i.is_some() || game_own.is_empty(),
+        };
         if !known {
-            c.cards = cards();
+            self.cards = cards();
         }
-        let Some(card) = pick(&c.cards).map(|i| &c.cards[i]) else { return r };
+        let of_game = game_card(&self.cards, &game_own, &game_shared);
+        r.card = of_game.filter(|_| self.cards.len() > 1).and_then(|i| self.cards[i].place);
+        let (Some(c), Some(own)) = (&self.card, own) else { return r };
+        let Some(card) = of_game.or_else(|| largest(&self.cards)).map(|i| &self.cards[i]) else { return r };
 
         r.usage_pct = busiest_engine(&c.engines.values(), &card.name).map(|u| u.round() as u32);
         r.temp_c = temperature(card.luid);
@@ -154,6 +163,16 @@ impl Drop for WindowsGpu {
             PdhCloseQuery(self.query);
         }
     }
+}
+
+/// The card a program has the most memory on, of its own and shared; None if it has none on any.
+fn game_card(cards: &[Card], own: &[(String, f64)], shared: &[(String, f64)]) -> Option<usize> {
+    let used = |k: &Card| on_card(own, &k.name).unwrap_or(0.0) + on_card(shared, &k.name).unwrap_or(0.0);
+    (0..cards.len()).filter(|&i| used(&cards[i]) > 0.0).max_by(|&a, &b| used(&cards[a]).total_cmp(&used(&cards[b])))
+}
+
+fn largest(cards: &[Card]) -> Option<usize> {
+    (0..cards.len()).max_by(|&a, &b| cards[a].own.total_cmp(&cards[b].own))
 }
 
 /// The sum of the values that belong to a card, None without any.
@@ -185,6 +204,7 @@ fn cards() -> Vec<Card> {
             luid: d.AdapterLuid,
             own: d.DedicatedVideoMemory as f64 / GB,
             shared: d.SharedSystemMemory as f64 / GB,
+            place: place(d.AdapterLuid),
         })
         .collect()
 }
@@ -213,7 +233,18 @@ struct QueryAdapter {
     size: u32,
 }
 
+const KMTQAITYPE_ADAPTERADDRESS: i32 = 6;
 const KMTQAITYPE_ADAPTERPERFDATA: i32 = 62;
+
+/// D3DKMT_ADAPTERADDRESS
+#[repr(C)]
+#[derive(Default)]
+#[allow(dead_code)] // fields mirror the C layout; not all are read
+struct AdapterAddress {
+    bus: u32,
+    device: u32,
+    function: u32,
+}
 
 /// D3DKMT_ADAPTER_PERFDATA; the temperature is in tenths of a degree.
 #[repr(C)]
@@ -231,24 +262,29 @@ struct PerfData {
     power_state_override: u8,
 }
 
-/// The card's temperature in °C; None where its driver doesn't tell Windows.
-fn temperature(luid: LUID) -> Option<u32> {
+/// Asks the driver of a card for `T`, which `kind` stands for.
+fn ask<T: Default>(luid: LUID, kind: i32) -> Option<T> {
     unsafe {
         let mut open = OpenAdapter { luid, adapter: 0 };
         if D3DKMTOpenAdapterFromLuid(&mut open) < 0 {
             return None;
         }
-        let mut data = PerfData::default();
-        let mut query = QueryAdapter {
-            adapter: open.adapter,
-            kind: KMTQAITYPE_ADAPTERPERFDATA,
-            data: (&raw mut data).cast(),
-            size: std::mem::size_of::<PerfData>() as u32,
-        };
+        let mut data = T::default();
+        let mut query = QueryAdapter { adapter: open.adapter, kind, data: (&raw mut data).cast(), size: std::mem::size_of::<T>() as u32 };
         let status = D3DKMTQueryAdapterInfo(&mut query);
         D3DKMTCloseAdapter(&open.adapter);
-        (status >= 0 && data.temperature > 0).then_some((data.temperature + 5) / 10)
+        (status >= 0).then_some(data)
     }
+}
+
+/// The card's temperature in °C; None where its driver doesn't tell Windows.
+fn temperature(luid: LUID) -> Option<u32> {
+    let data: PerfData = ask(luid, KMTQAITYPE_ADAPTERPERFDATA)?;
+    (data.temperature > 0).then_some((data.temperature + 5) / 10)
+}
+
+fn place(luid: LUID) -> Option<PciPlace> {
+    ask::<AdapterAddress>(luid, KMTQAITYPE_ADAPTERADDRESS).map(|a| (a.bus, a.device))
 }
 
 #[cfg(test)]

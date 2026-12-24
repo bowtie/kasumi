@@ -259,7 +259,12 @@ pub fn run(stop: &AtomicBool, on_line: &mut dyn FnMut(&str, Frames) -> bool) -> 
                 // only asked when they have nothing.
                 let from_windows = worker.windows_gpu.as_mut().map(|w| w.read(game_pid));
                 let game_vram = from_windows.as_ref().and_then(|g| g.vram_game_gb);
-                let mut gpu = worker.nvml.as_ref().map(|n| n.read(if game_vram.is_some() { None } else { game_pid }));
+                let card = from_windows.as_ref().and_then(|g| g.card);
+                let mut gpu = worker.nvml.as_ref().and_then(|n| n.read(if game_vram.is_some() { None } else { game_pid }, card));
+                // The game runs on another maker's card.
+                if gpu.is_none() && worker.nvml.is_some() && let Some(w) = worker.windows_gpu.as_mut() {
+                    w.read_whole_card();
+                }
                 if let (Some(g), Some(v)) = (gpu.as_mut(), game_vram) {
                     g.vram_game_gb = Some(v);
                 }

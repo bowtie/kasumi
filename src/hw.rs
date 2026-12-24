@@ -31,7 +31,12 @@ pub struct GpuReadout {
     pub vram_game_gb: Option<f64>,
     /// What holds the GPU's clocks back, by NVML's bits (see `slowdown_name`).
     pub slowdown: u64,
+    /// The card the game runs on, where there are several and that is known.
+    pub card: Option<PciPlace>,
 }
+
+/// Where a card is on the PCI bus, by which Windows and NVML can tell that they mean the same one: bus and device.
+pub type PciPlace = (u32, u32);
 
 // NVML's reasons for lower clocks (nvmlClocksEventReason*).
 const SW_POWER_CAP: u64 = 0x4;
@@ -140,6 +145,20 @@ struct NvmlProcessInfo {
     compute_instance_id: u32,
 }
 
+/// nvmlPciInfo_t
+#[repr(C)]
+#[derive(Default)]
+#[allow(dead_code)] // fields mirror the C layout; not all are read
+struct NvmlPciInfo {
+    id_legacy: [u8; 16],
+    domain: u32,
+    bus: u32,
+    device: u32,
+    pci_device: u32,
+    pci_subsystem: u32,
+    id: [u8; 32],
+}
+
 type Device = *mut core::ffi::c_void;
 const NVML_SUCCESS: i32 = 0;
 const NVML_TEMPERATURE_GPU: u32 = 0;
@@ -173,13 +192,14 @@ unsafe fn load_nvml() -> Option<HMODULE> {
     }
 }
 
-/// NVIDIA GPU 0 through NVML; None without an NVIDIA driver.
+/// The NVIDIA cards through NVML; None without an NVIDIA driver.
 pub struct Nvml {
     fns: NvmlFns,
-    device: Device,
+    /// At least one, and where each is if the driver says.
+    devices: Vec<(Device, Option<PciPlace>)>,
 }
 
-// The device handle is only used from the thread that owns the Nvml value.
+// The device handles are only used from the thread that owns the Nvml value.
 unsafe impl Send for Nvml {}
 
 impl Nvml {
@@ -217,49 +237,63 @@ impl Nvml {
             if init() != NVML_SUCCESS {
                 return None;
             }
-            let mut device: Device = std::ptr::null_mut();
-            if by_index(0, &mut device) != NVML_SUCCESS {
-                return None;
+            let count: Option<unsafe extern "C" fn(*mut u32) -> i32> = sym!(s!("nvmlDeviceGetCount_v2"));
+            let place: Option<unsafe extern "C" fn(Device, *mut NvmlPciInfo) -> i32> = sym!(s!("nvmlDeviceGetPciInfo_v3"));
+            let mut n = 0u32;
+            if !count.is_some_and(|f| f(&mut n) == NVML_SUCCESS) {
+                n = 1;
             }
-            Some(Nvml { fns, device })
+            let devices: Vec<_> = (0..n)
+                .filter_map(|i| {
+                    let mut device: Device = std::ptr::null_mut();
+                    (by_index(i, &mut device) == NVML_SUCCESS).then(|| {
+                        let mut at = NvmlPciInfo::default();
+                        (device, place.is_some_and(|f| f(device, &mut at) == NVML_SUCCESS).then_some((at.bus, at.device)))
+                    })
+                })
+                .collect();
+            (!devices.is_empty()).then_some(Nvml { fns, devices })
         }
     }
 
-    pub fn read(&self, game_pid: Option<u32>) -> GpuReadout {
+    /// The card at `card`, or the first one where that is not known; None if it is not an NVIDIA card.
+    pub fn read(&self, game_pid: Option<u32>, card: Option<PciPlace>) -> Option<GpuReadout> {
+        let known = card.filter(|_| self.devices.iter().all(|d| d.1.is_some()));
+        let device = self.devices.iter().find(|d| known.is_none() || d.1 == known)?.0;
         let f = &self.fns;
         let mut r = GpuReadout::default();
         unsafe {
             let mut u = NvmlUtilization::default();
-            if (f.utilization)(self.device, &mut u) == NVML_SUCCESS {
+            if (f.utilization)(device, &mut u) == NVML_SUCCESS {
                 r.usage_pct = Some(u.gpu);
             }
             let mut t = 0u32;
-            if (f.temperature)(self.device, NVML_TEMPERATURE_GPU, &mut t) == NVML_SUCCESS {
+            if (f.temperature)(device, NVML_TEMPERATURE_GPU, &mut t) == NVML_SUCCESS {
                 r.temp_c = Some(t);
             }
             let mut mw = 0u32;
-            if (f.power)(self.device, &mut mw) == NVML_SUCCESS {
+            if (f.power)(device, &mut mw) == NVML_SUCCESS {
                 r.power_w = Some(mw as f64 / 1000.0);
             }
             let mut reasons = 0u64;
-            if f.reasons.is_some_and(|f| f(self.device, &mut reasons) == NVML_SUCCESS) {
+            if f.reasons.is_some_and(|f| f(device, &mut reasons) == NVML_SUCCESS) {
                 r.slowdown = reasons;
             }
             // Newer drivers report the memory the driver and firmware reserve; usable = total - reserved,
             // and "used" then counts only allocations. Older drivers: total and used as reported.
             let mut m2 = NvmlMemoryV2 { version: NVML_MEMORY_V2, ..Default::default() };
             let mut m = NvmlMemory::default();
-            if f.memory_v2.is_some_and(|v2| v2(self.device, &mut m2) == NVML_SUCCESS) {
+            if f.memory_v2.is_some_and(|v2| v2(device, &mut m2) == NVML_SUCCESS) {
                 r.vram_used_gb = Some(m2.used as f64 / GB);
                 r.vram_total_gb = Some(m2.total.saturating_sub(m2.reserved) as f64 / GB);
-            } else if (f.memory)(self.device, &mut m) == NVML_SUCCESS {
+            } else if (f.memory)(device, &mut m) == NVML_SUCCESS {
                 r.vram_used_gb = Some(m.used as f64 / GB);
                 r.vram_total_gb = Some(m.total as f64 / GB);
             }
             if let (Some(list), Some(pid)) = (f.processes, game_pid) {
                 let mut infos = [NvmlProcessInfo::default(); 128];
                 let mut count = infos.len() as u32;
-                if list(self.device, &mut count, infos.as_mut_ptr()) == NVML_SUCCESS {
+                if list(device, &mut count, infos.as_mut_ptr()) == NVML_SUCCESS {
                     r.vram_game_gb = infos[..count as usize]
                         .iter()
                         .find(|i| i.pid == pid && i.used_gpu_memory != NVML_VALUE_NOT_AVAILABLE)
@@ -267,7 +301,7 @@ impl Nvml {
                 }
             }
         }
-        r
+        Some(r)
     }
 }
 
