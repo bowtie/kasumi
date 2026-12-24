@@ -94,8 +94,14 @@ const INPUT_DEVICE_READ: u16 = 73;
 const RETRIEVE_INPUT_MESSAGE: u16 = 63;
 const WIN32K_EVENTS: &[u16] = &[TOKEN_COMPOSITION_SURFACE, TOKEN_STATE_CHANGED, INPUT_DEVICE_READ, RETRIEVE_INPUT_MESSAGE];
 const WIN32K_KEYWORDS: u64 = 0x8000_0004_0000_1000 | 0x0400_0000_40C0_0000;
-/// How many of the latest inputs the estimate of their latency is the mean of.
+/// The estimate of input latency goes by so many of the latest inputs, none older than `INPUT_AGE`. It takes a few, and
+/// is gone once there was no new one for `INPUT_IDLE`: the player reads, or plays on with a controller.
 const INPUT_SAMPLES: usize = 32;
+const INPUT_FEWEST: usize = 3;
+const INPUT_AGE: i64 = 30 * TICKS_PER_SEC;
+const INPUT_IDLE: i64 = 10 * TICKS_PER_SEC;
+/// An input answered later than this waited for a loading screen, not for a frame.
+const INPUT_LATEST: i64 = TICKS_PER_SEC / 2;
 const TOKEN_IN_FRAME: u32 = 3;
 const TOKEN_RETIRED: u32 = 5;
 const TOKEN_DISCARDED: u32 = 6;
@@ -291,7 +297,7 @@ struct Chain {
     to_screen: VecDeque<(i64, f64)>, // (screen time, present start -> screen ms)
     present_to_gpu: VecDeque<(i64, f64)>, // (GPU ready time, present start -> GPU work complete ms)
     inputs: VecDeque<(i64, i64)>,   // (present start, input read) of frames not yet on screen
-    input_lat: VecDeque<f64>,       // the latest inputs' read -> screen ms
+    input_lat: VecDeque<(i64, f64)>, // the latest inputs: (screen time, read -> screen ms)
     gpu_frames: VecDeque<(i64, f64)>, // (time the frame's GPU work was done, its GPU busy ms)
     // CPU busy without Reflex, as PresentMon measures it: the time from one present call returning
     // to the next present call starting.
@@ -1070,8 +1076,8 @@ impl State {
             while c.inputs.front().is_some_and(|&(at, _)| at <= start) {
                 input = c.inputs.pop_front().map(|(_, read)| read);
             }
-            if let Some(read) = input.filter(|&read| ts > read) {
-                c.input_lat.push_back((ts - read) as f64 / TICKS_PER_MS);
+            if let Some(read) = input.filter(|&read| ts > read && ts - read <= INPUT_LATEST) {
+                c.input_lat.push_back((ts, (ts - read) as f64 / TICKS_PER_MS));
                 if c.input_lat.len() > INPUT_SAMPLES {
                     c.input_lat.pop_front();
                 }
@@ -1953,8 +1959,8 @@ pub struct Stats {
     pub to_screen_ms: Option<f64>,
     /// Input to on screen, ms (games with Reflex), as NVIDIA defines PC latency.
     pub pc_latency_ms: Option<f64>,
-    /// The estimate of input latency for games without Reflex: input read to on screen, ms, the mean of the latest
-    /// inputs, which stays while there is no input.
+    /// The estimate of input latency for games without Reflex: input read to on screen, ms, from the latest inputs (see
+    /// `input_estimate`).
     pub input_latency_ms: Option<f64>,
     /// Mean absolute animation error over the last second, ms; None without screen times.
     pub anim_error_ms: Option<f64>,
@@ -2567,6 +2573,19 @@ impl Collector {
     }
 }
 
+/// The latency of the latest inputs (screen time, ms): the mean of the middle half, so that a few odd ones don't move it.
+fn input_estimate(inputs: &VecDeque<(i64, f64)>, now: i64) -> Option<f64> {
+    inputs.back().filter(|i| now - i.0 <= INPUT_IDLE)?;
+    let mut ms: Vec<f64> = inputs.iter().filter(|i| now - i.0 <= INPUT_AGE).map(|i| i.1).collect();
+    if ms.len() < INPUT_FEWEST {
+        return None;
+    }
+    ms.sort_unstable_by(f64::total_cmp);
+    let odd = ms.len().div_ceil(4);
+    let middle = &ms[odd..ms.len() - odd];
+    Some(middle.iter().sum::<f64>() / middle.len() as f64)
+}
+
 impl State {
     fn stats(&self, pid: u32, detail: bool) -> Option<Stats> {
         let p = self.procs.get(&pid)?;
@@ -2769,7 +2788,7 @@ impl State {
                 let v: Vec<f64> = p.pc_latency.iter().filter(|&&(t, _)| t >= from).map(|&(_, ms)| ms).collect();
                 (!v.is_empty()).then(|| avg(&v))
             },
-            input_latency_ms: (!c.input_lat.is_empty()).then(|| c.input_lat.iter().sum::<f64>() / c.input_lat.len() as f64),
+            input_latency_ms: input_estimate(&c.input_lat, now),
             frame_times,
             present_gaps,
             frame_pts,
@@ -3254,14 +3273,30 @@ mod tests {
                 let id = s.new_present(42, 1, 0, t, true);
                 if shown {
                     s.set_screen(id, t + way);
-                    if let Some(read) = owed.take() {
-                        want.push((t + way - read) as f64 / TICKS_PER_MS);
+                    if let Some(read) = owed.take().filter(|read| t + way - read <= INPUT_LATEST) {
+                        want.push((t + way, (t + way - read) as f64 / TICKS_PER_MS));
                     }
                 }
             }
-            let got: Vec<f64> = s.procs[&42].chains[&0].input_lat.iter().copied().collect();
+            let got: Vec<(i64, f64)> = s.procs[&42].chains[&0].input_lat.iter().copied().collect();
             let want = &want[want.len().saturating_sub(INPUT_SAMPLES)..];
             prop_assert_eq!(&got[..], want);
+        }
+
+        /// However long up to a quarter of the inputs took, the estimate stays among the others, and holds still between
+        /// inputs until it goes.
+        #[test]
+        fn odd_inputs_do_not_move_the_estimate(usual in proptest::collection::vec(5.0..60.0f64, 3..24), odd in proptest::collection::vec(0.0..500.0f64, 0..8), at in any::<proptest::sample::Index>(), still in 0..2 * INPUT_IDLE) {
+            let odd = &odd[..odd.len().min(usual.len() / 3)];
+            let mut ms = usual.clone();
+            let at = at.index(ms.len() + 1);
+            ms.splice(at..at, odd.iter().copied());
+            let inputs: VecDeque<(i64, f64)> = ms.into_iter().enumerate().map(|(i, ms)| (i as i64 * MS, ms)).collect();
+            let last = inputs.back().unwrap().0;
+            let shown = input_estimate(&inputs, last).unwrap();
+            let (low, high) = usual.iter().fold((f64::MAX, 0.0f64), |(l, h), &v| (l.min(v), h.max(v)));
+            prop_assert!(shown >= low - 1e-9 && shown <= high + 1e-9, "{} outside {} to {}", shown, low, high);
+            prop_assert_eq!(input_estimate(&inputs, last + still), (still <= INPUT_IDLE).then_some(shown));
         }
 
         /// Frame generation going on and off, two to four frames for each real one, at any frame rate: once a change is
