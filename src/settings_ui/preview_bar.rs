@@ -18,21 +18,20 @@ fn stat_chip(cfg: &Config, group: BarGroup, limit: f32) -> Div {
         .min_w(px(0.0))
         .justify_center()
         .items_baseline()
-        .child(text(value, NUM_PX, FontWeight::SEMIBOLD, if cfg.bar_tags && lit > 0.5 { on_chip() } else { bright() }))
-        .when(!unit_text.is_empty(), |d| d.child(text(unit_text, TINY_PX, FontWeight::MEDIUM, if cfg.bar_tags && lit > 0.5 { on_chip() } else { unit() }).ml(sp(UNIT_GAP))));
+        .child(text(value, NUM_PX, FontWeight::SEMIBOLD, bright()))
+        .when(!unit_text.is_empty(), |d| d.child(text(unit_text, TINY_PX, FontWeight::MEDIUM, unit()).ml(sp(UNIT_GAP))));
     if cfg.bar_tags {
         let api = matches!(group, BarGroup::Api);
         let tag = h_flex().h(sp(TAG.0)).flex_none().items_center().justify_center().px(sp(TAG_PAD)).rounded(sp(TAG.1)).bg(rgb(color)).child(text(name, TAG_PX, FontWeight::SEMIBOLD, on_chip()));
+        let ring = div().absolute().left_0().right(sp(-LIT_END)).top(sp((CHIP.0 - TAG.0) / 2.0)).h(sp(TAG.0)).rounded(sp(TAG.1)).border_1().border_color(rgb(color).opacity(lit));
         return h_flex()
+            .relative()
             .w_full()
             .h(sp(CHIP.0))
             .items_center()
-            .rounded(sp(CHIP.1))
-            .bg(rgb(color).opacity(lit))
-            .pl(sp(LIT_PAD.0 * lit))
-            .pr(sp(LIT_PAD.1 * lit))
             .child(tag.when(api, |d| d.w_full()))
-            .when(!api, |d| d.child(value.pl(sp(TAG_SPACE))));
+            .when(!api, |d| d.child(value.pl(sp(TAG_SPACE))))
+            .when(lit > 0.0, |d| d.child(ring));
     }
     h_flex()
         .relative()

@@ -24,8 +24,8 @@ pub const CHIP_FILL: (f32, f32, f32) = (0.9, 0.18, 0.4);
 pub const TAG: (f32, f32) = (18.0, 4.0);
 pub const TAG_PAD: f32 = 6.0;
 pub const TAG_SPACE: f32 = 5.0;
-/// The room around a tag and its number where a limit fills the whole chip.
-pub const LIT_PAD: (f32, f32) = (3.0, 7.0);
+/// How far past its number the outline around a limiting chip reaches, into the space after it: nothing moves.
+pub const LIT_END: f32 = 5.0;
 /// The line between two families of groups: its height and how strong the text colour is in it.
 pub const DIVIDER: (f32, f32) = (16.0, 0.24);
 /// The space between a number and its unit.
@@ -126,9 +126,7 @@ pub fn group_width(g: BarGroup, cfg: &Config) -> f32 {
     if !cfg.bar_tags {
         return text + 4.0 * CHIP_PAD;
     }
-    // In the sample the CPU limits the frame rate, and its chip has room around it.
-    let lit = if g == BarGroup::Cpu && cfg.marks_limit() { LIT_PAD.0 + LIT_PAD.1 } else { 0.0 };
-    text + 2.0 * TAG_PAD + TAG_SPACE + lit
+    text + 2.0 * TAG_PAD + TAG_SPACE
 }
 
 /// The width of a whole Bar of `groups` with the preview's figures (the overlay measures its own).
