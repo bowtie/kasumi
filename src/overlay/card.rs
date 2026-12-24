@@ -4,7 +4,7 @@ use crate::overlay::gfx::Gfx;
 use crate::overlay::history::{History, LOW_CUTOFFS, Record};
 use crate::overlay::painter::Painter;
 use crate::overlay::style::{load_color, lows_color, rect, rgb, temp_color, th};
-use crate::overlay::widget::{bottleneck, frame_gen_color, frame_gen_label, frame_graph, gpu_limit, labelled, lost_notice, mode_text, PAD, spike};
+use crate::overlay::widget::{bottleneck, frame_gen_color, frame_gen_label, frame_graph, gpu_limit, labelled, lost_notice, mode_text, PAD, pill, spike};
 use kasumi::design::{bright, soft};
 use kasumi::shown::Shown;
 use kasumi::slides::{beneath, Slides};
@@ -62,6 +62,11 @@ pub unsafe fn draw_graph(p: &Painter, hist: &mut History, w: f32, h: f32) -> Res
 pub fn gpu_temp(rec: &Record) -> Option<(&str, u32)> {
     let t = rec.s("gpu_temp")?;
     Some((t, if gpu_limit(rec) == Some("heat limit") { th().yellow } else { t.parse().map_or(bright(), temp_color) }))
+}
+
+/// A time in ms, with its decimal while there is room for it.
+fn figure(ms: f32) -> String {
+    if ms < 100.0 { format!("{ms:.1}") } else { format!("{ms:.0}") }
 }
 
 pub fn gpu_power(rec: &Record) -> Option<(&str, u32)> {
@@ -128,6 +133,14 @@ pub unsafe fn draw_figures(gfx: &Gfx, rec: &Record, hist: &mut History, w: f32, 
         p.moved(1.0, (0.0, 0.0), faded, || p.text_right(mode, &g.f_text, w - PAD, 27.5, if ok { soft() } else { th().orange }).map(drop))?;
     }
 
+    // The limit chip marks the CPU or GPU when it sets the frame rate, the spike chip a hitch in the graph's view; both
+    // fade in and out.
+    let hitch = (room(BarGroup::Spike) > 0.0 && rec.s("status").is_none() && rec.s("halt").is_none())
+        .then(|| spike(&hist.frames, hist.ratio))
+        .flatten()
+        .and_then(|(ms, hitch)| hitch.then_some(ms));
+    let ([gpu_lit, cpu_lit], (chip, chip_ms), fading) = hist.bar.light(rec.s("verdict").filter(|_| cfg.show_verdict), hitch);
+
     // Frame section: displayed fps, frame time, lows, real fps / frame generation, frame-time graph.
     let sec = rect(PAD, sec_top, w - PAD, sec_top + sec_h);
     p.rounded(sec, SECTION_RADIUS, th().section, 0.6 * cfg.opacity)?;
@@ -149,6 +162,10 @@ pub unsafe fn draw_figures(gfx: &Gfx, rec: &Record, hist: &mut History, w: f32, 
             // The numbers sit centred in the part above the graph.
             let mid = sec_top + 41.0 - 8.0 * room(BarGroup::Graph);
             let frame = room(BarGroup::Frame);
+            // A hitch is flagged beside the frame time, or in its place.
+            let spiked = room(BarGroup::Spike);
+            let top_line = if kind.is_some() { mid - 11.0 } else { mid };
+            let mut frame_w = 0.0;
             let right = p.text(fps, &g.f_big, sec.left + 12.0, mid, bright())?;
             if let Some(secs) = rec.s("halt") {
                 let x = p.text(secs, &g.f_val, right + 16.0, mid, bright())?;
@@ -157,12 +174,20 @@ pub unsafe fn draw_figures(gfx: &Gfx, rec: &Record, hist: &mut History, w: f32, 
             if let Some(ms) = rec.f("pms").or(rec.f("ms")).filter(|_| frame > 0.0).map(|v| format!("{v:.1}")) {
                 let ms = ms.as_str();
                 let vw = p.width(ms, &g.f_val)?;
-                let cy = if kind.is_some() { mid - 11.0 } else { mid };
-                let end = right + 16.0 + vw + 4.0 + p.width("ms", &g.f_text)?;
-                p.moved(1.0, (0.0, 0.0), seen(BarGroup::Frame), || p.value_unit(ms, "ms", end, cy, bright()).map(drop))?;
+                frame_w = vw + 4.0 + p.width("ms", &g.f_text)?;
+                let end = right + 16.0 + frame_w;
+                p.moved(1.0, (0.0, 0.0), seen(BarGroup::Frame), || p.value_unit(ms, "ms", end, top_line, bright()).map(drop))?;
+            }
+            if chip > 0.0 && spiked > 0.0 {
+                let text = format!("{} ms", figure(chip_ms));
+                let end = right + 16.0 + (frame_w + 10.0) * frame + p.width(&text, &g.f_note)? + 16.0;
+                // It slides in from the left as it appears.
+                p.moved(1.0, (6.0 * (chip - 1.0), 0.0), chip * seen(BarGroup::Spike), || {
+                    pill(&p, end, top_line, &text, &g.f_note, th().spike()).map(drop)
+                })?;
             }
             if let Some(kind) = kind {
-                let cy = mid + 11.0 * frame;
+                let cy = mid + 11.0 * frame.max(spiked);
                 let x = p.text(&kind, &g.f_text, right + 16.0, cy, frame_gen_color(rec))?;
                 if let Some(real) = real {
                     let x = p.text(real, &g.f_text, x + 10.0, cy, bright())?;
@@ -198,8 +223,7 @@ pub unsafe fn draw_figures(gfx: &Gfx, rec: &Record, hist: &mut History, w: f32, 
             }
         }
     }
-    // Hardware rows. The limit chip marks the CPU or GPU when it sets the frame rate, and fades in and out.
-    let ([gpu_lit, cpu_lit], fading) = hist.bar.light(rec.s("verdict").filter(|_| cfg.show_verdict));
+    // Hardware rows.
     let row = |label: &str, color: u32, cy: f32, lit: f32| -> Result<()> {
         if lit > 0.0 {
             let lw = p.width(label, &g.f_head)?;
@@ -285,8 +309,8 @@ pub unsafe fn draw_figures(gfx: &Gfx, rec: &Record, hist: &mut History, w: f32, 
         p.moved(1.0, (0.0, 0.0), seen(group) * under, strip)?;
     }
 
-    // Footer: latency, the slowest frame of the last 2 seconds and the bottleneck.
-    if [BarGroup::Latency, BarGroup::Spike, BarGroup::Limit].into_iter().any(|g| room(g) > 0.0) {
+    // Footer: latency and the bottleneck.
+    if [BarGroup::Latency, BarGroup::Limit].into_iter().any(|g| room(g) > 0.0) {
         let mut end = w - PAD;
         if room(BarGroup::Limit) > 0.0 {
             p.moved(1.0, (0.0, 0.0), seen(BarGroup::Limit), || {
@@ -294,14 +318,10 @@ pub unsafe fn draw_figures(gfx: &Gfx, rec: &Record, hist: &mut History, w: f32, 
                 Ok(())
             })?;
         }
-        let figure = |ms: f32| if ms < 100.0 { format!("{ms:.1}") } else { format!("{ms:.0}") };
         let mut figures = Vec::new();
         // Frame start -> on screen: the CPU part, then present -> scanout when it is known.
         if room(BarGroup::Latency) > 0.0 && let Some(lat) = rec.f("lat") {
             figures.push((BarGroup::Latency, "Latency", figure(lat + rec.f("to_screen").unwrap_or(0.0)), bright()));
-        }
-        if room(BarGroup::Spike) > 0.0 && rec.s("status").is_none() && let Some((ms, hitch)) = spike(&hist.frames, hist.ratio) {
-            figures.push((BarGroup::Spike, "Spike", figure(ms), if hitch { th().spike() } else { bright() }));
         }
         // Beside two pills there is no room for the units, and less for the names.
         let mut need = PAD;

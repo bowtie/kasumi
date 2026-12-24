@@ -138,7 +138,7 @@ impl Shown {
         let most = |of: &[f32]| of.iter().copied().fold(0.0, f32::max);
         let header = most(&[BarGroup::Api, BarGroup::Mode].map(of));
         let rows = BarGroup::HARDWARE.map(of).iter().sum();
-        let footer = most(&[BarGroup::Latency, BarGroup::Spike, BarGroup::Limit].map(of));
+        let footer = most(&[BarGroup::Latency, BarGroup::Limit].map(of));
         CardLayout::new(header, of(BarGroup::Graph), rows, footer)
     }
 

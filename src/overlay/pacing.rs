@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use crate::overlay::history::{History, LOW_CUTOFFS, Record, TICKS_PER_MS};
 use crate::overlay::painter::Painter;
 use crate::overlay::style::{cpu_color, gpu_color, load_color, lows_color, rect, rgb, th};
-use crate::overlay::surface::refresh_hz;
+use kasumi::process::refresh_hz;
 use crate::overlay::widget::{HEAD_CY, labelled, labelled_right, lost_notice, mode_text, PAD, PLOT_RADIUS, SCALE_FADE, scroll_points, stat, tallest, time_scale, view_end, widget_frame};
 use kasumi::design::{bright, soft};
 use kasumi::config::Config;

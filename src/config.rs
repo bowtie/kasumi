@@ -165,7 +165,7 @@ pub enum BarGroup {
     Graph,
     /// What limits the frame rate: words on the Card, a light on the GPU's and the CPU's figure in the Bar.
     Limit,
-    /// The slowest frame of the last 2 seconds, on the Card.
+    /// A hitch in the last 2 seconds, on the Card.
     Spike,
 }
 
@@ -451,7 +451,7 @@ pub struct Config {
     pub show_vram: bool,
     pub show_ram: bool,
     pub show_latency: bool,
-    /// The slowest frame of the last 2 seconds, in the Card's last row.
+    /// A chip beside the Card's frame time while one of the last 2 seconds' frames was a hitch.
     pub show_spike: bool,
     pub show_verdict: bool,
     /// The main stats panel (its spot is pos_x / pos_y).
@@ -474,7 +474,6 @@ pub struct Config {
     /// Whether Kasumi asks GitHub once a day if a newer release exists. It only shows a notice.
     pub check_updates: bool,
     /// Whether Kasumi starts in the tray without opening the settings window.
-    #[serde(default = "t")]
     pub start_in_tray: bool,
     /// The game the overlay follows, by file name ("Client-Win64-Shipping.exe"), or "" to follow
     /// whichever game is in front.
@@ -522,9 +521,9 @@ impl Default for Config {
             hotkeys: Hotkeys::default(),
             compact: false,
             preview_w: 712.0,
-            close_quits: false,
+            close_quits: true,
             check_updates: false,
-            start_in_tray: true,
+            start_in_tray: false,
             theme: String::new(),
             pinned_game: String::new(),
         }
@@ -866,9 +865,9 @@ impl Config {
         CardLayout::new(part(self.show_api || self.show_mode), part(self.show_graph), rows, part(self.footer_shown()))
     }
 
-    /// Whether the Card has its last row: latency, spike and bottleneck.
+    /// Whether the Card has its last row: latency and bottleneck.
     pub fn footer_shown(&self) -> bool {
-        self.show_latency || self.show_spike || self.show_verdict
+        self.show_latency || self.show_verdict
     }
 
     /// Loads the config, or the defaults when there is none or it cannot be parsed.

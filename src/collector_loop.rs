@@ -352,10 +352,15 @@ pub fn run(stop: &AtomicBool, on_line: &mut dyn FnMut(&str, Frames) -> bool) -> 
             Some((pid, last_frames)) => {
                 let detail = detail_at.is_none_or(|(p, t)| p != pid || t.elapsed() >= SCAN_INTERVAL);
                 let mut stats = collector.stats(pid, detail);
-                if let Some(st) = stats.as_mut().filter(|st| st.real_fps.is_none())
+                if let Some(st) = stats.as_mut().filter(|st| st.real_fps.is_none() || st.generator.is_some())
                     && let Some(share) = thread_load.busiest(pid)
                 {
                     st.apply_thread_load(share);
+                }
+                if let Some(st) = stats.as_mut() {
+                    // By where the game's window was last seen: it rarely changes monitors.
+                    let area = win_info.as_ref().filter(|w| w.1 == pid).and_then(|w| w.2.area);
+                    st.refresh_hz = area.map(|area| f64::from(crate::process::refresh_hz(Some(area))));
                 }
                 if detail && stats.as_ref().is_some_and(|s| s.presented_fps > 0) {
                     detail_at = Some((pid, Instant::now()));
@@ -572,12 +577,14 @@ fn record(pid: u32, focused: bool, stats: Option<Stats>, apis: &mut crate::hw::A
     if let (Some(real), Some(ratio)) = (st.real_fps, st.frame_gen_ratio()) {
         field("real", real.to_string());
         field("ratio", format!("{ratio:.2}"));
-        let kind = cached.and_then(|d| d.fg_kind);
+        // What the frames are tagged with is the answer; the loaded libraries are a guess.
+        let kind = st.generator.or_else(|| cached.and_then(|d| d.fg_kind));
         if let Some(kind) = kind {
             field("fg_kind", kind.into());
         }
         if detail && ratio > 1.05 {
-            fg_log(&name, pid, kind, &format!("{}; render API {api}", cached.map(|d| d.how.as_str()).unwrap_or("")));
+            let how = if st.generator.is_some() { "frame tags" } else { cached.map(|d| d.how.as_str()).unwrap_or("") };
+            fg_log(&name, pid, kind, &format!("{how}; render API {api}"));
         }
     }
     // Frames on screen are tracked for direct flips only. A game that DWM composes (windowed, or
@@ -618,7 +625,7 @@ fn record(pid: u32, focused: bool, stats: Option<Stats>, apis: &mut crate::hw::A
     }
     // Latency breakdown: the CPU spans of a frame (Reflex games only), GPU completion, then present ->
     // on screen.
-    if let Some(c) = st.cpu.as_ref().filter(|_| st.real_fps.is_some()) {
+    if let Some(c) = st.cpu.as_ref().filter(|c| c.limiter != "present timing") {
         field("t_sim", format!("{:.2}", c.sim));
         field("t_submit", format!("{:.2}", c.submit));
         field("t_present", format!("{:.2}", c.present));

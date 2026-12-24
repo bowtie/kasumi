@@ -352,15 +352,31 @@ pub(super) fn preview_panel(cfg: &Config, slides: &Slides<BarGroup>, shown: &Sho
     let graph = room(BarGroup::Graph);
     let mid = sec_top + 41.0 - 8.0 * graph;
     let frame = room(BarGroup::Frame);
+    let spiked = room(BarGroup::Spike);
+    let top_line = frame.max(spiked);
     let ms_row = || {
+        let text = |t: &'static str, color: u32| div().text_size(sp(14.0)).font_weight(medium).text_color(rgb(color)).child(t);
+        let time = h_flex()
+            .opacity(seen(BarGroup::Frame))
+            .items_center()
+            .gap(sp(4.0))
+            .mr(sp(14.0 * spiked))
+            .child(div().text_size(sp(17.0)).font_weight(semibold).text_color(rgb(bright())).child("7.0"))
+            .child(text("ms", soft()).mt(sp(2.0)));
+        // The chip a hitch raises, so it is known by sight.
+        let slowest = div()
+            .opacity(seen(BarGroup::Spike))
+            .px(sp(8.0))
+            .rounded(sp(6.0))
+            .bg(rgb(th().spike()).opacity(0.16))
+            .child(text("18.0 ms", th().spike()));
         h_flex()
-        .h(sp(20.0 * frame))
-        .overflow_hidden()
-        .opacity(seen(BarGroup::Frame))
-        .items_center()
-        .gap(sp(4.0))
-        .child(div().text_size(sp(17.0)).font_weight(semibold).text_color(rgb(bright())).child("7.0"))
-        .child(div().text_size(sp(14.0)).font_weight(medium).text_color(rgb(soft())).mt(sp(2.0)).child("ms"))
+            .h(sp(20.0 * top_line))
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .items_center()
+            .when(frame > 0.0, |d| d.child(time))
+            .when(spiked > 0.0, |d| d.child(slowest))
     };
     el.push(
         h_flex()
@@ -374,11 +390,11 @@ pub(super) fn preview_panel(cfg: &Config, slides: &Slides<BarGroup>, shown: &Sho
             // The sample game generates frames.
             .child(
                 v_flex()
-                    .when(frame > 0.0, |d| d.child(ms_row()))
+                    .when(top_line > 0.0, |d| d.child(ms_row()))
                     .when(cfg.fps_shown != FpsShown::Real, |d| {
                         d.child(
                             div()
-                                .mt(sp(2.0 * frame))
+                                .mt(sp(2.0 * top_line))
                                 .h(sp(20.0))
                                 .flex()
                                 .items_center()
@@ -502,8 +518,8 @@ pub(super) fn preview_panel(cfg: &Config, slides: &Slides<BarGroup>, shown: &Sho
     let mut el = panel;
 
     // Footer.
-    let [latency, spike, limit] = [BarGroup::Latency, BarGroup::Spike, BarGroup::Limit].map(|g| (room(g), seen(g)));
-    if latency.0.max(spike.0).max(limit.0) > 0.0 {
+    let [latency, limit] = [BarGroup::Latency, BarGroup::Limit].map(|g| (room(g), seen(g)));
+    if latency.0.max(limit.0) > 0.0 {
         let footer_cy = layout.footer;
         let figure = |label: &'static str, value: &'static str, color: u32, (open, seen): (f32, f32)| {
             let text = |t: &'static str, size: f32, color: u32| div().text_size(sp(size)).font_weight(medium).text_color(rgb(color)).child(t);
@@ -528,7 +544,6 @@ pub(super) fn preview_panel(cfg: &Config, slides: &Slides<BarGroup>, shown: &Sho
                 .h(sp(24.0))
                 .items_center()
                 .when(latency.0 > 0.0, |d| d.child(figure("Latency", "12.3", bright(), latency)))
-                .when(spike.0 > 0.0, |d| d.child(figure("Spike", "18.0", th().spike(), spike)))
                 .into_any_element(),
         );
         if limit.1 > 0.0 {

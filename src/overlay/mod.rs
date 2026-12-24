@@ -34,7 +34,8 @@ use crate::overlay::hotkeys::{hotkey_being_recorded, HotkeySet, or_none, toggle_
 use crate::overlay::latency::{draw_latency, draw_latency_graph, latency_graph_rect};
 use crate::overlay::pacing::{draw_pacing, draw_pacing_graph, pacing_plot};
 use crate::overlay::settings_process::{ask_for_settings_tab, open_or_focus_settings, preload_settings, SettingsProcess};
-use crate::overlay::surface::{refresh_hz, Surface};
+use crate::overlay::surface::Surface;
+use kasumi::process::refresh_hz;
 use crate::overlay::tray::{refresh_tray_icon, Command, TASKBAR_CREATED, TRAY_MENU, TRAY_SETTINGS, TRAY_UPDATE, notify_update, screen_taken, TrayIcon, wndproc};
 use crate::overlay::tray_menu::TrayMenu;
 use crate::overlay::turn::{draw_turn, Slide, Stage, Turn};

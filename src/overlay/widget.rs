@@ -16,8 +16,8 @@ pub const PAD: f32 = 14.0;
 /// The centre of a widget's title row.
 pub const HEAD_CY: f32 = 24.0;
 
-/// What frame generation is running, as its maker's name ("DLSS", "FSR", "XeSS", or "FG" when the
-/// game loads no known library, as with driver-level generation), or None while no generated frames
+/// What frame generation is running, as its maker's name ("DLSS", "FSR", "AFMF", "XeSS", or "FG" when the
+/// game loads no known library, as with untagged driver-level generation), or None while no generated frames
 /// show up.
 pub fn frame_gen_label(rec: &Record) -> Option<String> {
     rec.f("ratio").filter(|r| *r > 1.05)?;
@@ -30,7 +30,7 @@ pub fn frame_gen_label(rec: &Record) -> Option<String> {
 pub fn frame_gen_color(rec: &Record) -> u32 {
     match rec.s("fg_kind") {
         Some("DLSS") => th().green,
-        Some("FSR") => th().red,
+        Some("FSR" | "AFMF") => th().red,
         Some("XeSS") => th().blue,
         _ => th().magenta,
     }
@@ -42,7 +42,8 @@ pub fn frame_gen_color(rec: &Record) -> u32 {
 /// frame stays in its slice from one redraw to the next and the line moves left at constant speed instead
 /// of being re-cut each update. Each slice plots its longest frame, so slow frames stay visible and frame
 /// generation's alternating short/long gaps read as one line. The view trails the clock by the data lag.
-/// The scale goes up to at least `room` times the usual frame.
+/// The scale goes up to `room` times the usual frame, whatever else is in view: a long frame rises less than to
+/// scale (see `rise`) rather than pressing all the others to the bottom.
 pub unsafe fn frame_graph(p: &Painter, r: D2D_RECT_F, hist: &mut History, room: f32, fill: f32) -> Result<()> {
     let width = (r.right - r.left) as f64;
     let slices = (width / 4.0).max(8.0);
@@ -73,8 +74,8 @@ pub unsafe fn frame_graph(p: &Painter, r: D2D_RECT_F, hist: &mut History, room: 
     s.sorted.extend_from_slice(&s.visible);
     s.sorted.sort_by(f32::total_cmp);
     let usual = s.sorted.get(s.sorted.len() / 2).copied().unwrap_or(0.0);
-    let top = hist.graph_scale.ease((usual * room).max(tallest(&s.sorted)).max(4.0));
-    let y = |v: f32| r.bottom - (v / top).clamp(0.0, 1.0) * (r.bottom - r.top);
+    let top = hist.graph_scale.ease((usual * room).max(4.0));
+    let y = |v: f32| r.bottom - rise(v / top) * (r.bottom - r.top);
     s.points.clear();
     for idx in 0..s.slice_max.len() {
         let (i, v) = s.slice_max[idx];
@@ -90,6 +91,15 @@ pub unsafe fn frame_graph(p: &Painter, r: D2D_RECT_F, hist: &mut History, room: 
     let result = p.curve(r, &pts, th().graph(), fill);
     p.gfx.scratch.borrow_mut().points = pts;
     result
+}
+
+/// How high up the frame graph a frame of `share` times the scale's top goes, as a share of its height: to scale up
+/// to `KNEE`, above that ever less, so the longest still stands out from a long one and none leaves the box.
+fn rise(share: f32) -> f32 {
+    const KNEE: f32 = 0.65;
+    const ROOM: f32 = 0.92 - KNEE;
+    let over = (share - KNEE).max(0.0);
+    share.clamp(0.0, KNEE) + ROOM * over / (over + ROOM)
 }
 
 /// The longest frame in the stats graph's view, and whether it is a hitch: over twice what the graph usually reaches,
@@ -109,9 +119,9 @@ pub fn tallest(sorted: &[f32]) -> f32 {
 }
 
 /// What holds the GPU's clocks back, when it is worth saying. Any card at full boost sits at its voltage
-/// limit, so that one only matters while the GPU sets the frame rate.
+/// limit, and there is nothing to do about it: that one is never said.
 pub fn gpu_limit(rec: &Record) -> Option<&str> {
-    rec.s("gpu_limit").filter(|l| *l != "voltage limit" || rec.s("verdict") == Some("GPU bound"))
+    rec.s("gpu_limit").filter(|l| *l != "voltage limit")
 }
 
 /// A few words in a chip lightly tinted in their colour, ending at `right`. Returns its left edge.
@@ -126,7 +136,7 @@ pub unsafe fn pill(p: &Painter, right: f32, cy: f32, text: &str, format: &IDWrit
 pub fn verdict_text(rec: &Record) -> Option<(String, u32)> {
     let verdict = rec.s("verdict")?;
     Some(match verdict {
-        "frame cap" => (rec.s("cap").map_or("Frame cap".into(), |c| format!("{c} fps cap")), soft()),
+        "frame cap" => ("FPS limit".into(), soft()),
         "vsync" => ("VSync".into(), soft()),
         "GPU bound" => (verdict.into(), gpu_color()),
         "CPU bound" => (verdict.into(), cpu_color()),
@@ -135,11 +145,12 @@ pub fn verdict_text(rec: &Record) -> Option<(String, u32)> {
 }
 
 /// What sets the frame rate and, before the right edge, what holds the GPU back: a pill each, the same in every
-/// widget, the GPU's and the CPU's in their own colours and a limit in the warning's. Returns the left edge.
+/// widget, the GPU's and the CPU's in their own colours and a limit in the warning's. The power limit is where a
+/// busy card normally sits, so the yellow watts alone show it. Returns the left edge.
 pub unsafe fn bottleneck(p: &Painter, rec: &Record, mut right: f32, cy: f32) -> Result<f32> {
     let Some((label, color)) = verdict_text(rec) else { return Ok(right) };
     let format = &p.gfx.f_note;
-    if let Some(limit) = gpu_limit(rec) {
+    if let Some(limit) = gpu_limit(rec).filter(|l| *l != "power limit") {
         right = pill(p, right, cy, &capitalised(limit), format, th().yellow)? - 6.0;
     }
     pill(p, right, cy, &label, format, color)
@@ -325,6 +336,19 @@ pub fn scroll_points(frames: &VecDeque<(i64, f32)>, end: f64, plot: D2D_RECT_F, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig { failure_persistence: None, ..Default::default() })]
+
+        /// A longer frame never sits lower, none leaves the box, and ordinary ones are drawn to scale.
+        #[test]
+        fn a_long_frame_rises_without_leaving_the_graph(a in 0.0..100.0f32, b in 0.0..100.0f32) {
+            let (short, long) = (rise(a.min(b)), rise(a.max(b)));
+            prop_assert!(short <= long + 1e-6 && (0.0..0.92).contains(&long));
+            prop_assert!(a > 0.65 || rise(a) == a);
+        }
+    }
 
     #[test]
     fn a_scale_shows_the_tallest_frame_and_always_as_many_times() {

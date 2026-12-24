@@ -279,3 +279,41 @@ pub fn running_exes() -> Vec<String> {
     names.dedup();
     names
 }
+
+/// The refresh rate of the display the game is on (`area` is the game's window rectangle, as the
+/// collector reports it), or the primary display when that isn't known. Read at most every 2 s.
+pub fn refresh_hz(area: Option<(i32, i32, i32, i32)>) -> f32 {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{
+        EnumDisplaySettingsW, GetMonitorInfoW, MonitorFromPoint, DEVMODEW, ENUM_CURRENT_SETTINGS, MONITORINFO, MONITORINFOEXW,
+        MONITOR_DEFAULTTOPRIMARY,
+    };
+    use std::time::{Duration, Instant};
+    type Cached = Option<(Instant, Option<(i32, i32, i32, i32)>, f32)>;
+    thread_local! {
+        static CACHE: std::cell::Cell<Cached> = const { std::cell::Cell::new(None) };
+    }
+    CACHE.with(|c| {
+        if let Some((_, _, hz)) = c.get().filter(|(t, a, _)| t.elapsed() < Duration::from_secs(2) && *a == area) {
+            return hz;
+        }
+        let hz = unsafe {
+            // The device name of the monitor under the middle of the game's window.
+            let device = area.and_then(|(l, t, r, b)| {
+                let mut info = MONITORINFOEXW::default();
+                info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+                let monitor = MonitorFromPoint(POINT { x: (l + r) / 2, y: (t + b) / 2 }, MONITOR_DEFAULTTOPRIMARY);
+                GetMonitorInfoW(monitor, &mut info as *mut MONITORINFOEXW as *mut MONITORINFO).as_bool().then_some(info.szDevice)
+            });
+            let name = device.as_ref().map_or(windows::core::PCWSTR::null(), |d| windows::core::PCWSTR(d.as_ptr()));
+            let mut dm = DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, ..Default::default() };
+            if EnumDisplaySettingsW(name, ENUM_CURRENT_SETTINGS, &mut dm).as_bool() && dm.dmDisplayFrequency > 1 {
+                dm.dmDisplayFrequency as f32
+            } else {
+                60.0
+            }
+        };
+        c.set(Some((Instant::now(), area, hz)));
+        hz
+    })
+}

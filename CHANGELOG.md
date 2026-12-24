@@ -2,8 +2,16 @@
 
 ## 0.4
 
+### New
+- **Frame generation without Reflex.** Kasumi now reads the tags that mark generated frames, so real FPS can show for XeSS, FSR and AMD Fluid Motion Frames where the game or driver sends them. Not tested on a real AMD or Intel card yet.
+
 ### Better
 - **The window comes back after an update**, even when Kasumi is set to start in the tray.
+- **Opens a window, quits on close.** Starting Kasumi now shows its window, and closing the window quits it, until you pick *Tray*. Choices you've saved stay; *Reset* gives the new ones.
+- **Fewer warnings.** The *Power limit* and *Voltage limit* labels are gone, since a busy card sits there normally. The watts still turn yellow at the power limit.
+- **A calmer bottom line on the Card.** *Spike* is now a red chip beside the frame time, shown only when a frame hitches.
+- **VSync only means VSync.** Below your monitor's refresh rate, a held frame rate now shows as *FPS limit*.
+- **A steadier frame graph.** One long frame no longer presses the rest of the line to the bottom.
 
 ## 0.3.1
 

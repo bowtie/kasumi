@@ -3,6 +3,8 @@
 //! - Presented frames: DXGI and Direct3D 9 present calls, plus DxgKrnl flips from other APIs
 //!   (Vulkan, OpenGL). With frame generation the generated frames are presented too, so this counts them.
 //! - Real frames: NVIDIA Reflex PC Latency (PCLStats) markers, one simulation start per rendered frame.
+//!   Without them, the frame tags of the Intel-PresentMon provider, with which XeSS, FSR and AMD's driver
+//!   say which frames they generated, on any maker's card.
 //! - CPU busy per real frame: simulation, render submit and present spans per Reflex frame. The idea of
 //!   summing them comes from Special K (no Special K code is used); when the engine runs the game and
 //!   render threads in parallel, the slower thread is used instead of the sum.
@@ -75,6 +77,14 @@ const PCL: &str = "0d216f06-82a6-4d49-bc4f-8f38ae56efab"; // PCLStatsTraceLoggin
 const DXGK: &str = "802ec45a-1e99-4b83-9920-87c98277ba9d"; // Microsoft-Windows-DxgKrnl
 const WIN32K: &str = "8c416c79-d49b-4f01-a467-e56d3aa8234c"; // Microsoft-Windows-Win32k
 const DWM: &str = "9e9bba3c-2e38-40cb-99f4-9e8281425164"; // Microsoft-Windows-Dwm-Core
+const PMON: &str = "ecaa4712-4644-442f-b94c-a32f6cf8a499"; // Intel-PresentMon (frame types)
+
+// Intel-PresentMon event ids, frame type keyword and frame types (PresentMon's Intel_PresentMon.h).
+const PRESENT_FRAME_TYPE: u16 = 1;
+const FLIP_FRAME_TYPE: u16 = 2;
+const PMON_FRAME_TYPES: u64 = 0x1;
+/// Two times this close (100 ns units) are one flip, told twice.
+const SAME_FLIP: i64 = TICKS_PER_SEC / 2000;
 
 // Win32k event ids and TokenState values (PresentMon's Microsoft_Windows_Win32k.h)
 const TOKEN_COMPOSITION_SURFACE: u16 = 201;
@@ -139,11 +149,13 @@ const HWQUEUE_START: u16 = 422;
 const HWQUEUE_STOP: u16 = 423;
 const HWQUEUE_DCSTART: u16 = 424;
 const BLIT_CANCEL: u16 = 501;
+const MMIO_FLIP_MPO3: u16 = 386; // names the present ids the driver reports frame types for
 const DXGK_EVENTS: &[u16] = &[
     VSYNC_DPC, DEVICE_START, DEVICE_STOP, DEVICE_DCSTART, CONTEXT_START, CONTEXT_STOP, CONTEXT_DCSTART, MMIO_FLIP,
     BLIT, FLIP, PRESENT_HISTORY_START, DMA_PACKET_START, DMA_PACKET_INFO, QUEUE_PACKET_START, QUEUE_PACKET_STOP,
     QUEUE_PACKET_START_WAIT, FLIP_MPO, MMIO_FLIP_MPO, INDEPENDENT_FLIP, VSYNC_DPC_MPO, HSYNC_DPC_MPO, HWQUEUE_START,
     HWQUEUE_STOP, HWQUEUE_DCSTART, PRESENT_HISTORY_INFO, PRESENT_HISTORY_DETAILED_START, BLIT_CANCEL,
+    MMIO_FLIP_MPO3,
 ];
 // Keywords Base | Resource | LongHaul | Present. PresentMon never uses the Performance keyword bit.
 const DXGK_KEYWORDS: u64 = 0x0800_0841;
@@ -227,6 +239,7 @@ struct Present {
     runtime_present: bool, // started by a DXGI/D3D9 Present call, not synthesized from a kernel flip
     chain: u64, // the swap chain presented (0: a kernel flip)
     unseen: bool, // Present said nobody can see the frame, so never reaching the screen is no drop
+    generated: bool, // tagged as made by frame generation: no frame of the game's own
     pcl_frame: Option<u64>, // the Reflex frame shown by this present; none for generated frames
     gpu_done: bool, // the frame's GPU work has been added up (see `finish_gpu_frame`)
     // For the frame log:
@@ -251,6 +264,7 @@ impl Present {
             runtime_present,
             chain,
             unseen: false,
+            generated: false,
             pcl_frame: None,
             gpu_done: false,
             stop: None,
@@ -280,6 +294,10 @@ struct Chain {
     anim: VecDeque<(i64, f64)>,      // (screen time, animation error ms) between displayed real frames
     last_anim: Option<(i64, i64)>,   // (screen time, simulation time) of the last displayed real frame
     sync: Option<(u32, bool)>,       // SyncInterval and allow-tearing flag of the latest DXGI present
+    // Frame tags (see `frame_gen_kind`):
+    generated: VecDeque<i64>,            // presents tagged as generated
+    driver_flips: VecDeque<(i64, bool)>, // (screen time, generated) of flips the driver tagged
+    generator: Option<&'static str>,     // whose frame generation tagged the latest generated frame
 }
 
 impl Chain {
@@ -370,6 +388,12 @@ struct State {
     by_thread: FastMap<u32, u64>,
     open_calls: FastMap<u32, OpenCall>, // by thread
     nv: NvFlips,
+    /// Present tags waiting for the Present call on their thread: (time, frame type).
+    present_tags: FastMap<u32, (i64, u8)>,
+    /// By display layer (source << 32 | layer): the present flipped there last, as (driver's present id, present).
+    layers: FastMap<u64, (u64, u64)>,
+    /// Flip tags that came before the flip they belong to, by layer: (driver's present id, screen time, frame type).
+    flip_tags: FastMap<u64, Vec<(u64, i64, u8)>>,
     by_seq: FastMap<u32, Vec<u64>>,
     // GPU path
     devices: FastMap<u64, u64>, // hDevice -> adapter
@@ -452,6 +476,8 @@ enum DxgkEvent {
     IndependentFlip { seq: u32 },
     MmioFlipMpo { seq: u32, status: Option<u32> },
     VsyncDpc { seq: u32 },
+    /// The driver's present id of each plane of a flip, as (layer, id).
+    FlipPlanes { seq: u32, planes: Vec<(u64, u64)> },
     SyncDpcMpo { seqs: Vec<u32>, multi: bool },
     DeviceStart { adapter: u64, dev: u64 },
     DeviceStop { dev: u64 },
@@ -812,7 +838,9 @@ impl State {
         let c = p.chains.entry(chain).or_default();
         let prev_stop = c.last_present_stop.take();
         // A stop more than a second ago is from before a pause (loading, alt-tab): no frame in between.
-        if let Some(stop) = prev_stop.filter(|&s| ts >= s && ts - s < TICKS_PER_SEC) {
+        // A generated frame takes the CPU no time of the game's.
+        let generated = self.presents[&id].generated;
+        if let Some(stop) = prev_stop.filter(|&s| !generated && ts >= s && ts - s < TICKS_PER_SEC) {
             let ms = (ts - stop) as f64 / TICKS_PER_MS;
             c.cpu_busy.push_back((ts, ms));
             trim_pairs(&mut c.cpu_busy, ts);
@@ -832,6 +860,11 @@ impl State {
         let p = self.procs.entry(pid).or_default();
         let c = p.chains.entry(chain).or_default();
         if result & 0x8000_0000 == 0 {
+            // The game's next frame starts where its own last one ended, not a generated one.
+            if pres.generated {
+                c.last_present_stop = call.prev_stop;
+                return;
+            }
             c.last_present_stop = Some(ts);
             c.stops.push_back(ts);
             trim(&mut c.stops, ts);
@@ -841,6 +874,7 @@ impl State {
         c.last_present_stop = call.prev_stop;
         c.presents.retain(|&t| t != start);
         c.cpu_busy.retain(|&(t, _)| t != start);
+        c.generated.retain(|&t| t != start);
         let frame = pres.pcl_frame;
         p.pcl_pending = p.pcl_pending.or(frame);
         self.presents.remove(&call.id);
@@ -858,10 +892,19 @@ impl State {
         let p = self.procs.entry(pid).or_default();
         present.pcl_frame = p.pcl_pending.take();
         p.pcl_linked |= present.pcl_frame.is_some();
+        // A tag from over a second ago was for a present that never came.
+        let tag = self.present_tags.remove(&tid).filter(|&(at, _)| ts - at < TICKS_PER_SEC);
+        let generator = tag.and_then(|(_, kind)| frame_gen_kind(kind));
+        present.generated = generator.is_some();
         self.presents.insert(id, present);
         let c = p.chains.entry(chain).or_default();
         c.presents.push_back(ts);
         trim(&mut c.presents, ts);
+        if generator.is_some() {
+            c.generator = generator;
+            c.generated.push_back(ts);
+            trim(&mut c.generated, ts);
+        }
         // Another swap chain takes over only when it clearly presents more, so two alike don't alternate.
         if chain != p.main {
             let count = c.recent(ts);
@@ -966,7 +1009,7 @@ impl State {
             return;
         }
         p.screen = Some(ts);
-        let (pid, start, chain, frame) = (p.pid, p.start, p.chain, p.pcl_frame);
+        let (pid, start, chain, frame, generated) = (p.pid, p.start, p.chain, p.pcl_frame, p.generated);
         let proc_ = self.procs.entry(pid).or_default();
         let c = proc_.chains.entry(chain).or_default();
         // The simulation start of the frame on screen: the Reflex frame its present was marked with (a
@@ -978,6 +1021,7 @@ impl State {
             let before = |q: &VecDeque<i64>| q.iter().copied().filter(|&t| t <= start).max();
             before(&proc_.sim_starts).or_else(|| before(&c.stops))
         };
+        let sim = sim.filter(|_| !generated);
         // PC latency. An input whose frame was never shown waits for the next frame that is.
         if let (Some(frame), Some(sim)) = (frame, sim) {
             let mut input = None;
@@ -1020,6 +1064,48 @@ impl State {
         for dep in self.dependents.remove(&id).unwrap_or_default() {
             self.set_screen(dep, ts);
         }
+    }
+
+    // ---- Frame tags ----
+
+    /// The driver says what it flipped on a display layer: its own present id, the screen time, the frame type.
+    fn flip_tag(&mut self, layer: u64, present_id: u64, at: i64, kind: u8) {
+        match self.layers.get(&layer) {
+            Some(&(id, pres)) if id == present_id => self.tagged_flip(pres, at, kind),
+            _ => {
+                // The tag can come before the flip's own event: kept until that does.
+                let waiting = self.flip_tags.entry(layer).or_default();
+                waiting.push((present_id, at, kind));
+                if waiting.len() > 16 {
+                    waiting.remove(0);
+                }
+            }
+        }
+    }
+
+    fn flip_planes(&mut self, seq: u32, planes: Vec<(u64, u64)>) {
+        let Some(pres) = self.shown_by_seq(seq) else { return };
+        for (layer, present_id) in planes {
+            self.layers.insert(layer, (present_id, pres));
+            for (id, at, kind) in self.flip_tags.remove(&layer).unwrap_or_default() {
+                if id == present_id {
+                    self.tagged_flip(pres, at, kind);
+                }
+            }
+        }
+    }
+
+    /// A frame the driver put on screen for this present: its own, or one it made up.
+    fn tagged_flip(&mut self, pres: u64, at: i64, kind: u8) {
+        let Some(p) = self.presents.get(&pres) else { return };
+        let Some(c) = self.procs.get_mut(&p.pid).and_then(|proc_| proc_.chains.get_mut(&p.chain)) else { return };
+        if c.driver_flips.iter().rev().any(|f| (f.0 - at).abs() < SAME_FLIP) {
+            return;
+        }
+        let generator = frame_gen_kind(kind);
+        c.generator = generator.or(c.generator);
+        c.driver_flips.push_back((at, generator.is_some()));
+        trim_pairs(&mut c.driver_flips, at);
     }
 
     // ---- DWM composition ----
@@ -1194,6 +1280,13 @@ impl State {
         self.presents.retain(|_, p| p.start >= cutoff);
         let presents = &self.presents;
         self.by_thread.retain(|_, id| presents.contains_key(id));
+        self.layers.retain(|_, (_, id)| presents.contains_key(id));
+        let now = self.now;
+        self.present_tags.retain(|_, (at, _)| now - *at < TICKS_PER_SEC);
+        self.flip_tags.retain(|_, tags| {
+            tags.retain(|t| now - t.1 < TICKS_PER_SEC);
+            !tags.is_empty()
+        });
         self.win32k_tokens.retain(|_, id| presents.contains_key(id));
         self.win32k_seen.retain(|id| presents.contains_key(id));
         self.dxgk_tokens.retain(|_, (id, _)| presents.contains_key(id));
@@ -1459,6 +1552,7 @@ impl State {
                 }
             }
             DxgkEvent::VsyncDpc { seq } => self.screen_by_seq(seq, ts),
+            DxgkEvent::FlipPlanes { seq, planes } => self.flip_planes(seq, planes),
             DxgkEvent::SyncDpcMpo { seqs, multi } => {
                 for seq in seqs {
                     // The plain vsync event usually came first and set the screen time already.
@@ -1785,6 +1879,8 @@ pub struct Stats {
     pub real_fps: Option<usize>,
     /// Whether frame generation runs right now, and since when at the latest (see `generating`).
     pub generating: Option<(bool, i64)>,
+    /// Whose frame generation the frames are tagged with ("XeSS", "FSR" or "AFMF"), while generated ones come.
+    pub generator: Option<&'static str>,
     /// Whether any process has sent Reflex markers since the start.
     pub reflex_seen: bool,
     pub displayed_fps: usize,
@@ -1816,6 +1912,8 @@ pub struct Stats {
     /// SyncInterval of the game's latest present, and whether it allowed tearing.
     pub sync_interval: Option<u32>,
     pub allow_tearing: bool,
+    /// The refresh rate of the game's monitor, where the caller knows it (see `at_refresh`).
+    pub refresh_hz: Option<f64>,
     /// Displayed frames over the last 3 s, oldest first (presented frames if none were displayed), as
     /// (when the frame ended, ms since the one before). For the frame-time graph. Times are the events'
     /// own (100 ns units since 1601, UTC: the system clock), so a frame has the same one every tick.
@@ -1861,8 +1959,9 @@ impl Stats {
         };
         // Nothing holds a game under 15 fps on purpose: then it is loading or compiling shaders.
         let gpu_idle = frame_ms > 0.0 && frame_ms < 1000.0 / 15.0 && self.gpu_ms < frame_ms * idle;
-        // With vsync on (a sync interval of 1 or more) an idle GPU is the display's pacing: say so.
-        let vsync = self.sync_interval.is_some_and(|i| i > 0) && !self.allow_tearing;
+        // With vsync on (a sync interval of 1 or more) an idle GPU is the display's pacing: say so. Below the
+        // display's own rate something else holds the game, and the rules for a cap apply.
+        let vsync = self.sync_interval.is_some_and(|i| i > 0) && !self.allow_tearing && self.at_refresh();
         // With frame generation the rate a limiter holds is the presented one (an external limiter such as
         // RTSS caps what is presented), while the real frames land on round numbers by chance (72 of 144).
         let framegen = self.frame_gen_ratio().is_some_and(|r| r > 1.05);
@@ -1878,6 +1977,20 @@ impl Stats {
         } else {
             "balanced"
         })
+    }
+
+    /// Whether frames are presented as fast as the display takes them: at its refresh rate (every second or third
+    /// one with a longer sync interval), or just under it where Reflex holds a game inside the VRR range.
+    /// True where the refresh rate is not known.
+    fn at_refresh(&self) -> bool {
+        let (Some(hz), Some(interval)) = (self.refresh_hz, self.sync_interval.filter(|&i| i > 0)) else { return true };
+        if self.present_avg_ms <= 0.0 {
+            return true;
+        }
+        let rate = 1000.0 / self.present_avg_ms;
+        let full = hz / f64::from(interval);
+        let near = |target: f64| (rate - target).abs() <= target * 0.015;
+        near(full) || near(full - full * full / 3600.0)
     }
 
     /// Whether the last second's present gaps look held by a limiter: steady, and almost none shorter than
@@ -1910,7 +2023,12 @@ impl Stats {
     /// thread time is an average, so the frames' own times all shrink by the same factor.
     pub fn apply_thread_load(&mut self, share: f64) {
         let Some(c) = self.cpu.as_mut().filter(|c| c.limiter == "present timing") else { return };
-        let ran = share * self.present_avg_ms;
+        // With tagged generated frames among the presents, the thread's time is per frame of the game's own.
+        let frame = match self.real_fps {
+            Some(real) if self.generator.is_some() && real > 0 => 1000.0 / real as f64,
+            _ => self.present_avg_ms,
+        };
+        let ran = share * frame;
         if ran <= 0.0 || ran >= c.ms {
             return;
         }
@@ -1949,6 +2067,102 @@ impl Stats {
 /// Locks the state; a panic in another thread does not stop the statistics.
 fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
     state.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whose frame generation a frame type names; None for the game's own frames (and repeats of them).
+fn frame_gen_kind(kind: u8) -> Option<&'static str> {
+    match kind {
+        50 => Some("XeSS"),
+        100 => Some("AFMF"),
+        101 => Some("FSR"),
+        _ => None,
+    }
+}
+
+/// An Intel-PresentMon frame type event.
+#[derive(Debug, PartialEq)]
+enum FrameTag {
+    /// Sent on the presenting thread right before the Present call of the frame.
+    Present { kind: u8 },
+    /// Sent by a driver that flips frames itself. `at`: the screen time (performance counter), if it says one.
+    Flip { layer: u64, present_id: u64, kind: u8, at: Option<u64> },
+}
+
+/// A display layer's key: the video output and the plane on it.
+fn layer_key(source: u32, layer: u32) -> u64 {
+    u64::from(source) << 32 | u64::from(layer)
+}
+
+/// Reads a frame tag from its packed fields; another size or version is not read.
+fn read_frame_tag(id: u16, version: u8, data: &[u8]) -> Option<FrameTag> {
+    let u32_at = |o: usize| u32::from_ne_bytes(data[o..o + 4].try_into().unwrap());
+    let u64_at = |o: usize| u64::from_ne_bytes(data[o..o + 8].try_into().unwrap());
+    match (id, version, data.len()) {
+        // FrameId, FrameType (and in version 1 the game's frame id).
+        (PRESENT_FRAME_TYPE, 0, 5) | (PRESENT_FRAME_TYPE, 1, 9) => Some(FrameTag::Present { kind: data[4] }),
+        // VidPnSourceId, LayerIndex, PresentId, FrameType (and in version 1 the screen time).
+        (FLIP_FRAME_TYPE, 0, 17) | (FLIP_FRAME_TYPE, 1, 25) => {
+            let at = (version == 1).then(|| u64_at(17));
+            Some(FrameTag::Flip { layer: layer_key(u32_at(0), u32_at(4)), present_id: u64_at(8), kind: data[16], at })
+        }
+        _ => None,
+    }
+}
+
+fn on_frame_tag(state: Arc<Mutex<State>>) -> impl FnMut(&EventRecord, &SchemaLocator) + Send + Sync + 'static {
+    move |rec: &EventRecord, _: &SchemaLocator| {
+        let Some(tag) = read_frame_tag(rec.event_id(), rec.version(), unsafe { event_user_data(rec) }) else { return };
+        let ts = rec.raw_timestamp();
+        match tag {
+            FrameTag::Present { kind } => {
+                let mut s = lock(&state);
+                s.arrived(ts);
+                s.present_tags.insert(rec.thread_id(), (ts, kind));
+            }
+            FrameTag::Flip { layer, present_id, kind, at } => {
+                // A screen time of zero is a frame made but never shown.
+                if at == Some(0) {
+                    return;
+                }
+                let at = at.map_or(ts, from_qpc);
+                if (at - ts).abs() > TICKS_PER_SEC {
+                    return;
+                }
+                let mut s = lock(&state);
+                s.arrived(ts);
+                s.flip_tag(layer, present_id, at, kind);
+            }
+        }
+    }
+}
+
+/// A property of an event by name, arrays whole, as its bytes.
+fn property(rec: &EventRecord, name: &str) -> Option<Vec<u8>> {
+    use windows::Win32::System::Diagnostics::Etw::{PROPERTY_DATA_DESCRIPTOR, TdhGetProperty, TdhGetPropertySize};
+    let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    let which = [PROPERTY_DATA_DESCRIPTOR { PropertyName: name.as_ptr() as u64, ArrayIndex: u32::MAX, Reserved: 0 }];
+    let raw = event_record_raw(rec);
+    let mut size = 0u32;
+    if unsafe { TdhGetPropertySize(raw, None, &which, &mut size) } != 0 {
+        return None;
+    }
+    let mut data = vec![0u8; size as usize];
+    (unsafe { TdhGetProperty(raw, None, &which, &mut data) } == 0).then_some(data)
+}
+
+/// MMIOFlipMultiPlaneOverlay3: the driver's present id per plane of a flip. Its arrays are as long as the
+/// planes, so its fields are asked for by name. Older versions lack them.
+fn read_flip_planes(rec: &EventRecord) -> Option<DxgkEvent> {
+    if rec.version() < 8 {
+        return None;
+    }
+    let u32s = |b: Vec<u8>| -> Vec<u32> { b.as_chunks::<4>().0.iter().map(|c| u32::from_ne_bytes(*c)).collect() };
+    let source = *u32s(property(rec, "VidPnSourceId")?).first()?;
+    let seq = *u32s(property(rec, "FlipSubmitSequence")?).first()?;
+    let ids = property(rec, "PresentId")?;
+    let layers = u32s(property(rec, "LayerIndex")?);
+    let planes = ids.as_chunks::<8>().0.iter().zip(layers).map(|(id, layer)| (layer_key(source, layer), u64::from_ne_bytes(*id))).collect();
+    Some(DxgkEvent::FlipPlanes { seq, planes })
 }
 
 /// Handles present calls: the `starts` and `stops` event ids of one graphics runtime.
@@ -2084,6 +2298,12 @@ fn on_dxgk(state: Arc<Mutex<State>>) -> impl FnMut(&EventRecord, &SchemaLocator)
             Some(DxgkEvent::BlitCancel)
         } else if id == VSYNC_DPC_MPO || id == HSYNC_DPC_MPO {
             read_sync_dpc(unsafe { event_user_data(rec) }, pointer_size(rec))
+        } else if id == MMIO_FLIP_MPO3 {
+            // Older versions say nothing that is wanted: no parse error.
+            if rec.version() < 8 {
+                return;
+            }
+            read_flip_planes(rec)
         } else if HOT_DXGK.contains(&id) {
             hot.read(rec, id, slow)
         } else {
@@ -2187,6 +2407,14 @@ impl Collector {
             )
             .enable(Provider::by_guid(D3D9).add_filter(EventFilter::ByEventIds(vec![D3D9_PRESENT_START, D3D9_PRESENT_STOP])).add_callback(on_present(state.clone(), &[D3D9_PRESENT_START], &[D3D9_PRESENT_STOP], "D3D9")).build())
             .enable(Provider::by_guid(PCL).add_callback(on_pcl(state.clone())).build())
+            .enable(
+                Provider::by_guid(PMON)
+                    .any(PMON_FRAME_TYPES)
+                    .level(4)
+                    .add_filter(EventFilter::ByEventIds(vec![PRESENT_FRAME_TYPE, FLIP_FRAME_TYPE]))
+                    .add_callback(on_frame_tag(state.clone()))
+                    .build(),
+            )
             .enable(Provider::by_guid(NVDD).add_filter(EventFilter::ByEventIds(vec![NV_FLIP_REQUEST])).add_callback(on_nv(state.clone())).build())
             .enable(
                 Provider::by_guid(DXGK)
@@ -2305,17 +2533,36 @@ impl State {
         // missing. A longer halt is no frame.
         let mut ends: Vec<i64> = c.presents.iter().copied().filter(|&t| t >= from - SLOW_WINDOW).collect();
         ends.sort_unstable();
-        let generating = generating(&ends, &p.sim_starts, now);
+        // Frame tags say outright what is generated; without any, the Reflex markers tell (see `generating`).
+        let tagged = c.generated.iter().copied().filter(|&t| t >= from).count();
+        let extra = c.driver_flips.iter().filter(|f| f.1 && f.0 >= from).count();
+        let first_tagged = c.generated.iter().copied().chain(c.driver_flips.iter().filter(|f| f.1).map(|f| f.0)).filter(|&t| t >= from).min();
+        let generating = match first_tagged {
+            Some(since) => Some((true, since)),
+            None if c.generator.is_some() => Some((false, from)),
+            None => generating(&ends, &p.sim_starts, now),
+        };
+        // Frames on screen: the flips Windows reports, and those only the driver's tags know of.
+        let mut on_screen: Vec<i64> = c.displayed.iter().copied().collect();
+        on_screen.sort_unstable();
+        for &(at, _) in &c.driver_flips {
+            let i = on_screen.partition_point(|&t| t <= at - SAME_FLIP);
+            if on_screen.get(i).is_none_or(|&t| t >= at + SAME_FLIP) {
+                on_screen.insert(i, at);
+            }
+        }
         let mut present_gaps = timed_gaps(&ends);
         present_gaps.retain(|&(end, ms)| end >= from && ms < SLOW_WINDOW as f64 / TICKS_PER_MS);
-        let real = p.sim_starts.iter().filter(|&&t| t >= from).count();
+        let mut real = p.sim_starts.iter().filter(|&&t| t >= from).count();
+        if real == 0 && tagged + extra > 0 {
+            real = recent.len() - tagged.min(recent.len());
+        }
 
-        let mut shown: Vec<i64> = c.displayed.iter().copied().filter(|&t| t >= from).collect();
-        shown.sort_unstable();
+        let shown: Vec<i64> = on_screen.iter().copied().filter(|&t| t >= from).collect();
         let dgaps: Vec<f64> = shown.windows(2).map(|w| (w[1] - w[0]) as f64 / TICKS_PER_MS).collect();
         // Frame times for the graph: displayed frames over `GRAPH_WINDOW`, or presents if none were displayed.
         let graph_from = now - GRAPH_WINDOW;
-        let mut graph_src: Vec<i64> = c.displayed.iter().copied().filter(|&t| t >= graph_from).collect();
+        let mut graph_src: Vec<i64> = on_screen.iter().copied().filter(|&t| t >= graph_from).collect();
         if graph_src.len() < 2 {
             graph_src = c.presents.iter().copied().filter(|&t| t >= graph_from).collect();
         }
@@ -2432,11 +2679,12 @@ impl State {
             gpu: pts(&c.gpu_frames),
         };
         Some(Stats {
-            presented_fps: per_sec(recent.len()),
+            presented_fps: per_sec(recent.len() + extra),
             present_avg_ms: avg(&gaps),
             present_p99_ms: p99(gaps),
             real_fps: (real > 0).then(|| per_sec(real)),
             generating,
+            generator: c.generator.filter(|_| tagged + extra > 0),
             reflex_seen: self.pcl_events > 0,
             displayed_fps: per_sec(shown.len()),
             display_avg_ms: avg(&dgaps),
@@ -2459,6 +2707,7 @@ impl State {
                 Some(newest) if !shown.is_empty() => per_sec(undisplayed.iter().filter(|&&s| s < newest).count()),
                 _ => 0,
             },
+            refresh_hz: None,
             sync_interval: c.sync.map(|s| s.0),
             allow_tearing: c.sync.is_some_and(|s| s.1),
             lost: false,
@@ -2719,6 +2968,7 @@ mod tests {
             present_p99_ms: present_avg_ms,
             real_fps: None,
             generating: None,
+            generator: None,
             reflex_seen: false,
             displayed_fps: 0,
             display_avg_ms: 0.0,
@@ -2744,6 +2994,7 @@ mod tests {
             dropped: 0,
             sync_interval: None,
             allow_tearing: false,
+            refresh_hz: None,
             lost: false,
             frame_times: vec![],
             present_gaps: vec![],
@@ -2957,10 +3208,82 @@ mod tests {
             prop_assert_eq!(stats(frame, frame * other, frame * busy).verdict_after(shown), Some("CPU bound"));
         }
 
+        /// Frames tagged as generated are told from the game's own at any mix, without a single Reflex marker.
+        #[test]
+        fn tagged_frames_split_into_real_and_generated(real in 2..30i64, each in 1..5i64, kind in prop_oneof![Just(50u8), Just(101u8)]) {
+            let mut s = State::default();
+            let start = 100 * TICKS_PER_SEC;
+            let frames = 3 * TICKS_PER_SEC / (real * MS);
+            for n in 0..frames {
+                for i in 0..each {
+                    let t = start + n * real * MS + i * real * MS / each;
+                    s.arrived(t);
+                    s.present_tags.insert(7, (t, if i == 0 { 1 } else { kind }));
+                    s.runtime_present(42, 7, 0, t, "DXGI");
+                    s.present_returned(7, t + MS / 10, 0);
+                }
+            }
+            let st = s.stats(42, false).unwrap();
+            let fps = st.real_fps.map(|r| (st.presented_fps as f64 / r as f64 - each as f64).abs());
+            if each == 1 {
+                prop_assert_eq!((st.real_fps, st.generator), (None, None));
+            } else {
+                prop_assert!(fps.is_some_and(|off| off < 0.2), "{:?} of {} for {}", st.real_fps, st.presented_fps, each);
+                prop_assert_eq!(st.generator, frame_gen_kind(kind));
+                prop_assert_eq!(st.generating.map(|g| g.0), Some(true));
+                // The CPU's time is the game's own frames', not the gap to a generated one.
+                prop_assert!((st.cpu.unwrap().ms - (real as f64 - 0.1)).abs() < 0.01);
+            }
+        }
+
+        /// Whatever order the driver's tags, its flip and the vsync come in, and however often a tag is told,
+        /// each frame it put on screen counts once.
+        #[test]
+        fn frames_the_driver_flips_count_once(order in Just(vec![0usize, 1, 2, 3, 4]).prop_shuffle(), frames in 10..60i64) {
+            let mut s = State::default();
+            let layer = layer_key(0, 0);
+            for n in 0..frames {
+                let t = 100 * TICKS_PER_SEC + n * 16 * MS;
+                s.arrived(t);
+                let id = s.runtime_present(42, 7, 0, t, "DXGI");
+                s.assign_seq(id, n as u32 + 1);
+                let (made_up, own) = (t + 4 * MS, t + 12 * MS);
+                for &step in &order {
+                    match step {
+                        0 => s.flip_planes(n as u32 + 1, vec![(layer, n as u64)]),
+                        1 => s.flip_tag(layer, n as u64, made_up, 100),
+                        2 => s.flip_tag(layer, n as u64, own, 1),
+                        3 => s.flip_tag(layer, n as u64, made_up, 100),
+                        _ => s.screen_by_seq(n as u32 + 1, made_up),
+                    }
+                }
+                let c = &s.procs[&42].chains[&0];
+                prop_assert_eq!(c.driver_flips.iter().rev().take(2).filter(|f| f.1).count(), 1);
+            }
+            s.now = 100 * TICKS_PER_SEC + frames * 16 * MS;
+            let st = s.stats(42, false).unwrap();
+            prop_assert_eq!(st.generator, Some("AFMF"));
+            prop_assert_eq!(st.presented_fps, st.real_fps.unwrap() * 2);
+            prop_assert!((st.display_avg_ms - 8.0).abs() < 0.01, "{}", st.display_avg_ms);
+        }
+
+        /// Only a game that runs at its monitor's rate is said to be held by vsync.
+        #[test]
+        fn vsync_is_named_only_at_the_refresh_rate(hz in prop_oneof![Just(60.0), Just(144.0), Just(240.0)], share in 0.3..1.02f64, seen in 0..5usize) {
+            let shown = [None, Some("vsync"), Some("frame cap"), Some("CPU bound"), Some("GPU bound")][seen];
+            let frame = 1000.0 / (hz * share);
+            let mut st = stats(frame, frame * 0.3, frame * 0.3);
+            (st.sync_interval, st.refresh_hz) = (Some(1), Some(hz));
+            let reflex = hz - hz * hz / 3600.0;
+            let near = |target: f64| (hz * share - target).abs() <= target * 0.015;
+            prop_assert_eq!(st.verdict_after(shown) == Some("vsync"), near(hz) || near(reflex));
+        }
+
         /// Events that are cut short or make no sense are not read past their end.
         #[test]
         fn a_broken_event_is_harmless(data in proptest::collection::vec(prop_oneof![Just(0u8), 0..4u8, any::<u8>()], 0..160), version in 0..3u8) {
             let _ = (read_sync_dpc(&data, 8), read_sync_dpc(&data, 4), read_flip_request(&data, version));
+            let _ = (read_frame_tag(PRESENT_FRAME_TYPE, version, &data), read_frame_tag(FLIP_FRAME_TYPE, version, &data));
         }
     }
 }

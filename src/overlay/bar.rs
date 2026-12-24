@@ -94,6 +94,8 @@ pub struct BarState {
     slides: Slides<Option<BarGroup>>,
     /// How far the GPU and CPU limit highlights have faded in (0 to 1).
     limit: [f32; 2],
+    /// How far the Card's spike chip has faded in (0 to 1), and the frame time it names.
+    chip: (f32, f32),
     warnings: Vec<Warning>,
 }
 
@@ -104,16 +106,24 @@ impl BarState {
         self.drawn_at.replace(now).map_or(1.0, |t| now.duration_since(t).as_secs_f32().min(0.034))
     }
 
-    /// Fades the limit highlights towards `verdict`, for the Card. Returns how far the GPU's and the CPU's are lit,
-    /// and whether they still fade.
-    pub fn light(&mut self, verdict: Option<&str>) -> ([f32; 2], bool) {
+    /// Fades the limit highlights towards `verdict` and the spike chip towards `spike` (a hitch's frame time), for the
+    /// Card. Returns how far the GPU's and the CPU's are lit, how far the chip shows and with what time (the last one
+    /// while it fades out), and whether any still fades.
+    pub fn light(&mut self, verdict: Option<&str>, spike: Option<f32>) -> ([f32; 2], (f32, f32), bool) {
         let dt = self.tick(Instant::now());
-        let fading = self.step_limits(verdict, dt);
-        (self.limit.map(smoothstep), fading)
+        let mut fading = self.step_limits(verdict, dt);
+        let step = dt / BAR_WARN_FADE.as_secs_f32();
+        let (shows, ms) = &mut self.chip;
+        *ms = spike.unwrap_or(*ms);
+        let target = if spike.is_some() { 1.0 } else { 0.0 };
+        *shows = if target > *shows { (*shows + step).min(1.0) } else { (*shows - step).max(0.0) };
+        fading |= *shows != target;
+        (self.limit.map(smoothstep), (smoothstep(*shows), *ms), fading)
     }
 
     pub fn clear_warnings(&mut self) {
         self.warnings.clear();
+        self.chip = (0.0, 0.0);
     }
 
     /// Fades the limit highlights on the GPU and CPU chips, nothing moving. Returns whether they still fade.
