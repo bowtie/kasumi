@@ -18,7 +18,13 @@ fn stat_chip(cfg: &Config, group: BarGroup, limit: f32) -> Div {
         .min_w(px(0.0))
         .justify_center()
         .items_baseline()
-        .child(text(value, NUM_PX, FontWeight::SEMIBOLD, if lit > 0.5 { on_chip() } else { bright() }))
+        .map(|d| {
+            let number = |t| text(t, NUM_PX, FontWeight::SEMIBOLD, if lit > 0.5 { on_chip() } else { bright() });
+            match value.split_once(" / ").filter(|_| cfg.bar_tags) {
+                Some((a, b)) => d.child(number(a)).child(text("/", NUM_PX, FontWeight::SEMIBOLD, unit()).mx(sp(SLASH_PAD))).child(number(b)),
+                None => d.child(number(value)),
+            }
+        })
         .when(!unit_text.is_empty(), |d| d.child(text(unit_text, TINY_PX, FontWeight::MEDIUM, if lit > 0.5 { on_chip() } else { unit() }).ml(sp(UNIT_GAP))));
     if cfg.bar_tags {
         let api = matches!(group, BarGroup::Api);

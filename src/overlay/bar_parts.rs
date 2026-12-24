@@ -16,7 +16,7 @@ pub enum BarKind {
     Badge,
     /// A name (the piece's text) and its value. `strength` (0 to 1) lights the piece up, for a limit, so it says
     /// it without changing shape.
-    Split { tail: String, tail_color: u32, strength: f32 },
+    Split { tail: String, tail_color: u32, strength: f32, warned: f32 },
 }
 
 #[derive(Clone)]
@@ -28,7 +28,7 @@ pub struct BarPiece {
 
 /// A name and its value (see `BarKind::Split`). `strength`: how far a limit has lit it up.
 pub fn chip(name: &str, value: String, color: u32, value_color: u32, strength: f32) -> BarPiece {
-    BarPiece { kind: BarKind::Split { tail: value, tail_color: value_color, strength }, ..badge(name, color) }
+    BarPiece { kind: BarKind::Split { tail: value, tail_color: value_color, strength, warned: 0.0 }, ..badge(name, color) }
 }
 
 pub fn badge(text: &str, color: u32) -> BarPiece {
@@ -61,6 +61,9 @@ pub struct Parts<'a> {
 impl Parts<'_> {
     /// The width of a value: its number in `font`, then its unit.
     pub unsafe fn value_width(&self, value: &str, font: &IDWriteTextFormat) -> Result<f32> {
+        if let Some((a, b)) = value.split_once(" / ").filter(|_| self.tags) {
+            return Ok(self.p.width(a, font)? + self.p.width("/", font)? + 2.0 * SLASH_PAD + self.p.width(b, font)?);
+        }
         let (n, u) = split_unit(value);
         Ok(self.p.width(n, font)? + if u.is_empty() { 0.0 } else { UNIT_GAP + self.p.width(u, &self.p.gfx.bar.tiny)? })
     }
@@ -69,6 +72,12 @@ impl Parts<'_> {
     pub unsafe fn value(&self, value: &str, font: &IDWriteTextFormat, x: f32, cy: f32, color: u32, unit_color: u32) -> Result<()> {
         let (n, u) = split_unit(value);
         let base = self.p.baseline(font, cy)?;
+        if let Some((a, b)) = value.split_once(" / ").filter(|_| self.tags) {
+            let slash = self.p.crisp(a, font, x, base, color)? + SLASH_PAD;
+            let second = self.p.crisp("/", font, slash, base, unit_color)? + SLASH_PAD;
+            self.p.crisp(b, font, second, base, color)?;
+            return Ok(());
+        }
         let right = self.p.crisp(n, font, x, base, color)?;
         if !u.is_empty() {
             self.p.crisp(u, &self.p.gfx.bar.tiny, right + UNIT_GAP, base, unit_color)?;
@@ -84,8 +93,10 @@ impl Parts<'_> {
 
     /// The background of a chip: its first `head` in its colour, the rest in a tint of it. A limit fills all of it
     /// with the colour, by `strength`.
-    pub unsafe fn plate(&self, pill: D2D_RECT_F, head: f32, color: u32, strength: f32) -> Result<()> {
+    pub unsafe fn plate(&self, pill: D2D_RECT_F, head: f32, color: u32, strength: f32, warned: f32) -> Result<()> {
         let (p, (name_a, value_a)) = (self.p, CHIP_FILL);
+        // Gone behind a warning, whose red or yellow is hard to read on it.
+        let value_a = value_a * (1.0 - warned);
         let pill = p.snapped(pill);
         p.rounded(pill, CHIP.1, color, value_a + (1.0 - value_a) * strength)?;
         // Lit all the way, it is one shape.
@@ -107,7 +118,7 @@ impl Parts<'_> {
             BarKind::Badge if self.tags => name + 2.0 * TAG_PAD,
             BarKind::Split { tail, .. } if self.tags => name + 2.0 * TAG_PAD + TAG_SPACE + self.value_width(tail, &fonts.num)?,
             BarKind::Badge => name + 2.0 * CHIP_PAD,
-            BarKind::Split { tail, .. } => name + self.value_width(tail, &fonts.num)? + 4.0 * CHIP_PAD,
+            BarKind::Split { tail, .. } => name + self.value_width(tail, &fonts.num)? + 2.0 * (CHIP_PAD + CHIP_VALUE_PAD),
         })
     }
 
@@ -122,13 +133,13 @@ impl Parts<'_> {
         }
         let head = self.p.width(&piece.text, &fonts.tag)? + 2.0 * CHIP_PAD;
         let pill = rect(x, cy - CHIP.0 / 2.0, x + width, cy + CHIP.0 / 2.0);
-        let strength = if let BarKind::Split { strength, .. } = piece.kind { strength } else { 0.0 };
-        self.plate(pill, head, color, strength)?;
+        let (strength, warned) = if let BarKind::Split { strength, warned, .. } = piece.kind { (strength, warned) } else { (0.0, 0.0) };
+        self.plate(pill, head, color, strength, warned)?;
         self.line(&piece.text, &fonts.tag, x + CHIP_PAD, cy, on_chip())?;
         if let BarKind::Split { tail, tail_color, .. } = &piece.kind {
             // As dark as the name where a limit fills the chip.
             let dark = |from| mix_rgb(from, on_chip(), strength);
-            self.value(tail, &fonts.num, x + head + CHIP_PAD, cy, dark(*tail_color), dark(unit()))?;
+            self.value(tail, &fonts.num, x + head + CHIP_VALUE_PAD, cy, dark(*tail_color), dark(unit()))?;
         }
         Ok(())
     }

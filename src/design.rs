@@ -13,9 +13,13 @@ pub struct BarSizes {
     pub radius: f32,
 }
 
-/// A chip: its height, its corners, and the room on each side of its name and its value.
+/// A chip: its height, its corners, and the room on each side of its name.
 pub const CHIP: (f32, f32) = (24.0, 7.0);
 pub const CHIP_PAD: f32 = 7.0;
+/// The room on each side of a chip's value.
+pub const CHIP_VALUE_PAD: f32 = 5.0;
+/// The room on each side of the slash between two numbers, in the newer look.
+pub const SLASH_PAD: f32 = 4.0;
 /// How strong a chip's colour is behind its name and behind its value.
 pub const CHIP_FILL: (f32, f32) = (0.9, 0.18);
 /// The newer look (`Config::bar_tags`): a name's tag (its height and corners), the room on each side of the name in it,
@@ -77,12 +81,12 @@ pub const GROUPS: [BarGroup; 9] = {
 
 /// The space between the groups `a` and `b`, which stand side by side: those that belong together are closer.
 pub fn gap(a: BarGroup, b: BarGroup, cfg: &Config) -> f32 {
-    let (near, far) = if cfg.bar_tags { (8.0, 19.0) } else { (4.0, 12.0) };
-    let apart = if family(a) == family(b) { near } else { far };
-    apart + lit_room(a, cfg)
+    let (near, far) = if cfg.bar_tags { (13.0, 19.0) } else { (4.0, 12.0) };
+    // Within a family there is room for a limit's fill already.
+    if family(a) == family(b) { near } else { far + lit_room(a, cfg) }
 }
 
-/// The room after `g` that a limit's fill reaches into, whatever comes there, the next chip or the Bar's end. It is
+/// The room after `g` that a limit's fill reaches into, before a line or the Bar's end. It is
 /// always there, so nothing moves when the chip lights.
 pub fn lit_room(g: BarGroup, cfg: &Config) -> f32 {
     let lights = cfg.bar_tags && cfg.marks_limit() && matches!(g, BarGroup::Gpu | BarGroup::Cpu);
@@ -130,9 +134,13 @@ pub fn group_width(g: BarGroup, cfg: &Config) -> f32 {
         return wide(name, TAG_PX) + 2.0 * pad;
     }
     let unit_w = if unit.is_empty() { 0.0 } else { UNIT_GAP + wide(unit, TINY_PX) };
-    let text = wide(name, TAG_PX) + wide(value, NUM_PX) + unit_w;
+    let number = match value.split_once(" / ").filter(|_| cfg.bar_tags) {
+        Some((a, b)) => wide(a, NUM_PX) + wide("/", NUM_PX) + 2.0 * SLASH_PAD + wide(b, NUM_PX),
+        None => wide(value, NUM_PX),
+    };
+    let text = wide(name, TAG_PX) + number + unit_w;
     if !cfg.bar_tags {
-        return text + 4.0 * CHIP_PAD;
+        return text + 2.0 * (CHIP_PAD + CHIP_VALUE_PAD);
     }
     text + 2.0 * TAG_PAD + TAG_SPACE
 }

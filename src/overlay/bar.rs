@@ -38,6 +38,9 @@ pub const BAR_LIMIT_FADE: Duration = Duration::from_millis(220);
 /// How quickly a group follows its text's width, a part per second: most of the way in a fifth of a second.
 const BAR_FIT_RATE: f32 = 11.0;
 
+/// How long a group keeps the room of a longer text, so a figure that goes back and forth (99%, 100%) moves nothing.
+const BAR_HOLD: Duration = Duration::from_secs(2);
+
 /// How long a Bar group takes to grow in or shrink out.
 pub const BAR_ANIM: Duration = Duration::from_millis(400);
 
@@ -60,8 +63,9 @@ fn toward(now: f32, target: f32, step: f32) -> f32 {
 /// The room a group has: the width it heads for and the width drawn.
 struct Fit {
     group: BarGroup,
-    target: f32,
     width: f32,
+    /// The widths its text took in the last `BAR_HOLD` that no later one reached, widest first.
+    recent: std::collections::VecDeque<(Instant, f32)>,
 }
 
 /// How far a chip (a group's piece) has faded to its warning colour, and that colour.
@@ -151,7 +155,7 @@ impl BarState {
         let mut fading = false;
         for (group, pieces) in groups {
             for (i, piece) in pieces.iter_mut().enumerate() {
-                let BarKind::Split { tail_color, .. } = &mut piece.kind else { continue };
+                let BarKind::Split { tail_color, warned, .. } = &mut piece.kind else { continue };
                 let warn = [th().red, th().yellow].contains(tail_color).then_some(*tail_color);
                 let k = self.warnings.iter().position(|w| w.group == *group && w.piece == i).unwrap_or_else(|| {
                     self.warnings.push(Warning { group: *group, piece: i, faded: 0.0, color: th().red });
@@ -166,7 +170,8 @@ impl BarState {
                     w.faded = (w.faded - step).max(0.0);
                     fading |= w.faded != 0.0;
                 }
-                *tail_color = mix_rgb(base, w.color, smoothstep(w.faded));
+                *warned = smoothstep(w.faded);
+                *tail_color = mix_rgb(base, w.color, *warned);
             }
         }
         fading
@@ -202,20 +207,27 @@ impl BarState {
         self.groups = next;
     }
 
-    /// Each group fits its text (`text_w` wide), gliding to it as soon as a digit comes or goes. Returns the group's width
-    /// and whether it still glides.
-    fn fit(&mut self, group: BarGroup, text_w: f32, dt: f32) -> (f32, bool) {
-        let Some(f) = self.fits.iter_mut().find(|f| f.group == group) else {
-            self.fits.push(Fit { group, target: text_w, width: text_w });
-            return (text_w, false);
-        };
-        f.target = text_w;
-        f.width += (f.target - f.width) * (1.0 - (-BAR_FIT_RATE * dt).exp());
-        let easing = (f.target - f.width).abs() >= 0.25;
-        if !easing {
-            f.width = f.target;
+    /// Each group fits its text (`text_w` wide). It grows at once, and glides back once the room has not been needed for
+    /// `BAR_HOLD`. Returns the group's width and whether it still has room to give back.
+    fn fit(&mut self, group: BarGroup, text_w: f32, dt: f32, now: Instant) -> (f32, bool) {
+        let i = self.fits.iter().position(|f| f.group == group).unwrap_or_else(|| {
+            self.fits.push(Fit { group, width: text_w, recent: Default::default() });
+            self.fits.len() - 1
+        });
+        let f = &mut self.fits[i];
+        while f.recent.front().is_some_and(|r| now.duration_since(r.0) >= BAR_HOLD) {
+            f.recent.pop_front();
         }
-        (f.width, easing)
+        while f.recent.back().is_some_and(|r| r.1 <= text_w) {
+            f.recent.pop_back();
+        }
+        f.recent.push_back((now, text_w));
+        let target = f.recent[0].1;
+        f.width += (target - f.width) * (1.0 - (-BAR_FIT_RATE * dt).exp());
+        if f.width < target || f.width - target < 0.25 {
+            f.width = target;
+        }
+        (f.width, f.width != text_w)
     }
 }
 
@@ -260,6 +272,20 @@ fn gap_before(shown: &[Shown], i: usize, cfg: &Config) -> f32 {
         open *= 1.0 - k;
     }
     space
+}
+
+/// How much of a line stands before the group at `i` (0 to 1): all of it where the group before is of another family,
+/// part of it while that one comes or goes.
+fn parted(shown: &[Shown], i: usize) -> f32 {
+    let (mut line, mut open) = (0.0, 1.0);
+    for before in shown[..i].iter().rev() {
+        let k = ease(before.progress);
+        if family(before.group) != family(shown[i].group) {
+            line += open * k;
+        }
+        open *= 1.0 - k;
+    }
+    line
 }
 
 /// The Bar's groups as they stand this time.
@@ -316,7 +342,7 @@ pub unsafe fn lay_out(gfx: &Gfx, rec: &Record, hist: &mut History, cfg: &Config)
             for piece in &pieces {
                 text_w += parts.width(piece)?;
             }
-            let (width, easing) = bar.fit(group, text_w, dt);
+            let (width, easing) = bar.fit(group, text_w, dt, Instant::now());
             animating |= easing || progress < 1.0;
             shown.push(Shown { group, progress, pieces, width });
         }
@@ -359,14 +385,15 @@ pub unsafe fn draw_figures(gfx: &Gfx, cfg: &Config, laid: &Laid) -> Result<()> {
     if cfg.bar_tags {
         for i in 1..laid.shown.len() {
             let s = &laid.shown[i];
-            if family(s.group) == family(laid.shown[i - 1].group) {
+            let line = parted(&laid.shown, i);
+            if line == 0.0 {
                 continue;
             }
             // In the middle of what shows as space before the group: a limit's fill takes some of it.
             let filled = laid.shown[i - 1].pieces.iter().map(|p| if let BarKind::Split { strength, .. } = p.kind { strength * LIT_END } else { 0.0 }).fold(0.0, f32::max);
             let x = (sizes.pad + laid.at[i] - (gap_before(&laid.shown, i, cfg) - filled) / 2.0).round();
-            let line = rect(x, cy - DIVIDER.0 / 2.0, x + 1.0, cy + DIVIDER.0 / 2.0);
-            p.rounded(line, 0.0, th().text, DIVIDER.1 * ease(s.progress) * laid.seen[i])?;
+            let bounds = rect(x, cy - DIVIDER.0 / 2.0, x + 1.0, cy + DIVIDER.0 / 2.0);
+            p.rounded(p.snapped(bounds), 0.0, th().text, DIVIDER.1 * line * ease(s.progress) * laid.seen[i])?;
         }
     }
     let others = (0..laid.shown.len()).filter(|i| laid.lead != Some(*i));
@@ -428,6 +455,25 @@ mod tests {
 
     proptest! {
         #![proptest_config(ProptestConfig { failure_persistence: None, ..Default::default() })]
+
+        /// Whatever widths a figure's text takes and however far apart the draws are: its room always holds the text, and
+        /// everything it needed in the last moments, so it can't go back and forth.
+        #[test]
+        fn a_figures_room_holds_its_text_and_does_not_go_back_and_forth(draws in proptest::collection::vec((20.0f32..90.0, 1u64..700), 1..80)) {
+            let mut bar = BarState::default();
+            let mut now = Instant::now();
+            let mut seen: Vec<(Instant, f32)> = Vec::new();
+            for (text_w, ms) in draws {
+                now += Duration::from_millis(ms);
+                seen.push((now, text_w));
+                let (width, _) = bar.fit(BarGroup::Cpu, text_w, 0.016, now);
+                for (at, needed) in &seen {
+                    if now.duration_since(*at) < BAR_HOLD {
+                        prop_assert!(width >= *needed, "{} wide, needed {} {:?} ago", width, needed, now.duration_since(*at));
+                    }
+                }
+            }
+        }
 
         /// Whatever limits come and go and however far apart the draws are: a highlight never moves away from where
         /// the limit wants it, so one that has arrived holds still.
