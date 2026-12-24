@@ -227,7 +227,7 @@ macro_rules! lucide {
 pub(super) const ICON_FILES: &[(&str, &[u8])] = lucide![
     "layout-dashboard", "sliders-horizontal", "chart-line", "activity", "timer", "droplet", "palette",
     "keyboard", "rotate-ccw", "power",
-    "chevron-down", "chevron-right", "chevron-left", "check", "minus", "x", "grip-vertical", "gamepad-2", "pin", "square", "server", "package", "package-plus", "package-x", "package-open", "package-question-mark", "refresh-cw",
+    "chevron-down", "chevrons-up-down", "chevron-right", "chevron-left", "check", "minus", "x", "grip-vertical", "gamepad-2", "pin", "square", "server", "package", "package-plus", "package-x", "package-open", "package-question-mark", "refresh-cw",
     // Kasumi's own, drawn like the others.
     "shape-card", "shape-bar", "update-arrow", "resize-right", "resize-left", "panel-frame", "panel-divider", "panel-arrow", "panel-drawer",
 ];
@@ -261,6 +261,7 @@ pub(super) fn icon_path(name: &'static str) -> &'static str {
         "power" => "icons/power.svg",
         "chevron_down" => "icons/chevron-down.svg",
         "chevron_left" => "icons/chevron-left.svg",
+        "cycle" => "icons/chevrons-up-down.svg",
         "chevron_right" => "icons/chevron-right.svg",
         "square" => "icons/square.svg",
         "check" => "icons/check.svg",
@@ -451,7 +452,7 @@ impl Flips {
 /// leaves. `id` names it.
 pub(super) fn value_box(id: &'static str, value: &'static str, hex: u32, flip: fn(&mut Config), flips: &Flips, cx: &mut Context<Settings>) -> gpui::Stateful<Div> {
     const H: f32 = 22.0;
-    let line = |text: &'static str, down: f32, seen: f32| div().absolute().left_0().right_0().top(px(down * H * 0.7)).h(px(H)).flex().items_center().justify_center().opacity(seen).child(text);
+    let line = |text: &'static str, down: f32, seen: f32| div().absolute().left_0().right(px(12.0)).top(px(down * H * 0.7)).h(px(H)).flex().items_center().justify_center().opacity(seen).child(text);
     let turning = flips.of(id);
     let t = turning.map_or(1.0, |(_, t)| t);
     div()
@@ -470,6 +471,8 @@ pub(super) fn value_box(id: &'static str, value: &'static str, hex: u32, flip: f
         .text_color(rgb(hex))
         .children(turning.map(|(before, t)| line(before, -t, 1.0 - t)))
         .child(line(value, 1.0 - t, t))
+        // Says that a click takes the next one.
+        .child(div().absolute().right(px(5.0)).top(px((H - 11.0) / 2.0)).opacity(0.7).child(icon("cycle", 11.0, hex)))
         // Nor is the row dragged by it.
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(cx.listener(move |this: &mut Settings, _: &ClickEvent, _, cx| {
