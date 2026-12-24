@@ -18,8 +18,22 @@ fn stat_chip(cfg: &Config, group: BarGroup, limit: f32) -> Div {
         .min_w(px(0.0))
         .justify_center()
         .items_baseline()
-        .child(text(value, NUM_PX, FontWeight::SEMIBOLD, bright()))
-        .when(!unit_text.is_empty(), |d| d.child(text(unit_text, TINY_PX, FontWeight::MEDIUM, unit()).ml(sp(UNIT_GAP))));
+        .child(text(value, NUM_PX, FontWeight::SEMIBOLD, if cfg.bar_tags && lit > 0.5 { on_chip() } else { bright() }))
+        .when(!unit_text.is_empty(), |d| d.child(text(unit_text, TINY_PX, FontWeight::MEDIUM, if cfg.bar_tags && lit > 0.5 { on_chip() } else { unit() }).ml(sp(UNIT_GAP))));
+    if cfg.bar_tags {
+        let api = matches!(group, BarGroup::Api);
+        let tag = h_flex().h(sp(TAG.0)).flex_none().items_center().justify_center().px(sp(TAG_PAD)).rounded(sp(TAG.1)).bg(rgb(color)).child(text(name, TAG_PX, FontWeight::SEMIBOLD, on_chip()));
+        return h_flex()
+            .w_full()
+            .h(sp(CHIP.0))
+            .items_center()
+            .rounded(sp(CHIP.1))
+            .bg(rgb(color).opacity(lit))
+            .pl(sp(LIT_PAD.0 * lit))
+            .pr(sp(LIT_PAD.1 * lit))
+            .child(tag.when(api, |d| d.w_full()))
+            .when(!api, |d| d.child(value.pl(sp(TAG_SPACE))));
+    }
     h_flex()
         .relative()
         .w_full()
@@ -47,7 +61,7 @@ pub(super) fn bar_places(cfg: &Config, shown: &Shown) -> (Vec<(BarGroup, f32)>, 
         let mut left = room;
         for (before, _) in places.iter().rev() {
             let there = shown.room(cfg, *before);
-            x += left * there * gap(*before, g);
+            x += left * there * gap(*before, g, cfg.bar_tags);
             left *= 1.0 - there;
         }
         places.push((g, x));
@@ -74,6 +88,17 @@ pub(super) fn preview_bar(cfg: &Config, slides: &Slides<BarGroup>, shown: &Shown
     let lead = slides.lead();
     let span = |g: BarGroup| slides.at(g).map(|x| (x, group_width(g, cfg)));
     // Each at its own place: side by side, what rounding each to whole pixels takes or adds would build up.
+    // The lines between families, in the middle of the space before the first of each.
+    let lines: Vec<Div> = places
+        .windows(2)
+        .filter(|w| cfg.bar_tags && family(w[0].0) != family(w[1].0))
+        .map(|w| {
+            let (group, x) = w[1];
+            let x = sizes.pad + x + slides.offset(group) - gap(w[0].0, group, true) / 2.0;
+            let line = div().absolute().left(sp(x)).top(sp(top + (CHIP.0 - DIVIDER.0) / 2.0)).w(px(1.0)).h(sp(DIVIDER.0));
+            line.bg(rgb(th().text).opacity(DIVIDER.1 * shown.seen(cfg, group)))
+        })
+        .collect();
     let chips = places.into_iter().map(|(group, x)| {
         let seen = lead.filter(|l| *l != group).and_then(span).zip(span(group)).map_or(1.0, |(l, own)| beneath(l, own));
         let chip = div().absolute().left(sp(sizes.pad + x + slides.offset(group))).top(sp(top)).h(sp(CHIP.0));
@@ -81,7 +106,7 @@ pub(super) fn preview_bar(cfg: &Config, slides: &Slides<BarGroup>, shown: &Shown
         let chip = chip.w(sp(wide * room)).when(room < 1.0, |d| d.overflow_hidden());
         chip.opacity(seen * shown.seen(cfg, group)).child(div().w(sp(wide)).child(stat_chip(cfg, group, limit)))
     });
-    shell.children(chips)
+    shell.children(lines).children(chips)
 }
 
 /// Rounds the corners of `shape` that are away from the screen's edges it is `attached` to (see `Config::attached`).

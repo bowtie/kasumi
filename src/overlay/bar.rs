@@ -8,7 +8,7 @@ use crate::overlay::gfx::Gfx;
 use crate::overlay::history::{History, Record};
 use crate::overlay::painter::Painter;
 use crate::overlay::style::{mix_rgb, rect, rgb, th};
-use kasumi::design::{bright, gap, label, lift, sizes};
+use kasumi::design::{bright, family, gap, label, lift, sizes, DIVIDER};
 use kasumi::config::{BarGroup, Config};
 use kasumi::slides::{beneath, Slides};
 use windows::Win32::Graphics::Direct2D::*;
@@ -247,11 +247,11 @@ fn ease(t: f32) -> f32 {
 
 /// The space before the group at `i`: the one to the group before it, or while that comes or goes, part way to the
 /// one before that.
-fn gap_before(shown: &[Shown], i: usize) -> f32 {
+fn gap_before(shown: &[Shown], i: usize, tags: bool) -> f32 {
     let (mut space, mut open) = (0.0, 1.0);
     for before in shown[..i].iter().rev() {
         let k = ease(before.progress);
-        space += open * k * gap(before.group, shown[i].group);
+        space += open * k * gap(before.group, shown[i].group, tags);
         open *= 1.0 - k;
     }
     space
@@ -285,7 +285,7 @@ impl Laid {
 /// it runs. A warning turns its value yellow or red, and what limits the frame rate lights up.
 pub unsafe fn lay_out(gfx: &Gfx, rec: &Record, hist: &mut History, cfg: &Config) -> Result<Laid> {
     let p = Painter::new(gfx, cfg.opacity);
-    let parts = Parts { p: &p };
+    let parts = Parts { p: &p, tags: cfg.bar_tags };
     hist.note_hitches();
     let dt = hist.bar.tick(Instant::now());
     let mut animating = hist.bar.step_limits(rec.s("verdict").filter(|_| cfg.marks_limit()), dt);
@@ -321,7 +321,7 @@ pub unsafe fn lay_out(gfx: &Gfx, rec: &Record, hist: &mut History, cfg: &Config)
     let mut inner = 0.0;
     for (i, s) in shown.iter().enumerate() {
         let k = ease(s.progress);
-        inner += k * gap_before(&shown, i);
+        inner += k * gap_before(&shown, i, cfg.bar_tags);
         places.push((Some(s.group), inner));
         inner += k * s.width;
     }
@@ -347,9 +347,21 @@ fn plate(cfg: &Config, left: f32, width: f32) -> D2D_RECT_F {
 /// Draws the Bar's figures, its left edge at 0.
 pub unsafe fn draw_figures(gfx: &Gfx, cfg: &Config, laid: &Laid) -> Result<()> {
     let p = Painter::new(gfx, cfg.opacity);
-    let parts = Parts { p: &p };
+    let parts = Parts { p: &p, tags: cfg.bar_tags };
     let sizes = sizes(cfg.bar_notch);
     let cy = sizes.height / 2.0 + lift(cfg.notch_edge());
+    if cfg.bar_tags {
+        for i in 1..laid.shown.len() {
+            let s = &laid.shown[i];
+            if family(s.group) == family(laid.shown[i - 1].group) {
+                continue;
+            }
+            // In the middle of the space before the group.
+            let x = (sizes.pad + laid.at[i] - gap_before(&laid.shown, i, true) / 2.0).round();
+            let line = rect(x, cy - DIVIDER.0 / 2.0, x + 1.0, cy + DIVIDER.0 / 2.0);
+            p.rounded(line, 0.0, th().text, DIVIDER.1 * ease(s.progress) * laid.seen[i])?;
+        }
+    }
     let others = (0..laid.shown.len()).filter(|i| laid.lead != Some(*i));
     for i in others.chain(laid.lead) {
         let (s, x, seen) = (&laid.shown[i], sizes.pad + laid.at[i], laid.seen[i]);
@@ -413,7 +425,7 @@ mod tests {
         };
         let widths = |progress| -> f32 {
             let s = shown(progress);
-            (0..s.len()).map(|i| ease(s[i].progress) * gap_before(&s, i)).sum()
+            (0..s.len()).map(|i| ease(s[i].progress) * gap_before(&s, i, false)).sum()
         };
         assert_eq!(widths(1.0), 28.0);
         let mut last = widths(0.0);

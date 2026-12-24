@@ -432,6 +432,8 @@ pub struct Config {
     pub bar_limit: bool,
     /// Frame time in the Bar: a recent hitch shows in red (true), or only the current frame time (the default).
     pub bar_frame_hitch: bool,
+    /// The Bar's newer look: only the names are coloured, and thin lines part the groups.
+    pub bar_tags: bool,
     /// The Bar's groups in the order the user arranged them (keys, see `BarGroup::key`). Groups missing from the list
     /// go where they usually are.
     pub bar_order: Vec<String>,
@@ -499,6 +501,7 @@ impl Default for Config {
             bar_ram_system: false,
             bar_limit: t(),
             bar_frame_hitch: false,
+            bar_tags: false,
             bar_order: Vec::new(),
             show_api: t(),
             show_mode: t(),

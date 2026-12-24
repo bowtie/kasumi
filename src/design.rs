@@ -19,6 +19,15 @@ pub const CHIP_PAD: f32 = 7.0;
 /// How strong a chip's colour is behind its name and behind its value, and behind the value where the frame rate is
 /// limited.
 pub const CHIP_FILL: (f32, f32, f32) = (0.9, 0.18, 0.4);
+/// The newer look (`Config::bar_tags`): a name's tag (its height and corners), the room on each side of the name in it,
+/// and the space between it and the number.
+pub const TAG: (f32, f32) = (18.0, 4.0);
+pub const TAG_PAD: f32 = 6.0;
+pub const TAG_SPACE: f32 = 5.0;
+/// The room around a tag and its number where a limit fills the whole chip.
+pub const LIT_PAD: (f32, f32) = (3.0, 7.0);
+/// The line between two families of groups: its height and how strong the text colour is in it.
+pub const DIVIDER: (f32, f32) = (16.0, 0.24);
 /// The space between a number and its unit.
 pub const UNIT_GAP: f32 = 3.0;
 
@@ -67,16 +76,21 @@ pub const GROUPS: [BarGroup; 9] = {
 };
 
 /// The space between the groups `a` and `b`, which stand side by side: those that belong together are closer.
-pub fn gap(a: BarGroup, b: BarGroup) -> f32 {
+pub fn gap(a: BarGroup, b: BarGroup, tags: bool) -> f32 {
+    let (near, far) = if tags { (8.0, 19.0) } else { (4.0, 12.0) };
+    if family(a) == family(b) { near } else { far }
+}
+
+/// Which groups belong together.
+pub fn family(g: BarGroup) -> u8 {
     use BarGroup::*;
-    let family = |g| match g {
+    match g {
         Api => 0,
         Frame | Lows | Latency => 2,
         Gpu | Cpu => 3,
         Vram | Ram => 4,
         _ => 1,
-    };
-    if family(a) == family(b) { 4.0 } else { 12.0 }
+    }
 }
 
 /// The name, the number and the unit the preview shows for a group.
@@ -103,17 +117,24 @@ pub fn sample(g: BarGroup, cfg: &Config) -> (&'static str, &'static str, &'stati
 pub fn group_width(g: BarGroup, cfg: &Config) -> f32 {
     let wide = |s: &str, size: f32| s.chars().count() as f32 * size * 0.6;
     let (name, value, unit) = sample(g, cfg);
+    let pad = if cfg.bar_tags { TAG_PAD } else { CHIP_PAD };
     if value.is_empty() {
-        return wide(name, TAG_PX) + 2.0 * CHIP_PAD;
+        return wide(name, TAG_PX) + 2.0 * pad;
     }
     let unit_w = if unit.is_empty() { 0.0 } else { UNIT_GAP + wide(unit, TINY_PX) };
-    wide(name, TAG_PX) + wide(value, NUM_PX) + unit_w + 4.0 * CHIP_PAD
+    let text = wide(name, TAG_PX) + wide(value, NUM_PX) + unit_w;
+    if !cfg.bar_tags {
+        return text + 4.0 * CHIP_PAD;
+    }
+    // In the sample the CPU limits the frame rate, and its chip has room around it.
+    let lit = if g == BarGroup::Cpu && cfg.marks_limit() { LIT_PAD.0 + LIT_PAD.1 } else { 0.0 };
+    text + 2.0 * TAG_PAD + TAG_SPACE + lit
 }
 
 /// The width of a whole Bar of `groups` with the preview's figures (the overlay measures its own).
 pub fn width(groups: &[BarGroup], notch: bool, cfg: &Config) -> f32 {
     let figures: f32 = groups.iter().map(|g| group_width(*g, cfg)).sum();
-    let gaps: f32 = groups.windows(2).map(|w| gap(w[0], w[1])).sum();
+    let gaps: f32 = groups.windows(2).map(|w| gap(w[0], w[1], cfg.bar_tags)).sum();
     figures + gaps + 2.0 * sizes(notch).pad
 }
 

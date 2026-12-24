@@ -664,6 +664,13 @@ impl Settings {
                             |this, i| this.cfg.opacity = if i == 1 { crate::config::OPAQUE } else { crate::config::TRANSPARENT },
                             cx,
                         )),
+                    ))
+                    // For comparing the two looks of the Bar.
+                    .child(setting_row(
+                        "bar-look",
+                        th().teal,
+                        "Bar look",
+                        div().w(px(140.0)).flex_none().child(slide_switch(4, ["Original", "New"], cfg.bar_tags as usize, self.switch_moved[4], |this, i| this.cfg.bar_tags = i == 1, cx)),
                     )),
             )
     }
@@ -694,7 +701,7 @@ impl Settings {
             // The game picker lies over the cards. With those closed the page still has to be tall enough for it.
             Page::Widgets => v_flex()
                 .relative()
-                .when(self.game_open, |d| d.min_h(px(GENERAL_H)))
+                .min_h(px(GENERAL_H))
                 .gap(px(10.0))
                 .child(self.game_card(false, cx))
                 // They step back while the picker is open: it stands out without a line around it.

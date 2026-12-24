@@ -1,7 +1,7 @@
 //! What the Bar is made of (see `kasumi::design` for its sizes and colours).
 
 use crate::overlay::painter::Painter;
-use crate::overlay::style::rect;
+use crate::overlay::style::{mix_rgb, rect};
 use kasumi::design::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
@@ -54,6 +54,8 @@ pub fn split_unit(value: &str) -> (&str, &str) {
 /// The Bar's pieces, drawn with one painter.
 pub struct Parts<'a> {
     pub p: &'a Painter<'a>,
+    /// The newer look (`Config::bar_tags`).
+    pub tags: bool,
 }
 
 impl Parts<'_> {
@@ -64,12 +66,12 @@ impl Parts<'_> {
     }
 
     /// Draws a value centred on `cy`, its unit on the same baseline.
-    pub unsafe fn value(&self, value: &str, font: &IDWriteTextFormat, x: f32, cy: f32, color: u32) -> Result<()> {
+    pub unsafe fn value(&self, value: &str, font: &IDWriteTextFormat, x: f32, cy: f32, color: u32, unit_color: u32) -> Result<()> {
         let (n, u) = split_unit(value);
         let base = self.p.baseline(font, cy)?;
         let right = self.p.crisp(n, font, x, base, color)?;
         if !u.is_empty() {
-            self.p.crisp(u, &self.p.gfx.bar.tiny, right + UNIT_GAP, base, unit())?;
+            self.p.crisp(u, &self.p.gfx.bar.tiny, right + UNIT_GAP, base, unit_color)?;
         }
         Ok(())
     }
@@ -100,6 +102,8 @@ impl Parts<'_> {
         let name = p.width(&piece.text, &fonts.tag)?;
         Ok(match &piece.kind {
             BarKind::Text => name,
+            BarKind::Badge if self.tags => name + 2.0 * TAG_PAD,
+            BarKind::Split { tail, strength, .. } if self.tags => name + 2.0 * TAG_PAD + TAG_SPACE + self.value_width(tail, &fonts.num)? + strength * (LIT_PAD.0 + LIT_PAD.1),
             BarKind::Badge => name + 2.0 * CHIP_PAD,
             BarKind::Split { tail, .. } => name + self.value_width(tail, &fonts.num)? + 4.0 * CHIP_PAD,
         })
@@ -111,13 +115,36 @@ impl Parts<'_> {
         if matches!(piece.kind, BarKind::Text) {
             return self.line(&piece.text, &fonts.tag, x, cy, color);
         }
+        if self.tags {
+            return self.draw_tagged(piece, x, cy, width);
+        }
         let head = self.p.width(&piece.text, &fonts.tag)? + 2.0 * CHIP_PAD;
         let pill = rect(x, cy - CHIP.0 / 2.0, x + width, cy + CHIP.0 / 2.0);
         let strength = if let BarKind::Split { strength, .. } = piece.kind { strength } else { 0.0 };
         self.plate(pill, head, color, strength)?;
         self.line(&piece.text, &fonts.tag, x + CHIP_PAD, cy, on_chip())?;
         if let BarKind::Split { tail, tail_color, .. } = &piece.kind {
-            self.value(tail, &fonts.num, x + head + CHIP_PAD, cy, *tail_color)?;
+            self.value(tail, &fonts.num, x + head + CHIP_PAD, cy, *tail_color, unit())?;
+        }
+        Ok(())
+    }
+
+    /// The newer look: the name on a tag of its colour, the number straight on the Bar. A limit fills the whole chip
+    /// with the colour, and the number turns as dark as the name.
+    unsafe fn draw_tagged(&self, piece: &BarPiece, x: f32, cy: f32, width: f32) -> Result<()> {
+        let (p, fonts, color) = (self.p, &self.p.gfx.bar, piece.color);
+        let strength = if let BarKind::Split { strength, .. } = piece.kind { strength } else { 0.0 };
+        if strength > 0.0 {
+            p.rounded(rect(x, cy - CHIP.0 / 2.0, x + width, cy + CHIP.0 / 2.0), CHIP.1, color, strength)?;
+        }
+        let left = x + LIT_PAD.0 * strength;
+        let name = p.width(&piece.text, &fonts.tag)? + 2.0 * TAG_PAD;
+        let head = if matches!(piece.kind, BarKind::Badge) { width } else { name };
+        p.rounded(rect(left, cy - TAG.0 / 2.0, left + head, cy + TAG.0 / 2.0), TAG.1, color, 1.0)?;
+        self.line(&piece.text, &fonts.tag, left + TAG_PAD, cy, on_chip())?;
+        if let BarKind::Split { tail, tail_color, .. } = &piece.kind {
+            let ink = |from| mix_rgb(from, on_chip(), strength);
+            self.value(tail, &fonts.num, left + head + TAG_SPACE, cy, ink(*tail_color), ink(unit()))?;
         }
         Ok(())
     }

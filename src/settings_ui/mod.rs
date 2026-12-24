@@ -69,7 +69,7 @@ const RADIUS: f32 = 8.0;
 const WINDOW_H: f32 = TITLEBAR_H + 107.0 + GENERAL_H + 32.0;
 
 /// How tall the Settings tab's content is, the taller of the two (a test holds it to that).
-const GENERAL_H: f32 = 633.0;
+const GENERAL_H: f32 = 677.0;
 
 /// The settings column's pages, picked with the tabs on top.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -194,7 +194,7 @@ struct Settings {
     selected: Part,
     /// Which two-way switches have been flipped since the window opened (transparency, launch, close,
     /// updates): only those slide, so none plays its slide on opening.
-    switch_moved: [bool; 4],
+    switch_moved: [bool; 5],
     /// The settings page shown beside the sidebar.
     page: Page,
     drag: Option<Drag>,
@@ -397,7 +397,7 @@ impl Settings {
             behind: Behind::default(),
             path: Config::path(),
             selected: Part::Panel,
-            switch_moved: [false; 4],
+            switch_moved: [false; 5],
             // KASUMI_OPEN=themes or games opens that picker at launch (development builds only).
             page: if cfg!(debug_assertions) && std::env::var("KASUMI_OPEN").is_ok_and(|v| v == "themes") { Page::Themes } else { Page::Widgets },
             drag: None,
