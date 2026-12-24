@@ -468,7 +468,7 @@ pub(super) fn value_box(id: &'static str, value: &'static str, hex: u32, flip: f
         .hover(move |s| s.bg(rgb(hex).opacity(0.3)))
         .text_size(px(11.5))
         .font_weight(FontWeight::MEDIUM)
-        .text_color(rgb(hex))
+        .text_color(rgb(th().text))
         .children(turning.map(|(before, t)| line(before, -t, 1.0 - t)))
         .child(line(value, 1.0 - t, t))
         // Says that a click takes the next one.
