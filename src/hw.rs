@@ -5,10 +5,10 @@
 
 use std::collections::HashMap;
 use std::time::Instant;
-use windows::core::{s, w};
+use windows::core::{s, w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HMODULE};
 use windows::Win32::Foundation::FreeLibrary;
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use windows::Win32::System::ProcessStatus::{
     EnumProcessModulesEx, GetModuleBaseNameW, GetModuleInformation, MODULEINFO, GetProcessMemoryInfo, LIST_MODULES_ALL, PROCESS_MEMORY_COUNTERS,
 };
@@ -155,6 +155,24 @@ struct NvmlFns {
     processes: Option<unsafe extern "C" fn(Device, *mut u32, *mut NvmlProcessInfo) -> i32>,
 }
 
+/// nvml.dll from where the driver puts it, and nowhere else: Kasumi runs as administrator, and a search by name starts in
+/// the program's own folder, where anyone may put one.
+unsafe fn load_nvml() -> Option<HMODULE> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+    unsafe {
+        if let Ok(lib) = LoadLibraryExW(w!("nvml.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) {
+            return Some(lib);
+        }
+        // Drivers before the DCH ones (2018) have it here.
+        let folder = SHGetKnownFolderPath(&FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, None).ok()?;
+        let path = folder.to_string();
+        CoTaskMemFree(Some(folder.0 as *const _));
+        let path = HSTRING::from(format!("{}\\NVIDIA Corporation\\NVSMI\\nvml.dll", path.ok()?));
+        LoadLibraryExW(PCWSTR(path.as_ptr()), None, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32).ok()
+    }
+}
+
 /// NVIDIA GPU 0 through NVML; None without an NVIDIA driver.
 pub struct Nvml {
     fns: NvmlFns,
@@ -167,7 +185,7 @@ unsafe impl Send for Nvml {}
 impl Nvml {
     pub fn open() -> Option<Nvml> {
         unsafe {
-            let lib: HMODULE = LoadLibraryW(w!("nvml.dll")).ok()?;
+            let lib = load_nvml()?;
             let loaded = Self::load(lib);
             if loaded.is_none() {
                 // Not usable (no NVIDIA driver, or it fails to start): don't keep the library mapped.

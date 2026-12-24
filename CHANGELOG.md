@@ -21,6 +21,7 @@
 ### Fixed
 - Older games in a borderless window are found now, and a pinned game is followed in any window.
 - The overlay comes back after a graphics driver restart or update instead of Kasumi closing.
+- NVIDIA's library is only loaded from where the driver installs it, never from Kasumi's own folder.
 
 ## 0.3.1
 
