@@ -19,7 +19,7 @@
 - **A steadier frame graph.** One long frame no longer presses the rest of the line to the bottom.
 
 ### Fixed
-- Older games in a borderless window are found now, and a pinned game is followed in any window.
+- Older games in a borderless window are found now.
 - The overlay comes back after a graphics driver restart or update instead of Kasumi closing.
 - NVIDIA's library is only loaded from where the driver installs it, never from Kasumi's own folder.
 - With several graphics cards, the figures are those of the card the game runs on.

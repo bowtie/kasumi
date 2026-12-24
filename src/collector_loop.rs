@@ -327,7 +327,7 @@ pub fn run(stop: &AtomicBool, on_line: &mut dyn FnMut(&str, Frames) -> bool) -> 
         let fg_is_game = if fg != game.map_or(0, |(pid, _)| pid) && allowed(fg) {
             let stale = probed.as_ref().is_none_or(|(p, t, _)| *p != fg || t.elapsed() >= SCAN_INTERVAL);
             if stale {
-                let result = is_game(fg, collector.stats(fg, false).as_ref(), !pinned.is_empty());
+                let result = is_game(fg, collector.stats(fg, false).as_ref());
                 probed = Some((fg, Instant::now(), result));
                 result
             } else {
@@ -345,7 +345,7 @@ pub fn run(stop: &AtomicBool, on_line: &mut dyn FnMut(&str, Frames) -> bool) -> 
         if game.is_none() && scanned_at.is_none_or(|t| t.elapsed() >= SCAN_INTERVAL) {
             scanned_at = Some(Instant::now());
             for pid in crate::process::visible_window_pids() {
-                if pid != fg && allowed(pid) && crate::process::window_in_front(pid) && is_game(pid, collector.stats(pid, false).as_ref(), !pinned.is_empty()) {
+                if pid != fg && allowed(pid) && crate::process::window_in_front(pid) && is_game(pid, collector.stats(pid, false).as_ref()) {
                     game = Some((pid, Instant::now()));
                     detail_at = None;
                     break;
@@ -471,13 +471,9 @@ fn never_a_game(pid: u32) -> bool {
 
 /// Whether a process looks like a game: it sends Reflex markers, or it presents at least 30 fps, either through a
 /// direct flip mode (desktop apps are almost always composed by DWM) or in a window of its own that covers its monitor
-/// (DWM composes older games, and any without focus), and it is not a known non-game. The game the user `pinned` is one as
-/// soon as it presents anything.
-fn is_game(pid: u32, stats: Option<&Stats>, pinned: bool) -> bool {
+/// (DWM composes older games, and any without focus), and it is not a known non-game.
+fn is_game(pid: u32, stats: Option<&Stats>) -> bool {
     let Some(st) = stats else { return false };
-    if pinned {
-        return st.presented_fps > 0;
-    }
     if never_a_game(pid) {
         return false;
     }
