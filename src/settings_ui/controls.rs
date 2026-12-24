@@ -373,8 +373,8 @@ pub(super) fn slide_switch(k: usize, labels: [&'static str; 2], on: usize, moved
         .into_any_element()
 }
 
-/// One figure of a list as a row in its colour: its tick and its name, in
-/// the Bar after a grip to drag it by. Quiet while it doesn't show. `level` is how far it is drawn ticked and `grip` how
+/// One figure of a list as a row in its colour: its tick and its name, and
+/// at its end a grip on one that can be dragged. Quiet while it doesn't show. `level` is how far it is drawn ticked and `grip` how
 /// far its grip is out (0 to 1), in between after a click and while the shape changes. The caller makes the click flip it.
 pub(super) fn tick_row(id: impl Into<gpui::ElementId>, name: &'static str, hex: u32, level: f32, grip: f32) -> gpui::Stateful<Div> {
     h_flex()
@@ -389,7 +389,6 @@ pub(super) fn tick_row(id: impl Into<gpui::ElementId>, name: &'static str, hex: 
         .bg(mix(rgb(th().bg_deep).opacity(0.6), rgb(hex).opacity(0.12), level))
         // Changes along with the tick, as the pointer is on the row it clicks.
         .hover(move |s| s.bg(mix(rgb(th().bg_deep), rgb(hex).opacity(0.2), level)))
-        .when(grip > 0.0, |d| d.child(div().flex_none().overflow_hidden().w(px(14.0 * grip)).mr(px(-9.0 * (1.0 - grip))).opacity(grip).child(icon("grip", 14.0, th().faint))))
         .child(
             div()
                 .flex_none()
@@ -418,6 +417,7 @@ pub(super) fn tick_row(id: impl Into<gpui::ElementId>, name: &'static str, hex: 
                 .text_color(mix(rgb(th().muted), rgb(th().text), level))
                 .child(name),
         )
+        .when(grip > 0.0, |d| d.child(div().flex_none().overflow_hidden().w(px(14.0 * grip)).ml(px(-9.0 * (1.0 - grip))).opacity(grip).child(icon("grip", 14.0, th().faint))))
 }
 
 /// The small boxes just clicked: what each showed before, and since when it shows something else.
