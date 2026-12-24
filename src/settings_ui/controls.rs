@@ -381,7 +381,8 @@ pub(super) fn tick_row(id: impl Into<gpui::ElementId>, name: &'static str, hex: 
         .id(id)
         .h(px(32.0))
         .pl(px(10.0))
-        .pr(px(6.0))
+        .relative()
+        .pr(px(6.0 + 20.0 * grip))
         .gap(px(9.0))
         .items_center()
         .rounded(px(6.0))
@@ -417,7 +418,8 @@ pub(super) fn tick_row(id: impl Into<gpui::ElementId>, name: &'static str, hex: 
                 .text_color(mix(rgb(th().muted), rgb(th().text), level))
                 .child(name),
         )
-        .when(grip > 0.0, |d| d.child(div().flex_none().overflow_hidden().w(px(14.0 * grip)).ml(px(-9.0 * (1.0 - grip))).opacity(grip).child(icon("grip", 14.0, th().faint))))
+        // Out of the line of what is in the row, so that the boxes a caller adds stand before it.
+        .when(grip > 0.0, |d| d.child(div().absolute().right(px(8.0)).top(px(9.0)).h(px(14.0)).overflow_hidden().w(px(14.0 * grip)).opacity(grip).child(icon("grip", 14.0, th().faint))))
 }
 
 /// The small boxes just clicked: what each showed before, and since when it shows something else.

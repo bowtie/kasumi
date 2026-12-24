@@ -8,7 +8,9 @@ pub(super) const OPTIONS_W: f32 = INSPECTOR_W - 16.0 - PAGE_PAD_RIGHT - 24.0;
 /// The height of a row in the list of figures, and from one to the next.
 const ROW_H: f32 = 32.0;
 const ROW_PITCH: f32 = ROW_H + 4.0;
-const PART_GAP: f32 = 6.0;
+/// The room between the parts of the Card's list. The three of them make up for the one row fewer it has than the Bar's, so
+/// both are as tall, at every step from one to the other.
+const PART_GAP: f32 = ROW_PITCH / 3.0;
 
 /// How far the pointer moves before a press on a row drags it.
 const DRAG_FROM: f32 = 4.0;
@@ -115,7 +117,9 @@ pub(super) fn section_toggles(settings: &Settings, cfg: &Config, cx: &mut Contex
     let mut list = v_flex().relative().gap(px(ROW_PITCH - ROW_H));
     let mut lifted = None;
     // In the Card's list, its parts stand a little apart, as on the Card: header, frame rate, hardware, last row.
-    let gap = PART_GAP * (1.0 - barred);
+    // In whole pixels, as is the Bottleneck's own line below, or the rounding of each would change the sum on the way.
+    let gap = (PART_GAP * (1.0 - barred)).round();
+    let opened = 1.0 - gap / PART_GAP;
     let first_hardware = lines(cfg).into_iter().find(|g| BarGroup::HARDWARE.contains(g));
     let apart = |g: BarGroup| if g == BarGroup::Fps || g == BarGroup::Latency || Some(g) == first_hardware { gap } else { 0.0 };
     for g in lines(cfg) {
@@ -138,10 +142,11 @@ pub(super) fn section_toggles(settings: &Settings, cfg: &Config, cx: &mut Contex
         }
         // That line of its own opens as the list changes to the Bar's.
         if g == BarGroup::Limit {
-            if barred == 0.0 {
+            if opened == 0.0 {
                 continue;
             }
-            line = line.h(px(ROW_H * barred)).mt(px((ROW_H - ROW_PITCH) * (1.0 - barred))).overflow_hidden().opacity(barred);
+            let high = (ROW_H * opened).round();
+            line = line.h(px(high)).mt(px(ROW_PITCH * opened - high - (ROW_PITCH - ROW_H))).overflow_hidden().opacity(barred);
         }
         list = list.child(line);
     }
