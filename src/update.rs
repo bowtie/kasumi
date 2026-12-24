@@ -98,8 +98,8 @@ fn parse_release(body: &str) -> Option<Release> {
     })
 }
 
-/// The newest release, or `None` when the repository has none yet; an error when GitHub can't be
-/// reached. For the "Check now" button, which says which.
+/// The newest release, or `None` in a build without a repository; an error when GitHub can't be reached
+/// or doesn't give one. For the "Check now" button, which says which.
 pub fn check() -> Result<Option<Release>, String> {
     // Development builds: a `fake-update.txt` beside the program (the version, then the path of a program to
     // install) stands in for the environment variables below, which do not survive the administrator prompt.
@@ -130,12 +130,22 @@ pub fn check() -> Result<Option<Release>, String> {
     if REPO.is_empty() {
         return Ok(None);
     }
-    let body = get(&format!("/repos/{REPO}/releases/latest")).ok_or_else(|| String::from("Couldn't reach GitHub."))?;
-    Ok(parse_release(&body))
+    let (status, body) = get(&format!("/repos/{REPO}/releases/latest")).ok_or_else(|| String::from("Couldn't reach GitHub."))?;
+    read_answer(status, &body).map(Some)
 }
 
-/// The body of `https://api.github.com{path}`, over HTTPS with short timeouts.
-fn get(path: &str) -> Option<String> {
+/// The release in GitHub's answer. Any other answer is an error: it doesn't say that there is nothing newer.
+fn read_answer(status: u32, body: &str) -> Result<Release, String> {
+    match status {
+        200 => parse_release(body).ok_or_else(|| String::from("Couldn't read GitHub's answer.")),
+        403 | 429 => Err(String::from("GitHub is busy. Try again later.")),
+        404 => Err(String::from("Couldn't find a release on GitHub.")),
+        _ => Err(format!("GitHub answered {status}.")),
+    }
+}
+
+/// The status and the body of `https://api.github.com{path}`, over HTTPS with short timeouts.
+fn get(path: &str) -> Option<(u32, String)> {
     unsafe {
         let session = WinHttpOpen(w!("Kasumi"), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0);
         if session.is_null() {
@@ -147,7 +157,7 @@ fn get(path: &str) -> Option<String> {
     }
 }
 
-unsafe fn request(session: *mut core::ffi::c_void, path: &str) -> Option<String> {
+unsafe fn request(session: *mut core::ffi::c_void, path: &str) -> Option<(u32, String)> {
     unsafe {
         let _ = WinHttpSetTimeouts(session, 5000, 5000, 5000, 8000);
         let connection = WinHttpConnect(session, w!("api.github.com"), INTERNET_DEFAULT_HTTPS_PORT, 0);
@@ -168,10 +178,29 @@ unsafe fn request(session: *mut core::ffi::c_void, path: &str) -> Option<String>
     }
 }
 
-unsafe fn read_body(request: *mut core::ffi::c_void) -> Option<String> {
+/// The HTTP status of an answer that has begun to arrive.
+unsafe fn status_of(request: *mut core::ffi::c_void) -> Option<u32> {
+    let mut status = 0u32;
+    let mut len = std::mem::size_of::<u32>() as u32;
+    unsafe {
+        WinHttpQueryHeaders(
+            request,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some(&mut status as *mut u32 as *mut core::ffi::c_void),
+            &mut len,
+            std::ptr::null_mut(),
+        )
+    }
+    .ok()?;
+    Some(status)
+}
+
+unsafe fn read_body(request: *mut core::ffi::c_void) -> Option<(u32, String)> {
     unsafe {
         WinHttpSendRequest(request, None, None, 0, 0, 0).ok()?;
         WinHttpReceiveResponse(request, std::ptr::null_mut()).ok()?;
+        let status = status_of(request)?;
         let mut body = Vec::new();
         loop {
             let mut available = 0u32;
@@ -184,7 +213,7 @@ unsafe fn read_body(request: *mut core::ffi::c_void) -> Option<String> {
             WinHttpReadData(request, chunk.as_mut_ptr() as *mut _, available, &mut read).ok()?;
             body.extend_from_slice(&chunk[..read as usize]);
         }
-        String::from_utf8(body).ok()
+        Some((status, String::from_utf8_lossy(&body).into_owned()))
     }
 }
 
@@ -274,17 +303,7 @@ unsafe fn read_all(request: *mut core::ffi::c_void, limit: usize) -> Result<Vec<
     unsafe {
         WinHttpSendRequest(request, None, None, 0, 0, 0).map_err(|_| FAILED)?;
         WinHttpReceiveResponse(request, std::ptr::null_mut()).map_err(|_| FAILED)?;
-        let mut status = 0u32;
-        let mut len = std::mem::size_of::<u32>() as u32;
-        WinHttpQueryHeaders(
-            request,
-            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            PCWSTR::null(),
-            Some(&mut status as *mut u32 as *mut core::ffi::c_void),
-            &mut len,
-            std::ptr::null_mut(),
-        )
-        .map_err(|_| FAILED)?;
+        let status = status_of(request).ok_or(FAILED)?;
         if status != 200 {
             return Err(format!("GitHub answered {status}."));
         }
@@ -554,6 +573,13 @@ mod tests {
             if cut < body.len() {
                 prop_assert_eq!(parse_release(&body[..cut]), None);
             }
+        }
+
+        /// Only an answer with a release in it counts as one; every other is an error, never "up to date".
+        #[test]
+        fn an_answer_without_a_release_is_an_error(status in prop_oneof![Just(200u32), 100..600u32], whole in any::<bool>()) {
+            let body = if whole { r#"{"tag_name": "v9.9", "html_url": "https://github.com/x"}"# } else { r#"{"message": "Not Found"}"# };
+            prop_assert_eq!(read_answer(status, body).is_ok(), status == 200 && whole);
         }
 
         /// A checksum file gives its hash, or nothing if it isn't one.

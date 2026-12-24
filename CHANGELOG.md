@@ -23,6 +23,7 @@
 - The overlay comes back after a graphics driver restart or update instead of Kasumi closing.
 - NVIDIA's library is only loaded from where the driver installs it, never from Kasumi's own folder.
 - With several graphics cards, the figures are those of the card the game runs on.
+- *Check now* says so when GitHub can't give an answer, instead of *You're up to date*.
 
 ## 0.3.1
 
