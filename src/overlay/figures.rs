@@ -76,7 +76,7 @@ impl Figures<'_> {
             (Some(l), ts) => Some(l + ts.unwrap_or(0.0)),
             (None, ts) => ts,
         };
-        chip("LAT", format!("{} ms", num(total, 0)), th().latency(), th().dim, 0.0)
+        chip("LAT", format!("{} ms", total.map_or("–".into(), ms_text)), th().latency(), th().dim, 0.0)
     }
 
     pub fn gpu(&self) -> BarPiece {

@@ -120,7 +120,7 @@ pub fn sample(g: BarGroup, cfg: &Config) -> (&'static str, &'static str, &'stati
         BarGroup::Cpu => ("CPU", "64", "%"),
         BarGroup::Vram => ("VRAM", if cfg.bar_vram_system { "7.9" } else { "4.1" }, "GB"),
         BarGroup::Ram => ("RAM", if cfg.bar_ram_system { "14.2" } else { "9.8" }, "GB"),
-        BarGroup::Latency => ("LAT", "12", "ms"),
+        BarGroup::Latency => ("LAT", "12.4", "ms"),
         BarGroup::Mode | BarGroup::Graph | BarGroup::Spike | BarGroup::Limit => ("", "", ""),
     }
 }
