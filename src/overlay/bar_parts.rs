@@ -122,6 +122,11 @@ impl Parts<'_> {
         })
     }
 
+    /// How far a value moves along to stand in the middle of the room it has `width` wide, in whole units.
+    unsafe fn spare(&self, piece: &BarPiece, width: f32) -> Result<f32> {
+        Ok(((width - self.width(piece)?) / 2.0).round())
+    }
+
     /// Draws the piece `width` wide with its left edge at `x`, centred on `cy`.
     pub unsafe fn draw(&self, piece: &BarPiece, x: f32, cy: f32, width: f32) -> Result<()> {
         let (fonts, color) = (&self.p.gfx.bar, piece.color);
@@ -131,6 +136,7 @@ impl Parts<'_> {
         if self.tags {
             return self.draw_tagged(piece, x, cy, width);
         }
+        let spare = self.spare(piece, width)?;
         let head = self.p.width(&piece.text, &fonts.tag)? + 2.0 * CHIP_PAD;
         let pill = rect(x, cy - CHIP.0 / 2.0, x + width, cy + CHIP.0 / 2.0);
         let (strength, warned) = if let BarKind::Split { strength, warned, .. } = piece.kind { (strength, warned) } else { (0.0, 0.0) };
@@ -139,7 +145,7 @@ impl Parts<'_> {
         if let BarKind::Split { tail, tail_color, .. } = &piece.kind {
             // As dark as the name where a limit fills the chip.
             let dark = |from| mix_rgb(from, on_chip(), strength);
-            self.value(tail, &fonts.num, x + head + CHIP_VALUE_PAD, cy, dark(*tail_color), dark(unit()))?;
+            self.value(tail, &fonts.num, x + head + CHIP_VALUE_PAD + spare, cy, dark(*tail_color), dark(unit()))?;
         }
         Ok(())
     }
@@ -163,7 +169,7 @@ impl Parts<'_> {
         if let BarKind::Split { tail, tail_color, .. } = &piece.kind {
             // Also over a warning's red: that can't be read on the fill, which says enough.
             let dark = |from| mix_rgb(from, on_chip(), strength);
-            self.value(tail, &fonts.num, x + head + TAG_SPACE, cy, dark(*tail_color), dark(unit()))?;
+            self.value(tail, &fonts.num, x + head + TAG_SPACE + self.spare(piece, width)?, cy, dark(*tail_color), dark(unit()))?;
         }
         Ok(())
     }

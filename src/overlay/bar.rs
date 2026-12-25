@@ -35,8 +35,8 @@ pub const BAR_WARN_FADE: Duration = Duration::from_millis(300);
 /// How long a limit highlight takes to fade in or out.
 pub const BAR_LIMIT_FADE: Duration = Duration::from_millis(220);
 
-/// How quickly a group follows its text's width, a part per second: most of the way in a fifth of a second.
-const BAR_FIT_RATE: f32 = 11.0;
+/// How long a group takes to glide to another width.
+const BAR_GLIDE: Duration = Duration::from_millis(500);
 
 /// How long a group keeps the room of a longer text, so a figure that goes back and forth (99%, 100%) moves nothing.
 const BAR_HOLD: Duration = Duration::from_secs(2);
@@ -60,10 +60,13 @@ fn toward(now: f32, target: f32, step: f32) -> f32 {
     now + (target - now).clamp(-step, step)
 }
 
-/// The room a group has: the width it heads for and the width drawn.
+/// The room a group has: the width drawn, and its glide from one width to another.
 struct Fit {
     group: BarGroup,
     width: f32,
+    from: f32,
+    to: f32,
+    since: Instant,
     /// The widths its text took in the last `BAR_HOLD` that no later one reached, widest first.
     recent: std::collections::VecDeque<(Instant, f32)>,
 }
@@ -207,11 +210,11 @@ impl BarState {
         self.groups = next;
     }
 
-    /// Each group fits its text (`text_w` wide). It grows at once, and glides back once the room has not been needed for
-    /// `BAR_HOLD`. Returns the group's width and whether it still has room to give back.
-    fn fit(&mut self, group: BarGroup, text_w: f32, dt: f32, now: Instant) -> (f32, bool) {
+    /// Each group fits its text (`text_w` wide): it glides to a longer one, and back once the longer one has not been
+    /// needed for `BAR_HOLD`. Returns the group's width and whether it is still on its way.
+    fn fit(&mut self, group: BarGroup, text_w: f32, now: Instant) -> (f32, bool) {
         let i = self.fits.iter().position(|f| f.group == group).unwrap_or_else(|| {
-            self.fits.push(Fit { group, width: text_w, recent: Default::default() });
+            self.fits.push(Fit { group, width: text_w, from: text_w, to: text_w, since: now, recent: Default::default() });
             self.fits.len() - 1
         });
         let f = &mut self.fits[i];
@@ -223,11 +226,12 @@ impl BarState {
         }
         f.recent.push_back((now, text_w));
         let target = f.recent[0].1;
-        f.width += (target - f.width) * (1.0 - (-BAR_FIT_RATE * dt).exp());
-        if f.width < target || f.width - target < 0.25 {
-            f.width = target;
+        let t = (now.duration_since(f.since).as_secs_f32() / BAR_GLIDE.as_secs_f32()).min(1.0);
+        f.width = if t < 1.0 { f.from + (f.to - f.from) * smoothstep(t) } else { f.to };
+        if target != f.to {
+            (f.from, f.to, f.since) = (f.width, target, now);
         }
-        (f.width, f.width != text_w)
+        (f.width, f.width != f.to)
     }
 }
 
@@ -342,7 +346,7 @@ pub unsafe fn lay_out(gfx: &Gfx, rec: &Record, hist: &mut History, cfg: &Config)
             for piece in &pieces {
                 text_w += parts.width(piece)?;
             }
-            let (width, easing) = bar.fit(group, text_w, dt, Instant::now());
+            let (width, easing) = bar.fit(group, text_w, Instant::now());
             animating |= easing || progress < 1.0;
             shown.push(Shown { group, progress, pieces, width });
         }
@@ -456,23 +460,27 @@ mod tests {
     proptest! {
         #![proptest_config(ProptestConfig { failure_persistence: None, ..Default::default() })]
 
-        /// Whatever widths a figure's text takes and however far apart the draws are: its room always holds the text, and
-        /// everything it needed in the last moments, so it can't go back and forth.
+        /// Whatever widths a figure's text takes and however far apart the draws are: its room never leaves the widths the
+        /// text has had, and once the text has kept one width for long enough, the room is that width.
         #[test]
-        fn a_figures_room_holds_its_text_and_does_not_go_back_and_forth(draws in proptest::collection::vec((20.0f32..90.0, 1u64..700), 1..80)) {
+        fn a_figures_room_stays_among_its_texts_widths_and_settles_on_the_last(draws in proptest::collection::vec((20.0f32..90.0, 1u64..700), 1..80)) {
             let mut bar = BarState::default();
             let mut now = Instant::now();
-            let mut seen: Vec<(Instant, f32)> = Vec::new();
+            let (mut low, mut high) = (f32::MAX, f32::MIN);
+            let mut last = 0.0;
             for (text_w, ms) in draws {
                 now += Duration::from_millis(ms);
-                seen.push((now, text_w));
-                let (width, _) = bar.fit(BarGroup::Cpu, text_w, 0.016, now);
-                for (at, needed) in &seen {
-                    if now.duration_since(*at) < BAR_HOLD {
-                        prop_assert!(width >= *needed, "{} wide, needed {} {:?} ago", width, needed, now.duration_since(*at));
-                    }
-                }
+                (low, high, last) = (low.min(text_w), high.max(text_w), text_w);
+                let (width, _) = bar.fit(BarGroup::Cpu, text_w, now);
+                prop_assert!(width >= low - 0.001 && width <= high + 0.001, "{} outside {} to {}", width, low, high);
             }
+            // The same text from here on: the hold runs out, then the glide.
+            for wait in [BAR_HOLD, BAR_GLIDE] {
+                now += wait;
+                bar.fit(BarGroup::Cpu, last, now);
+            }
+            let (width, moving) = bar.fit(BarGroup::Cpu, last, now);
+            prop_assert!((width - last).abs() < 0.001 && !moving, "{} for {}", width, last);
         }
 
         /// Whatever limits come and go and however far apart the draws are: a highlight never moves away from where

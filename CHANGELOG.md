@@ -15,6 +15,7 @@
 - **A cleaner Bar.** Only the names are coloured now, and thin lines part the groups. For the old look, right-click the Bar in the settings preview and pick *Chips*.
 - **Input latency without Reflex.** The Latency widget estimates how long a mouse or key press takes to reach the screen in games without NVIDIA Reflex. It doesn't count controllers, and goes away ten seconds after the last press.
 - **A clearer tray menu.** *Overlay* stands out and turns red while off, ticks and icons are larger, and *Settings* and *Quit* light up in their own colours.
+- **Numbers that don't jolt the Bar.** A number that gains or loses a digit stays in the middle of its room, which glides to its new width.
 - **A steady limit highlight.** The lit CPU or GPU no longer shimmers, and neither does the Card's *Spike* chip.
 - **A steadier frame graph.** One long frame no longer presses the rest of the line to the bottom.
 
