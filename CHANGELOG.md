@@ -4,6 +4,7 @@
 
 ### New
 - **Frame generation without Reflex.** Kasumi now reads the tags that mark generated frames, so real FPS can show for XeSS, FSR and AMD Fluid Motion Frames where the game or driver sends them. Not tested on a real AMD or Intel card yet.
+- **A crash log.** If Kasumi closes because of an error of its own, it notes what went wrong in *C:\ProgramData\Kasumi\crash.log*. The file stays on your PC, and you can add it to a bug report.
 
 ### Better
 - **The window comes back after an update**, even when Kasumi is set to start in the tray.

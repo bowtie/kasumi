@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use crate::collector::{Collector, LoggedFrame};
+use crate::logs::folder;
 
 /// The log switches itself off at this size, in case it is forgotten (about an hour at 240 fps).
 const MAX_BYTES: u64 = 100_000_000;
@@ -16,10 +17,6 @@ const MAX_BYTES: u64 = 100_000_000;
 const COLUMNS: &str = "Application,ProcessID,SwapChainAddress,PresentRuntime,PresentMode,PresentStartTime,MsBetweenPresents,\
 MsInPresentAPI,MsRenderPresentLatency,MsUntilDisplayed,MsBetweenDisplayChange,MsFlipDelay,MsCPUBusy,MsGPUBusy,MsPCLatency,\
 MsAnimationError,ReflexFrame";
-
-fn folder() -> PathBuf {
-    PathBuf::from(std::env::var_os("ProgramData").unwrap_or_else(|| "C:\\ProgramData".into())).join("Kasumi")
-}
 
 fn switch() -> PathBuf {
     folder().join("log-frames.on")

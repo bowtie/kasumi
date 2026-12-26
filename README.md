@@ -26,6 +26,8 @@
 2. Press `Alt+K` in a game to show or hide the overlay.
 3. Windows asks for administrator rights each time Kasumi starts. It needs them to read frame timing, and to draw over games that run as administrator.
 
+If Kasumi closes by itself, look for `C:\ProgramData\Kasumi\crash.log` and add it to your report. It stays on your PC.
+
 <p align="center">
   <img src="assets/footer.svg" alt="" width="100%">
 </p>

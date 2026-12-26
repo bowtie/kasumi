@@ -515,16 +515,7 @@ fn fg_log(game: &str, pid: u32, kind: Option<&str>, how: &str) {
     if *last != line {
         crate::collector::startup_log("framegen", &line);
         // Also kept in a file: the overlay runs without a console.
-        let dir = std::path::PathBuf::from(std::env::var_os("ProgramData").unwrap_or_else(|| "C:\\ProgramData".into())).join("Kasumi");
-        let _ = std::fs::create_dir_all(&dir);
-        // Past 1 MB the old log is replaced by a fresh one, keeping the last as framegen.old.log.
-        if std::fs::metadata(dir.join("framegen.log")).is_ok_and(|m| m.len() > 1_000_000) {
-            let _ = std::fs::rename(dir.join("framegen.log"), dir.join("framegen.old.log"));
-        }
-        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("framegen.log")) {
-            use std::io::Write;
-            let _ = writeln!(file, "{line}");
-        }
+        crate::logs::append("framegen", &line);
         *last = line;
     }
 }

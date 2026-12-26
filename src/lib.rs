@@ -10,6 +10,7 @@ pub mod fonts;
 pub mod gpu;
 pub mod hw;
 pub mod icon;
+pub mod logs;
 pub mod process;
 pub mod quit;
 pub mod update;

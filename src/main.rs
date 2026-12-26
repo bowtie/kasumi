@@ -63,7 +63,9 @@ fn main() {
         }
         return;
     }
-    if args.iter().any(|a| a == "--settings") {
+    let settings_window = args.iter().any(|a| a == "--settings");
+    kasumi::logs::note_panics(if settings_window { "settings" } else { "overlay" });
+    if settings_window {
         kasumi::settings_ui::run(args.iter().any(|a| a == "--hidden"));
         return;
     }
@@ -197,6 +199,7 @@ fn main() {
         s.stop();
     }
     if let Err(e) = result {
+        kasumi::logs::crash("overlay", &format!("drawing failed: {e}"));
         error_box(&format!("Overlay failed: {e}"));
         std::process::exit(1);
     }
