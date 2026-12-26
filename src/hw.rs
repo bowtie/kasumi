@@ -33,6 +33,8 @@ pub struct GpuReadout {
     pub slowdown: u64,
     /// The card the game runs on, where there are several and that is known.
     pub card: Option<PciPlace>,
+    /// The name of the card the game runs on, where that is known.
+    pub card_name: Option<String>,
 }
 
 /// Where a card is on the PCI bus, by which Windows and NVML can tell that they mean the same one: bus and device.
@@ -192,8 +194,20 @@ unsafe fn load_nvml() -> Option<HMODULE> {
     }
 }
 
-/// The NVIDIA cards through NVML; None without an NVIDIA driver.
+/// Why NVML has no figures.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum NoFigures {
+    /// The game runs on another maker's card.
+    OtherCard,
+    /// The driver answers nothing any more: it restarted or was updated, and NVML must be opened again.
+    DriverGone,
+}
+
+/// The NVIDIA cards through NVML; closed when dropped.
 pub struct Nvml {
+    /// None only for the tests' made-up driver.
+    lib: Option<HMODULE>,
+    shutdown: Option<unsafe extern "C" fn() -> i32>,
     fns: NvmlFns,
     /// At least one, and where each is if the driver says.
     devices: Vec<(Device, Option<PciPlace>)>,
@@ -202,7 +216,22 @@ pub struct Nvml {
 // The device handles are only used from the thread that owns the Nvml value.
 unsafe impl Send for Nvml {}
 
+impl Drop for Nvml {
+    fn drop(&mut self) {
+        unsafe {
+            if let Some(f) = self.shutdown {
+                f();
+            }
+            // An updated driver brings its own nvml.dll, which only loads once the old one is let go.
+            if let Some(lib) = self.lib {
+                let _ = FreeLibrary(lib);
+            }
+        }
+    }
+}
+
 impl Nvml {
+    /// None without an NVIDIA driver.
     pub fn open() -> Option<Nvml> {
         unsafe {
             let lib = load_nvml()?;
@@ -234,6 +263,7 @@ impl Nvml {
                 reasons: sym!(s!("nvmlDeviceGetCurrentClocksThrottleReasons")),
                 processes: sym!(s!("nvmlDeviceGetGraphicsRunningProcesses_v3")),
             };
+            let shutdown: Option<unsafe extern "C" fn() -> i32> = sym!(s!("nvmlShutdown"));
             if init() != NVML_SUCCESS {
                 return None;
             }
@@ -252,14 +282,20 @@ impl Nvml {
                     })
                 })
                 .collect();
-            (!devices.is_empty()).then_some(Nvml { fns, devices })
+            if devices.is_empty() {
+                if let Some(f) = shutdown {
+                    f();
+                }
+                return None;
+            }
+            Some(Nvml { lib: Some(lib), shutdown, fns, devices })
         }
     }
 
-    /// The card at `card`, or the first one where that is not known; None if it is not an NVIDIA card.
-    pub fn read(&self, game_pid: Option<u32>, card: Option<PciPlace>) -> Option<GpuReadout> {
+    /// The card at `card`, or the first one where that is not known.
+    pub fn read(&self, game_pid: Option<u32>, card: Option<PciPlace>) -> Result<GpuReadout, NoFigures> {
         let known = card.filter(|_| self.devices.iter().all(|d| d.1.is_some()));
-        let device = self.devices.iter().find(|d| known.is_none() || d.1 == known)?.0;
+        let device = self.devices.iter().find(|d| known.is_none() || d.1 == known).ok_or(NoFigures::OtherCard)?.0;
         let f = &self.fns;
         let mut r = GpuReadout::default();
         unsafe {
@@ -301,7 +337,10 @@ impl Nvml {
                 }
             }
         }
-        Some(r)
+        if r.usage_pct.is_none() && r.temp_c.is_none() && r.power_w.is_none() && r.vram_used_gb.is_none() {
+            return Err(NoFigures::DriverGone);
+        }
+        Ok(r)
     }
 }
 
@@ -691,4 +730,43 @@ fn range_at(ranges: &[(usize, usize)], addr: usize) -> Option<usize> {
     let after = ranges.partition_point(|&(base, _)| base <= addr);
     let i = after.checked_sub(1)?;
     (addr < ranges[i].0 + ranges[i].1).then_some(i)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    // A made-up driver: the bits of the device handle say which calls it answers.
+    fn status(d: Device, bit: usize) -> i32 {
+        if d as usize & bit != 0 { NVML_SUCCESS } else { 15 }
+    }
+    unsafe extern "C" fn utilization(d: Device, _: *mut NvmlUtilization) -> i32 {
+        status(d, 1)
+    }
+    unsafe extern "C" fn temperature(d: Device, _: u32, _: *mut u32) -> i32 {
+        status(d, 2)
+    }
+    unsafe extern "C" fn power(d: Device, _: *mut u32) -> i32 {
+        status(d, 4)
+    }
+    unsafe extern "C" fn memory(d: Device, _: *mut NvmlMemory) -> i32 {
+        status(d, 8)
+    }
+
+    proptest! {
+        /// Whichever calls the driver still answers, it only counts as gone when it answers none, and a card that is
+        /// not its own never makes it look gone.
+        #[test]
+        fn the_driver_is_gone_only_when_nothing_answers(answers in 0usize..16, card in proptest::option::of(0u32..3)) {
+            let fns = NvmlFns { utilization, temperature, power, memory, memory_v2: None, reasons: None, processes: None };
+            let nvml = Nvml { lib: None, shutdown: None, fns, devices: vec![(answers as Device, Some((1, 0)))] };
+            let seen = nvml.read(None, card.map(|bus| (bus, 0)));
+            if card.is_some_and(|bus| bus != 1) {
+                prop_assert_eq!(seen.err(), Some(NoFigures::OtherCard));
+            } else {
+                prop_assert_eq!(seen.err(), (answers == 0).then_some(NoFigures::DriverGone));
+            }
+        }
+    }
 }

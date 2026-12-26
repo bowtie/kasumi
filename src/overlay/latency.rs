@@ -98,7 +98,7 @@ pub unsafe fn draw_latency(gfx: &Gfx, rec: &Record, w: f32, h: f32, cfg: &Config
     let cpu_ms = rec.f("cpu_ms").filter(|v| *v > 0.0);
     if widget_frame(&p, rec, "", None, w, h, cfg)? {
         // Header: the GPU and CPU, each with the fps it could reach on its own (1000 / busy ms).
-        let x = part(&p, PAD, gpu_name(), gpu_ms, gpu_color())?;
+        let x = part(&p, PAD, &gpu_name(rec.s("gpu_name")), gpu_ms, gpu_color())?;
         part(&p, x + 24.0, cpu_name(), cpu_ms, cpu_color())?;
 
         // What sets the frame rate, on the right of the header row.

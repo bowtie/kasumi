@@ -23,7 +23,8 @@
 - Older games in a borderless window are found now.
 - The overlay comes back after a graphics driver restart or update instead of Kasumi closing.
 - NVIDIA's library is only loaded from where the driver installs it, never from Kasumi's own folder.
-- With several graphics cards, the figures are those of the card the game runs on.
+- GPU figures come back after a graphics driver restart or update, instead of staying empty until Kasumi restarts.
+- With several graphics cards, the figures and the name are those of the card the game runs on.
 - *Check now* says so when GitHub can't give an answer, instead of *You're up to date*.
 - The overlay has the right size on every monitor when they are scaled differently.
 - One setting Kasumi can't read no longer resets all the others, and the file as it was is kept as *config.json.unreadable*.

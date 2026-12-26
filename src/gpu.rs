@@ -60,6 +60,8 @@ struct CardCounters {
 struct Card {
     /// How the counters name it ("luid_0x00000000_0x0000d1f3").
     name: String,
+    /// What it is called ("NVIDIA GeForce RTX 4070 SUPER").
+    title: String,
     luid: LUID,
     own: f64,
     shared: f64,
@@ -139,6 +141,7 @@ impl WindowsGpu {
             self.cards = cards();
         }
         let of_game = game_card(&self.cards, &game_own, &game_shared);
+        r.card_name = of_game.map(|i| self.cards[i].title.clone());
         r.card = of_game.filter(|_| self.cards.len() > 1).and_then(|i| self.cards[i].place);
         let (Some(c), Some(own)) = (&self.card, own) else { return r };
         let Some(card) = of_game.or_else(|| largest(&self.cards)).map(|i| &self.cards[i]) else { return r };
@@ -201,6 +204,7 @@ fn cards() -> Vec<Card> {
         .filter(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0)
         .map(|d| Card {
             name: format!("luid_0x{:08x}_0x{:08x}_", d.AdapterLuid.HighPart, d.AdapterLuid.LowPart),
+            title: String::from_utf16_lossy(&d.Description).trim_end_matches('\0').to_string(),
             luid: d.AdapterLuid,
             own: d.DedicatedVideoMemory as f64 / GB,
             shared: d.SharedSystemMemory as f64 / GB,

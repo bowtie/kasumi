@@ -3,7 +3,7 @@
 use windows::core::w;
 
 /// The GPU's and CPU's names for the latency widget's header, shortened ("RTX 4070 SUPER",
-/// "AMD Ryzen 7 3700X"). The GPU is the adapter the overlay draws with.
+/// "AMD Ryzen 7 3700X"). This GPU is the adapter the overlay draws with, for when the game's is not known.
 pub static GPU_NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 pub static CPU_NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -53,6 +53,7 @@ pub fn cpu_name() -> &'static str {
     })
 }
 
-pub fn gpu_name() -> &'static str {
-    GPU_NAME.get().map_or("GPU", String::as_str)
+/// The card the game runs on, by its full name from the record.
+pub fn gpu_name(of_game: Option<&str>) -> String {
+    of_game.map(short_gpu_name).or_else(|| GPU_NAME.get().cloned()).unwrap_or_else(|| "GPU".into())
 }

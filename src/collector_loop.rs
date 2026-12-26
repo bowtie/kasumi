@@ -13,7 +13,7 @@
 //! simulation, render submit and present spans of a frame, ms; Reflex games only), gpu_lat (Present()
 //! call to GPU work complete, ms; not for kernel-only presents), to_screen (present start to on
 //! screen, ms), cap (the fps a limiter holds the game to, when known), and hardware fields
-//! gpu_util, gpu_temp, gpu_power, vram_used, vram_total, vram_game, gpu_limit (what holds
+//! gpu_name (the card the game runs on), gpu_util, gpu_temp, gpu_power, vram_used, vram_total, vram_game, gpu_limit (what holds
 //! the GPU's clocks back), cpu_pct, cpu_core (the busiest core), cpu_game, vrr (its name, or off, where the display can), ram_used,
 //! ram_total, ram_game (GB, %, degrees C, W; sent even while waiting for a game). The frame times,
 //! present gaps and latency series travel beside the line as typed [`Frames`] samples.
@@ -203,6 +203,8 @@ impl<T: Copy + PartialEq> Steady<T> {
 /// that one thread after the move.
 struct HwWorker {
     nvml: Option<crate::hw::Nvml>,
+    /// When NVML was last found gone or tried again, until it is back.
+    nvml_lost: Option<Instant>,
     windows_gpu: Option<crate::gpu::WindowsGpu>,
     system: crate::hw::System,
     slowdowns: crate::hw::Slowdowns,
@@ -248,21 +250,35 @@ pub fn run(stop: &AtomicBool, on_line: &mut dyn FnMut(&str, Frames) -> bool) -> 
     let hw_stop = HwStop(Arc::new(AtomicBool::new(false)));
     {
         let (fields, pid_cell, stop_flag) = (hw_fields.clone(), hw_pid.clone(), hw_stop.0.clone());
-        let worker = HwWorker { nvml, windows_gpu, system, slowdowns: Default::default(), vrr: crate::vrr::Vrr::open() };
+        let worker = HwWorker { nvml, nvml_lost: None, windows_gpu, system, slowdowns: Default::default(), vrr: crate::vrr::Vrr::open() };
         let window_cell = hw_window.clone();
         std::thread::spawn(move || {
             crate::thread_cpu::name_current("hardware");
             let mut worker = worker; // the whole struct moves, not its fields one by one
             while !stop_flag.load(Ordering::Relaxed) {
                 let game_pid = Some(pid_cell.load(Ordering::Relaxed)).filter(|&p| p != 0);
+                // The driver restarted or was updated: Windows' counters stand in until NVML answers again.
+                if worker.nvml_lost.is_some_and(|t| t.elapsed() >= NVML_RETRY) {
+                    worker.nvml = crate::hw::Nvml::open().filter(|n| n.read(None, None).is_ok());
+                    worker.nvml_lost = worker.nvml.is_none().then(Instant::now);
+                    if worker.nvml.is_some() {
+                        worker.windows_gpu = crate::gpu::WindowsGpu::open(false);
+                    }
+                }
                 // The game's own VRAM comes from Windows' GPU counters; NVML's per-process list is
                 // only asked when they have nothing.
                 let from_windows = worker.windows_gpu.as_mut().map(|w| w.read(game_pid));
                 let game_vram = from_windows.as_ref().and_then(|g| g.vram_game_gb);
                 let card = from_windows.as_ref().and_then(|g| g.card);
-                let mut gpu = worker.nvml.as_ref().and_then(|n| n.read(if game_vram.is_some() { None } else { game_pid }, card));
-                // The game runs on another maker's card.
-                if gpu.is_none() && worker.nvml.is_some() && let Some(w) = worker.windows_gpu.as_mut() {
+                let card_name = from_windows.as_ref().and_then(|g| g.card_name.clone());
+                let seen = worker.nvml.as_ref().map(|n| n.read(if game_vram.is_some() { None } else { game_pid }, card));
+                if matches!(seen, Some(Err(crate::hw::NoFigures::DriverGone))) {
+                    worker.nvml = None;
+                    worker.nvml_lost = Some(Instant::now());
+                }
+                let mut gpu = seen.and_then(Result::ok);
+                // The game runs on another maker's card, or NVML is gone.
+                if gpu.is_none() && let Some(w) = worker.windows_gpu.as_mut() {
                     w.read_whole_card();
                 }
                 if let (Some(g), Some(v)) = (gpu.as_mut(), game_vram) {
@@ -270,6 +286,7 @@ pub fn run(stop: &AtomicBool, on_line: &mut dyn FnMut(&str, Frames) -> bool) -> 
                 }
                 let mut gpu = gpu.or(from_windows);
                 if let Some(g) = gpu.as_mut() {
+                    g.card_name = card_name;
                     g.slowdown = worker.slowdowns.add(g.slowdown);
                 }
                 let mut text = hw_record(gpu, worker.system.read(game_pid));
@@ -683,6 +700,9 @@ fn send_new(series: &[(i64, f64)], cursor: &mut i64, out: &mut Vec<(i64, f32)>) 
 
 const HW_INTERVAL: Duration = Duration::from_millis(500);
 
+/// How often NVML is tried again after the driver went.
+const NVML_RETRY: Duration = Duration::from_secs(5);
+
 /// Hardware fields, each starting with the separator, to append to a record.
 fn hw_record(gpu: Option<crate::hw::GpuReadout>, sys: crate::hw::SystemReadout) -> String {
     let mut r = String::new();
@@ -690,6 +710,9 @@ fn hw_record(gpu: Option<crate::hw::GpuReadout>, sys: crate::hw::SystemReadout) 
         let _ = write!(r, "{SEP}{k}={v}");
     };
     if let Some(g) = gpu {
+        if let Some(v) = g.card_name {
+            field("gpu_name", v);
+        }
         if let Some(v) = g.usage_pct {
             field("gpu_util", v.to_string());
         }
