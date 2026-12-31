@@ -16,6 +16,7 @@ pub mod logs;
 pub mod process;
 pub mod quit;
 pub mod update;
+pub mod vendors;
 pub mod vrr;
 pub mod settings_ui;
 pub mod shown;
