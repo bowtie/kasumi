@@ -357,7 +357,7 @@ mod tests {
         fn a_card_is_read_as_its_driver_says(cards in proptest::collection::vec((said(), 6..=8i32), 1..4), ask in proptest::option::of(0..5usize), unplaced in proptest::option::of(0..4usize)) {
             let all: Vec<Said> = cards.iter().map(|c| c.0).collect();
             let place = |i: usize| (i as u32 + 1, 0);
-            let devices = cards.iter().enumerate().map(|(i, c)| (i as i32, Some(place(i)).filter(|_| unplaced != Some(i)), c.1)).collect();
+            let devices = cards.iter().enumerate().map(|(i, c)| (i as i32, (unplaced != Some(i)).then_some(place(i)), c.1)).collect();
             let fns = AdlFns { destroy, count: nothing, adapters: no_adapters, caps: no_caps, power: Some(power), pmlog: Some(pmlog) };
             let amd = Amd { lib: None, context: all.as_ptr() as Context, fns: Some(fns), devices };
             let seen = amd.read(None, ask.map(place));
