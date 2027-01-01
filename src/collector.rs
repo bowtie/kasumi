@@ -2048,9 +2048,12 @@ impl Stats {
             return true;
         }
         let rate = 1000.0 / self.present_avg_ms;
-        let full = hz / f64::from(interval);
         let near = |target: f64| (rate - target).abs() <= target * 0.015;
-        near(full) || near(full - full * full / 3600.0)
+        // Windows leaves the decimals out: it says 59 for a display at 59.94 (60 / 1.001).
+        [hz, (hz + 1.0) / 1.001].into_iter().any(|hz| {
+            let full = hz / f64::from(interval);
+            near(full) || near(full - full * full / 3600.0)
+        })
     }
 
     /// Whether the last second's present gaps look held by a limiter: steady, and almost none shorter than
@@ -3387,16 +3390,20 @@ mod tests {
             prop_assert!((st.display_avg_ms - 8.0).abs() < 0.01, "{}", st.display_avg_ms);
         }
 
-        /// Only a game that runs at its monitor's rate is said to be held by vsync.
+        /// Only a game that runs at its monitor's rate is said to be held by vsync, also where Windows leaves out the
+        /// decimals of that rate.
         #[test]
-        fn vsync_is_named_only_at_the_refresh_rate(hz in prop_oneof![Just(60.0), Just(144.0), Just(240.0)], share in 0.3..1.02f64, seen in 0..5usize) {
+        fn vsync_is_named_only_at_the_refresh_rate(hz in prop_oneof![Just(59.94), Just(60.0), Just(119.88), Just(143.86), Just(144.0), Just(239.76), Just(240.0)], share in 0.3..1.02f64, seen in 0..5usize) {
             let shown = [None, Some("vsync"), Some("frame cap"), Some("CPU bound"), Some("GPU bound")][seen];
             let frame = 1000.0 / (hz * share);
             let mut st = stats(frame, frame * 0.3, frame * 0.3);
-            (st.sync_interval, st.refresh_hz) = (Some(1), Some(hz));
+            (st.sync_interval, st.refresh_hz) = (Some(1), Some(f64::trunc(hz)));
             let reflex = hz - hz * hz / 3600.0;
-            let near = |target: f64| (hz * share - target).abs() <= target * 0.015;
-            prop_assert_eq!(st.verdict_after(shown) == Some("vsync"), near(hz) || near(reflex));
+            let off = [hz, reflex].map(|target| (hz * share / target - 1.0).abs()).into_iter().fold(f64::MAX, f64::min);
+            let vsync = st.verdict_after(shown) == Some("vsync");
+            prop_assert!(vsync || off > 0.0145, "{} of {} Hz is not named", hz * share, hz);
+            // A little more is let through for the decimals left out.
+            prop_assert!(!vsync || off < 0.035, "{} of {} Hz is named", hz * share, hz);
         }
 
         /// Events that are cut short or make no sense are not read past their end.
