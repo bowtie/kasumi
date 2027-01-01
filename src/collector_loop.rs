@@ -256,7 +256,7 @@ pub fn run(stop: &AtomicBool, on_line: &mut dyn FnMut(&str, Frames) -> bool) -> 
             while !stop_flag.load(Ordering::Relaxed) {
                 let game_pid = Some(pid_cell.load(Ordering::Relaxed)).filter(|&p| p != 0);
                 // The driver restarted or was updated: Windows' counters stand in until its library answers again.
-                if worker.vendors.overdue() && worker.vendors.retry() {
+                if worker.vendors.overdue(Instant::now()) && worker.vendors.retry(Instant::now()) {
                     worker.windows_gpu = crate::gpu::WindowsGpu::open(false);
                 }
                 // The game's own VRAM comes from Windows' GPU counters; NVML's per-process list is
@@ -265,7 +265,7 @@ pub fn run(stop: &AtomicBool, on_line: &mut dyn FnMut(&str, Frames) -> bool) -> 
                 let game_vram = from_windows.as_ref().and_then(|g| g.vram_game_gb);
                 let card = from_windows.as_ref().and_then(|g| g.card);
                 let card_name = from_windows.as_ref().and_then(|g| g.card_name.clone());
-                let seen = worker.vendors.read(if game_vram.is_some() { None } else { game_pid }, card);
+                let seen = worker.vendors.read(if game_vram.is_some() { None } else { game_pid }, card, Instant::now());
                 // The game runs on another maker's card, or the library is gone or doesn't say how busy
                 // the card is (AMD's and Intel's don't): Windows tells the whole card from now on.
                 let busy = matches!(&seen, Some(Ok(g)) if g.usage_pct.is_some());

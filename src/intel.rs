@@ -437,50 +437,6 @@ mod tests {
         Item { supported: true, units: 0, kind, value }
     }
 
-    #[test]
-    fn power_is_what_lies_between_two_snapshots() {
-        let at = |energy, time| Some(Sample { energy, time });
-        assert_eq!(power(at(1000.0, 10.0), Sample { energy: 1125.0, time: 11.0 }), Some(125.0));
-        // The first reading has nothing before it.
-        assert_eq!(power(None, Sample { energy: 1125.0, time: 11.0 }), None);
-        // The counter went backwards: the GPU was reset.
-        assert_eq!(power(at(1000.0, 10.0), Sample { energy: 5.0, time: 11.0 }), None);
-        // No time passed, or nothing made sense of it.
-        assert_eq!(power(at(1000.0, 10.0), Sample { energy: 1100.0, time: 10.0 }), None);
-        assert_eq!(power(at(1000.0, 10.0), Sample { energy: 900_000.0, time: 11.0 }), None);
-        // No energy spent is no watts, which is a reading.
-        assert_eq!(power(at(1000.0, 10.0), Sample { energy: 1000.0, time: 11.0 }), Some(0.0));
-    }
-
-    #[test]
-    fn the_temperature_is_read_whatever_type_it_comes_in() {
-        let read = |kind: i32, value: Value| readout(&Telemetry { gpu_temp: item(kind, value), ..Telemetry::blank() }, None).0.temp_c;
-        assert_eq!(read(DOUBLE, Value { datadouble: 67.6 }), Some(68));
-        assert_eq!(read(UINT32, Value { datau32: 54 }), Some(54));
-        assert_eq!(read(INT16, Value { data16: 61 }), Some(61));
-        // Not a GPU's, or none given.
-        assert_eq!(read(DOUBLE, Value { datadouble: -5.0 }), None);
-        assert_eq!(read(DOUBLE, Value { datadouble: 300.0 }), None);
-        assert_eq!(readout(&Telemetry::blank(), None).0.temp_c, None);
-    }
-
-    #[test]
-    fn what_holds_the_clocks_back_is_named_as_for_every_maker() {
-        let limits = |power, heat, current, voltage, idle| {
-            readout(&Telemetry { gpu_power_limited: power, gpu_temperature_limited: heat, gpu_current_limited: current, gpu_voltage_limited: voltage, gpu_utilization_limited: idle, ..Telemetry::blank() }, None).0.slowdown
-        };
-        assert_eq!(limits(true, false, true, false, false), LIMIT_POWER | LIMIT_CURRENT);
-        assert_eq!(limits(false, true, false, false, false), LIMIT_HEAT);
-        assert_eq!(limits(false, false, false, true, false), LIMIT_VOLTAGE);
-        // Idle is no slowdown.
-        assert_eq!(limits(false, false, false, false, true), 0);
-        assert_eq!(crate::hw::slowdown_name(limits(true, true, true, true, true)), Some("heat limit"), "the most serious first");
-    }
-
-    // A made-up library. Each call is a new second with 100 J more spent; the handle is the degrees.
-    thread_local! {
-        static CALLS: Cell<u32> = const { Cell::new(0) };
-    }
     unsafe extern "C" fn close(_: Handle) -> i32 {
         SUCCESS
     }
@@ -490,98 +446,141 @@ mod tests {
     unsafe extern "C" fn no_properties(_: Handle, _: *mut Properties) -> i32 {
         -1
     }
+
+    /// A made-up GPU, which a handle points to: its figures at the moment, or none.
+    struct Gpu {
+        answers: Cell<bool>,
+        energy: Cell<f64>,
+        time: Cell<f64>,
+        degrees: f64,
+    }
     unsafe extern "C" fn telemetry(handle: Handle, t: *mut Telemetry) -> i32 {
-        // SAFETY: the caller hands in a whole Telemetry.
+        // SAFETY: the handle points to a `Gpu`, and the caller hands in a whole Telemetry.
         unsafe {
-            if (*t).size != 1024 || (*t).version != 1 || handle.is_null() {
+            let gpu = &*(handle as *const Gpu);
+            if (*t).size != 1024 || (*t).version != 1 || !gpu.answers.get() {
                 return -1;
             }
-            let n = CALLS.with(|c| {
-                let n = c.get();
-                c.set(n + 1);
-                n
-            }) as f64;
-            (*t).time = item(DOUBLE, Value { datadouble: 1_700_000_000.0 + n });
-            (*t).gpu_energy = item(DOUBLE, Value { datadouble: 5000.0 + n * 100.0 });
-            (*t).gpu_temp = item(DOUBLE, Value { datadouble: handle as usize as f64 });
+            (*t).time = item(DOUBLE, Value { datadouble: gpu.time.get() });
+            (*t).gpu_energy = item(DOUBLE, Value { datadouble: gpu.energy.get() });
+            (*t).gpu_temp = item(DOUBLE, Value { datadouble: gpu.degrees });
             SUCCESS
         }
     }
-    fn fakes() -> IgclFns {
-        IgclFns { close, devices: no_devices, properties: no_properties, telemetry }
-    }
-    fn intel(devices: Vec<(Handle, Option<PciPlace>)>) -> Intel {
-        Intel { lib: None, api: None, fns: Some(fakes()), devices: devices.into_iter().map(|d| (d.0, d.1, Cell::new(None))).collect() }
-    }
 
-    #[test]
-    fn the_card_asked_for_is_the_card_read_and_power_takes_two_readings() {
-        CALLS.with(|c| c.set(0));
-        let two = intel(vec![(41usize as Handle, Some((1, 0))), (62usize as Handle, Some((3, 0)))]);
-        assert_eq!(two.places(), vec![Some((1, 0)), Some((3, 0))]);
-        let first = two.read(None, Some((3, 0))).unwrap();
-        assert_eq!((first.temp_c, first.power_w), (Some(62), None));
-        assert_eq!(two.read(None, Some((3, 0))).unwrap().power_w, Some(100.0));
-        // The other card has snapshots of its own.
-        assert_eq!(two.read(Some(7), Some((1, 0))).unwrap().power_w, None);
-        assert_eq!(two.read(Some(7), Some((1, 0))).unwrap().power_w, Some(100.0));
-        assert_eq!(two.read(None, Some((9, 9))).err(), Some(NoFigures::OtherCard));
-        // Without a place to go by, the first.
-        assert_eq!(two.read(None, None).unwrap().temp_c, Some(41));
+    // What `listed` and `described` say there is: each device's LUID, and whether it is a graphics one. Handles count from 1.
+    thread_local! {
+        static DEVICES: std::cell::RefCell<Vec<(u64, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
     }
-
-    #[test]
-    fn a_library_that_answers_nothing_is_gone() {
-        let gone = intel(vec![(0usize as Handle, Some((1, 0)))]);
-        assert_eq!(gone.read(None, Some((1, 0))).err(), Some(NoFigures::DriverGone));
-    }
-
-    #[test]
-    fn a_gpu_is_found_by_the_luid_the_library_writes() {
-        unsafe extern "C" fn two_devices(_: Handle, n: *mut u32, handles: *mut Handle) -> i32 {
-            // SAFETY: asked once for the count, once for as many handles.
-            unsafe {
-                if handles.is_null() {
-                    *n = 2;
-                } else {
-                    *handles = 1usize as Handle;
-                    *handles.add(1) = 2usize as Handle;
-                }
-                SUCCESS
+    unsafe extern "C" fn listed(_: Handle, n: *mut u32, handles: *mut Handle) -> i32 {
+        let count = DEVICES.with_borrow(Vec::len);
+        // SAFETY: asked once for the count, once for as many handles.
+        unsafe {
+            *n = count as u32;
+            if !handles.is_null() {
+                (0..count).for_each(|i| *handles.add(i) = (i + 1) as Handle);
             }
         }
-        unsafe extern "C" fn properties(handle: Handle, props: *mut Properties) -> i32 {
-            // SAFETY: the caller hands in a whole Properties, with room for a LUID where it says.
-            unsafe {
-                let p = &mut *props;
-                if p.size != 320 || p.device_id_size as usize != LUID_BYTES || p.device_id.is_null() {
-                    return -1;
-                }
-                // The second is not a graphics device.
-                p.device_type = if handle as usize == 1 { GRAPHICS } else { 2 };
-                let written = LUID { LowPart: 0xd1f3, HighPart: 0 };
-                std::ptr::copy_nonoverlapping(&written as *const LUID as *const u8, p.device_id.cast::<u8>(), LUID_BYTES);
-                SUCCESS
+        SUCCESS
+    }
+    unsafe extern "C" fn described(handle: Handle, props: *mut Properties) -> i32 {
+        let (luid, graphics) = DEVICES.with_borrow(|d| d[handle as usize - 1]);
+        // SAFETY: the caller hands in a whole Properties, with room for a LUID where it says.
+        unsafe {
+            let p = &mut *props;
+            if p.size != 320 || p.device_id_size as usize != LUID_BYTES || p.device_id.is_null() {
+                return -1;
             }
+            p.device_type = if graphics { GRAPHICS } else { 2 };
+            p.device_id.cast::<[u8; LUID_BYTES]>().write_unaligned(luid.to_le_bytes());
         }
-        let windows = vec![
-            (LUID { LowPart: 0x1111, HighPart: 0 }, String::from("NVIDIA GeForce RTX 4070 SUPER"), Some((1, 0))),
-            (LUID { LowPart: 0xd1f3, HighPart: 0 }, String::from("Intel(R) Arc(TM) B580 Graphics"), Some((3, 0))),
-        ];
-        let fns = IgclFns { devices: two_devices, properties, ..fakes() };
-        assert_eq!(devices(&fns, 1usize as Handle, &windows).unwrap(), vec![(1usize as Handle, Some((3, 0)))]);
-        // Not a card Windows sees: no place, but still read.
-        assert_eq!(devices(&fns, 1usize as Handle, &windows[..1]).unwrap(), vec![(1usize as Handle, None)]);
+        SUCCESS
     }
 
     proptest! {
         #![proptest_config(ProptestConfig { failure_persistence: None, ..Default::default() })]
 
-        /// Whatever two snapshots say, the power is no GPU's or is within what a GPU draws.
+        /// Whatever two snapshots say, the power is none or within what a GPU draws.
         #[test]
         fn power_a_gpu_could_draw(before in any::<(f64, f64)>(), after in any::<(f64, f64)>()) {
             let seen = power(Some(Sample { energy: before.0, time: before.1 }), Sample { energy: after.0, time: after.1 });
             prop_assert!(seen.is_none_or(|w| (0.0..=MOST_POWER).contains(&w)));
+        }
+
+        /// A temperature is read whatever type it comes in, and left out if no GPU could have it or the type is unknown.
+        #[test]
+        fn a_temperature_is_read_in_any_type(degrees in -100..120i8, far in 201.0..1e9f64) {
+            let read = |kind: i32, value: Value| readout(&Telemetry { gpu_temp: item(kind, value), ..Telemetry::blank() }, None).0.temp_c;
+            let want = u32::try_from(degrees).ok();
+            let signed = [
+                (INT8, Value { data8: degrees }), (INT16, Value { data16: degrees.into() }), (INT32, Value { data32: degrees.into() }),
+                (INT64, Value { data64: degrees.into() }), (FLOAT, Value { datafloat: degrees.into() }), (DOUBLE, Value { datadouble: degrees.into() }),
+            ];
+            for (kind, value) in signed {
+                prop_assert_eq!(read(kind, value), want, "type {}", kind);
+            }
+            if let Some(d) = want {
+                let unsigned = [(UINT8, Value { datau8: d as u8 }), (UINT16, Value { datau16: d as u16 }), (UINT32, Value { datau32: d }), (UINT64, Value { datau64: d.into() })];
+                for (kind, value) in unsigned {
+                    prop_assert_eq!(read(kind, value), want, "type {}", kind);
+                }
+            }
+            prop_assert_eq!(read(DOUBLE, Value { datadouble: far }), None);
+            prop_assert_eq!(read(DOUBLE + 1, Value { datau64: 50 }), None);
+        }
+
+        /// Whichever limits the library sets, each is passed on, and being idle is none.
+        #[test]
+        fn every_limit_is_passed_on(on in any::<[bool; 5]>()) {
+            let [power, heat, current, voltage, idle] = on;
+            let t = Telemetry { gpu_power_limited: power, gpu_temperature_limited: heat, gpu_current_limited: current, gpu_voltage_limited: voltage, gpu_utilization_limited: idle, ..Telemetry::blank() };
+            let want = on.into_iter().zip([LIMIT_POWER, LIMIT_HEAT, LIMIT_CURRENT, LIMIT_VOLTAGE, 0]).filter(|l| l.0).fold(0, |all, l| all | l.1);
+            prop_assert_eq!(readout(&t, None).0.slowdown, want);
+        }
+
+        /// Whichever GPU is asked for, in any order and with resets and silences between: it is the one read, its power is
+        /// what it drew since it was last read itself, and there is none the first time or after a reset.
+        #[test]
+        fn each_gpu_has_a_power_of_its_own(steps in proptest::collection::vec((0..4usize, 0.0..900.0f64, 0.1..5.0f64, 0..10u8), 1..60)) {
+            let gpus: Vec<Gpu> = (0..3).map(|i| Gpu { answers: Cell::new(true), energy: Cell::new(5000.0), time: Cell::new(1.7e9), degrees: 40.0 + i as f64 }).collect();
+            let place = |i: usize| (i as u32 + 1, 0);
+            let devices = gpus.iter().enumerate().map(|(i, g)| (g as *const Gpu as Handle, Some(place(i)), Cell::new(None))).collect();
+            let intel = Intel { lib: None, api: None, fns: Some(IgclFns { close, devices: no_devices, properties: no_properties, telemetry }), devices };
+            let mut read = [false; 3];
+            for (i, watts, seconds, event) in steps {
+                let Some(gpu) = gpus.get(i) else {
+                    prop_assert_eq!(intel.read(None, Some(place(i))), Err(NoFigures::OtherCard));
+                    continue;
+                };
+                gpu.answers.set(event != 0);
+                if event == 0 {
+                    prop_assert_eq!(intel.read(None, Some(place(i))), Err(NoFigures::DriverGone));
+                    continue;
+                }
+                let reset = event == 1;
+                gpu.time.set(gpu.time.get() + seconds);
+                gpu.energy.set(if reset { gpu.energy.get() - 1000.0 } else { gpu.energy.get() + watts * seconds });
+                let seen = intel.read(None, Some(place(i))).unwrap();
+                prop_assert_eq!(seen.temp_c, Some(40 + i as u32));
+                if read[i] && !reset {
+                    prop_assert!(seen.power_w.is_some_and(|w| (w - watts).abs() < 0.01), "{:?} for {}", seen.power_w, watts);
+                } else {
+                    prop_assert_eq!(seen.power_w, None);
+                }
+                read[i] = true;
+            }
+        }
+
+        /// Whatever devices the library has and cards Windows sees: every graphics device is listed once, with the place of
+        /// the card with its LUID, or none where Windows has no such card.
+        #[test]
+        fn a_gpu_is_found_by_its_luid(there in proptest::collection::btree_map(any::<u64>(), any::<(bool, bool)>(), 0..6)) {
+            DEVICES.set(there.iter().map(|(luid, d)| (*luid, d.0)).collect());
+            let windows: Vec<_> = there.iter().enumerate().filter(|(_, (_, d))| d.1)
+                .map(|(i, (l, _))| (LUID { LowPart: *l as u32, HighPart: (*l >> 32) as i32 }, String::new(), Some((i as u32, 0)))).collect();
+            let want: Vec<_> = there.values().enumerate().filter(|(_, d)| d.0).map(|(i, d)| ((i + 1) as Handle, d.1.then_some((i as u32, 0)))).collect();
+            let fns = IgclFns { close, devices: listed, properties: described, telemetry };
+            prop_assert_eq!(devices(&fns, 1usize as Handle, &windows), (!want.is_empty()).then_some(want));
         }
     }
 }

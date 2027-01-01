@@ -270,9 +270,9 @@ fn read_with(fns: &AdlFns, context: Context, index: i32, overdrive: i32) -> Opti
         }
         if r.power_w.is_none() && OVERDRIVE_POWER.contains(&overdrive) && let Some(power) = fns.power {
             let mut w = 0;
-            if power(context, index, TOTAL_POWER, &mut w) == ADL_OK && (0..=MOST_POWER * 256).contains(&w) {
+            if power(context, index, TOTAL_POWER, &mut w) == ADL_OK {
                 answered = true;
-                r.power_w = Some(w as f64 / 256.0);
+                r.power_w = (0..=MOST_POWER * 256).contains(&w).then_some(w as f64 / 256.0);
             }
         }
     }
@@ -299,8 +299,16 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
-    // A made-up driver, answering by the bits of the context: bit 0 no temperature, bits 1.. the limits,
-    // bit 4 nothing at all.
+    /// What a made-up driver says of a card; the context points to one for each index.
+    #[derive(Clone, Copy, Debug)]
+    struct Said {
+        answers: bool,
+        /// Temperature, power and limits: whether there is one, and its value.
+        sensors: [(bool, i32); 3],
+        /// Overdrive 6's power, in 256ths of a watt.
+        power: i32,
+    }
+
     unsafe extern "C" fn destroy(_: Context) -> i32 {
         ADL_OK
     }
@@ -313,89 +321,62 @@ mod tests {
     unsafe extern "C" fn no_caps(_: Context, _: i32, _: *mut i32, _: *mut i32, _: *mut i32) -> i32 {
         -1
     }
-    unsafe extern "C" fn pmlog(context: Context, _: i32, log: *mut PmLog) -> i32 {
-        // SAFETY: the caller hands in a whole PmLog.
+    unsafe extern "C" fn pmlog(context: Context, index: i32, log: *mut PmLog) -> i32 {
+        // SAFETY: the context points to a `Said` for every index, and the caller hands in a whole PmLog.
         unsafe {
-            (*log).sensors[TEMPERATURE] = Sensor { supported: (context as usize & 1 == 0) as i32, value: 74 };
-            (*log).sensors[POWER] = Sensor { supported: 1, value: 213 };
-            (*log).sensors[THROTTLER] = Sensor { supported: 1, value: (context as usize >> 1) as i32 };
-            if context as usize & 16 == 0 { ADL_OK } else { -1 }
+            let said = &*(context as *const Said).add(index as usize);
+            for (i, (supported, value)) in [TEMPERATURE, POWER, THROTTLER].into_iter().zip(said.sensors) {
+                (*log).sensors[i] = Sensor { supported: supported as i32, value };
+            }
+            if said.answers { ADL_OK } else { -1 }
         }
     }
-    unsafe extern "C" fn power(context: Context, _: i32, kind: i32, out: *mut i32) -> i32 {
-        // SAFETY: the caller hands in an int.
+    unsafe extern "C" fn power(context: Context, index: i32, kind: i32, out: *mut i32) -> i32 {
+        // SAFETY: the context points to a `Said` for every index, and the caller hands in an int.
         unsafe {
-            *out = if kind == TOTAL_POWER { 51200 } else { 0 };
-            if context as usize & 16 == 0 { ADL_OK } else { -1 }
+            let said = &*(context as *const Said).add(index as usize);
+            *out = if kind == TOTAL_POWER { said.power } else { 0 };
+            if said.answers { ADL_OK } else { -1 }
         }
     }
-    fn fakes() -> AdlFns {
-        AdlFns { destroy, count: nothing, adapters: no_adapters, caps: no_caps, power: Some(power), pmlog: Some(pmlog) }
-    }
-    fn amd(devices: Vec<(i32, Option<PciPlace>, i32)>) -> Amd {
-        Amd { lib: None, context: 0usize as Context, fns: Some(fakes()), devices }
-    }
 
-    #[test]
-    fn power_is_in_watts_whichever_overdrive_says_it() {
-        let (overdrive8, overdrive6) = (read_with(&fakes(), 0usize as Context, 0, 8).unwrap(), read_with(&fakes(), 0usize as Context, 0, 6).unwrap());
-        assert_eq!(overdrive8.power_w, Some(213.0));
-        assert_eq!(overdrive6.power_w, Some(200.0));
-        assert_eq!(overdrive6.temp_c, None, "Overdrive 6 has no PMLog to read the temperature from");
-    }
-
-    #[test]
-    fn what_holds_the_clocks_back_is_named_as_for_every_maker() {
-        let read = |bits: usize| read_with(&fakes(), (bits << 1) as Context, 0, 8).unwrap();
-        let all = read(0b111);
-        assert_eq!(all.slowdown, LIMIT_POWER | LIMIT_HEAT | LIMIT_CURRENT);
-        assert_eq!(crate::hw::slowdown_name(all.slowdown), Some("heat limit"), "the most serious first");
-        assert_eq!(crate::hw::slowdown_name(read(0b101).slowdown), Some("power limit"), "a current limit is a power limit");
-        assert_eq!(crate::hw::slowdown_name(read(0).slowdown), None);
-        assert_eq!(read(0).power_w, Some(213.0), "limits off says nothing about the power");
-    }
-
-    #[test]
-    fn a_driver_that_answers_nothing_is_gone() {
-        assert!(read_with(&fakes(), 16usize as Context, 0, 8).is_none());
-        assert!(read_with(&fakes(), 16usize as Context, 0, 7).is_none());
-        // No temperature is still an answer.
-        assert!(read_with(&fakes(), 1usize as Context, 0, 8).is_some());
-    }
-
-    #[test]
-    fn the_card_asked_for_is_the_card_read() {
-        let two = amd(vec![(1, Some((1, 0)), 8), (2, Some((3, 0)), 7)]);
-        assert_eq!(two.places(), vec![Some((1, 0)), Some((3, 0))]);
-        // The second card, by its place: Overdrive 7, so its power comes in 256ths.
-        assert_eq!(two.read(None, Some((3, 0))).unwrap().power_w, Some(200.0));
-        assert_eq!(two.read(Some(42), Some((9, 9))).err(), Some(NoFigures::OtherCard));
-        // Without a place to go by, the first.
-        assert_eq!(two.read(None, None).unwrap().power_w, Some(213.0));
-        // A place is only believed when every card says where it is.
-        let unsure = amd(vec![(1, None, 8), (2, Some((3, 0)), 7)]);
-        assert_eq!(unsure.read(None, Some((3, 0))).unwrap().power_w, Some(213.0));
+    /// Figures a card could have, and any others.
+    fn said() -> impl Strategy<Value = Said> {
+        let value = || prop_oneof![-5..1200i32, any::<i32>()];
+        let sensor = move || (any::<bool>(), value());
+        (any::<bool>(), [sensor(), sensor(), sensor()], prop_oneof![-5..300_000i32, any::<i32>()]).prop_map(|(answers, sensors, power)| Said { answers, sensors, power })
     }
 
     proptest! {
         #![proptest_config(ProptestConfig { failure_persistence: None, ..Default::default() })]
 
-        /// Whatever a sensor says, what is shown could be a card's: no watts beyond a thousand, no degrees beyond two hundred.
+        /// Whatever the driver says of however many cards: the card asked for is the one read, each figure is what the
+        /// driver gave, in watts and degrees, or left out if no card could have it, and only a driver that answers nothing
+        /// is gone.
         #[test]
-        fn figures_a_card_could_have(degrees in any::<i32>(), watts in any::<i32>()) {
-            unsafe extern "C" fn odd(context: Context, _: i32, log: *mut PmLog) -> i32 {
-                // SAFETY: the caller hands in a whole PmLog.
-                unsafe {
-                    (*log).sensors[TEMPERATURE] = Sensor { supported: 1, value: context as i32 };
-                    (*log).sensors[POWER] = Sensor { supported: 1, value: (context as usize >> 32) as i32 };
-                    ADL_OK
-                }
-            }
-            let context = (watts as u32 as usize) << 32 | degrees as u32 as usize;
-            let fns = AdlFns { pmlog: Some(odd), ..fakes() };
-            let read = read_with(&fns, context as Context, 0, 8).unwrap();
-            prop_assert!(read.temp_c.is_none_or(|t| t <= MOST_DEGREES as u32));
-            prop_assert!(read.power_w.is_none_or(|w| w <= MOST_POWER as f64));
+        fn a_card_is_read_as_its_driver_says(cards in proptest::collection::vec((said(), 6..=8i32), 1..4), ask in proptest::option::of(0..5usize), unplaced in proptest::option::of(0..4usize)) {
+            let all: Vec<Said> = cards.iter().map(|c| c.0).collect();
+            let place = |i: usize| (i as u32 + 1, 0);
+            let devices = cards.iter().enumerate().map(|(i, c)| (i as i32, Some(place(i)).filter(|_| unplaced != Some(i)), c.1)).collect();
+            let fns = AdlFns { destroy, count: nothing, adapters: no_adapters, caps: no_caps, power: Some(power), pmlog: Some(pmlog) };
+            let amd = Amd { lib: None, context: all.as_ptr() as Context, fns: Some(fns), devices };
+            let seen = amd.read(None, ask.map(place));
+            // A place is only gone by when every card says where it is; without one, the first is read.
+            let i = ask.filter(|_| unplaced.is_none_or(|u| u >= cards.len())).unwrap_or(0);
+            let Some(&(said, overdrive)) = cards.get(i) else {
+                prop_assert_eq!(seen, Err(NoFigures::OtherCard));
+                return Ok(());
+            };
+            let within = |(there, v): (bool, i32), most: i32| (there && (0..=most).contains(&v)).then_some(v);
+            let [temperature, watts, limits] = said.sensors;
+            let want = if overdrive == OVERDRIVE_PMLOG {
+                let bits = if limits.0 { limits.1 } else { 0 };
+                let slowdown = [LIMIT_POWER, LIMIT_HEAT, LIMIT_CURRENT].into_iter().enumerate().filter(|(bit, _)| bits >> bit & 1 == 1).fold(0, |all, l| all | l.1);
+                GpuReadout { temp_c: within(temperature, MOST_DEGREES).map(|t| t as u32), power_w: within(watts, MOST_POWER).map(f64::from), slowdown, ..Default::default() }
+            } else {
+                GpuReadout { power_w: within((true, said.power), MOST_POWER * 256).map(|w| f64::from(w) / 256.0), ..Default::default() }
+            };
+            prop_assert_eq!(seen, if said.answers { Ok(want) } else { Err(NoFigures::DriverGone) });
         }
     }
 }

@@ -21,7 +21,7 @@ use windows::Win32::System::Threading::{
 
 pub const GB: f64 = 1024.0 * 1024.0 * 1024.0;
 
-#[derive(Default, Clone)]
+#[derive(Default, Clone, PartialEq, Debug)]
 pub struct GpuReadout {
     pub usage_pct: Option<u32>,
     pub temp_c: Option<u32>,
@@ -799,41 +799,11 @@ mod tests {
         status(d, 8)
     }
 
-    #[test]
-    fn what_a_library_leaves_unsaid_comes_from_windows() {
-        // AMD's and Intel's know the power, the limits and the temperature, but not how busy the card is.
-        let library = GpuReadout { power_w: Some(150.0), temp_c: Some(70), slowdown: LIMIT_CURRENT, card_name: Some(String::from("the library's")), ..Default::default() };
-        let windows = GpuReadout {
-            usage_pct: Some(97),
-            temp_c: Some(55),
-            power_w: Some(999.0),
-            vram_used_gb: Some(10.5),
-            vram_total_gb: Some(16.0),
-            vram_game_gb: Some(4.0),
-            slowdown: 0,
-            card: Some((1, 0)),
-            card_name: Some(String::from("Windows'")),
-        };
-        let mut merged = library.clone();
-        merged.fill_from(windows.clone());
-        assert_eq!((merged.power_w, merged.temp_c, merged.slowdown), (Some(150.0), Some(70), LIMIT_CURRENT), "what both say stays the library's");
-        assert_eq!((merged.usage_pct, merged.vram_used_gb, merged.vram_total_gb, merged.vram_game_gb), (Some(97), Some(10.5), Some(16.0), Some(4.0)));
-        assert_eq!(merged.card_name.as_deref(), Some("the library's"), "the card is not Windows' to say here");
-        assert_eq!(merged.card, None);
-        // A library without a temperature (Overdrive 6 has none) gets Windows'.
-        let mut no_temperature = GpuReadout { power_w: Some(120.0), ..Default::default() };
-        no_temperature.fill_from(windows);
-        assert_eq!(no_temperature.temp_c, Some(55));
-    }
-
-    #[test]
-    fn the_limits_of_every_maker_are_named_the_same() {
-        assert_eq!(slowdown_name(LIMIT_HEAT), Some("heat limit"));
-        assert_eq!(slowdown_name(LIMIT_POWER), Some("power limit"));
-        assert_eq!(slowdown_name(LIMIT_CURRENT), Some("power limit"), "more current than the supply gives is a power limit");
-        assert_eq!(slowdown_name(LIMIT_VOLTAGE), Some("voltage limit"));
-        assert_eq!(slowdown_name(LIMIT_CURRENT | LIMIT_VOLTAGE), Some("power limit"), "the most serious first");
-        assert_eq!(slowdown_name(0), None);
+    prop_compose! {
+        fn any_readout()(usage_pct in any::<Option<u32>>(), temp_c in any::<Option<u32>>(), gb in proptest::array::uniform4(proptest::option::of(0.0..999.0f64)), slowdown in any::<u64>(), card in any::<Option<PciPlace>>(), card_name in any::<Option<String>>()) -> GpuReadout {
+            let [power_w, vram_used_gb, vram_total_gb, vram_game_gb] = gb;
+            GpuReadout { usage_pct, temp_c, power_w, vram_used_gb, vram_total_gb, vram_game_gb, slowdown, card, card_name }
+        }
     }
 
     proptest! {
@@ -849,6 +819,33 @@ mod tests {
             } else {
                 prop_assert_eq!(seen.err(), (answers == 0).then_some(NoFigures::DriverGone));
             }
+        }
+
+        /// Whatever a maker's library and Windows say: a figure of the library stays, one it leaves unsaid is Windows', and
+        /// the limits and the card are never Windows' to say.
+        #[test]
+        fn windows_says_only_what_the_library_leaves_unsaid(library in any_readout(), windows in any_readout()) {
+            let mut both = library.clone();
+            both.fill_from(windows.clone());
+            let want = GpuReadout {
+                usage_pct: library.usage_pct.or(windows.usage_pct),
+                temp_c: library.temp_c.or(windows.temp_c),
+                power_w: library.power_w.or(windows.power_w),
+                vram_used_gb: library.vram_used_gb.or(windows.vram_used_gb),
+                vram_total_gb: library.vram_total_gb.or(windows.vram_total_gb),
+                vram_game_gb: library.vram_game_gb.or(windows.vram_game_gb),
+                ..library
+            };
+            prop_assert_eq!(both, want);
+        }
+
+        /// Whichever limits a library sets at once, the most serious is named: heat, then power or current, then voltage.
+        #[test]
+        fn the_most_serious_limit_is_named(heat in any::<bool>(), power in any::<bool>(), current in any::<bool>(), voltage in any::<bool>()) {
+            let bits = [(heat, LIMIT_HEAT), (power, LIMIT_POWER), (current, LIMIT_CURRENT), (voltage, LIMIT_VOLTAGE)];
+            let set = bits.iter().filter(|b| b.0).fold(0, |all, b| all | b.1);
+            let want = if heat { Some("heat limit") } else if power || current { Some("power limit") } else { voltage.then_some("voltage limit") };
+            prop_assert_eq!(slowdown_name(set), want);
         }
     }
 }
