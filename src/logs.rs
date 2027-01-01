@@ -21,16 +21,15 @@ pub fn append(name: &str, line: &str) {
     }
 }
 
+/// The local time, as the logs date their lines.
+pub fn stamp() -> String {
+    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond)
+}
+
 /// Notes in crash.log why `part` of Kasumi (the overlay, the settings window) ended.
 pub fn crash(part: &str, why: &str) {
-    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
-    append(
-        "crash",
-        &format!(
-            "{:04}-{:02}-{:02} {:02}:{:02}:{:02} Kasumi {} {part}: {why}",
-            t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, env!("CARGO_PKG_VERSION")
-        ),
-    );
+    append("crash", &format!("{} Kasumi {} {part}: {why}", stamp(), env!("CARGO_PKG_VERSION")));
 }
 
 /// From now on every panic is noted, with where in the code it was. In release builds a panic ends the program at once,

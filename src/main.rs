@@ -13,7 +13,8 @@
 //! lifetime by a job object. A tray icon offers Settings, Show/hide and Quit.
 //! Needs administrator rights for event tracing; it asks for them (UAC) when started without.
 //! `Kasumi.exe --settings` opens only the settings window; `Kasumi.exe --frametest` runs the frame
-//! statistics diagnostic (add `--load-gfx` to test with the graphics stack loaded).
+//! statistics diagnostic (add `--load-gfx` to test with the graphics stack loaded); `Kasumi.exe --gputest`
+//! says what every GPU maker's library reads off this computer's cards, and exits.
 
 #![allow(unsafe_op_in_unsafe_fn)]
 // A windowed program, so starting it never opens a console window. `--frametest` attaches to the
@@ -61,6 +62,22 @@ fn main() {
         if let Some(p) = log_path {
             let _ = std::fs::write(p, report);
         }
+        return;
+    }
+    if args.iter().any(|a| a == "--gputest") {
+        // What the GPU library of every maker reads off this computer's cards (see `vendors::diagnose`), for
+        // someone with an AMD or Intel card to send back: printed, and in gputest.log beside crash.log.
+        // Needs no administrator rights, and nothing else is started.
+        attach_parent_console();
+        kasumi::logs::note_panics("gpu diagnostic");
+        let mut said = format!("{} Kasumi {} gputest\n", kasumi::logs::stamp(), env!("CARGO_PKG_VERSION"));
+        kasumi::vendors::diagnose(&mut |line| {
+            println!("{line}");
+            said.push_str(line);
+            said.push('\n');
+        });
+        println!("\nWritten to {}", kasumi::logs::folder().join("gputest.log").display());
+        kasumi::logs::append("gputest", said.trim_end());
         return;
     }
     let settings_window = args.iter().any(|a| a == "--settings");

@@ -1,6 +1,7 @@
 //! What Windows itself knows about the graphics card, whoever made it: the performance counters Task Manager
-//! reads (usage and memory) and the temperature some drivers hand to Windows. NVIDIA's own library
-//! (`hw::Nvml`) knows more, so for its cards only the game's share of the memory and which card that is on come from here.
+//! reads (usage and memory) and the temperature some drivers hand to Windows. The maker's own library knows
+//! more (`hw::Nvml`, `amd`, `intel`; see `vendors`), so for the cards it has, only what it leaves unsaid comes from
+//! here: usage and memory always, and the rest where the library has none.
 
 use crate::hw::{GpuReadout, PciPlace, GB};
 use std::collections::HashMap;
@@ -211,6 +212,12 @@ fn cards() -> Vec<Card> {
             place: place(d.AdapterLuid),
         })
         .collect()
+}
+
+/// The cards Windows sees, with the LUID DXGI knows each by, where it is on the PCI bus if Windows says: for a
+/// maker's library that knows its cards by that LUID (Intel's), and for the diagnostic (`vendors::diagnose`).
+pub fn cards_by_luid() -> Vec<(LUID, String, Option<PciPlace>)> {
+    cards().into_iter().map(|c| (c.luid, c.title, c.place)).collect()
 }
 
 // The kernel's side of the graphics driver (d3dkmthk.h), where Task Manager has the temperature from.

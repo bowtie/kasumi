@@ -1,7 +1,8 @@
-//! Hardware readouts for the overlay: GPU usage, temperature, power and memory through NVIDIA's NVML
-//! (nvml.dll, installed with the driver, loaded at run time; `gpu` reads other makers' cards), and CPU usage, RAM and the render API of a
-//! process through ordinary Windows calls. Nothing here touches the game's memory or code: the API is
-//! read from the list of modules the game has loaded.
+//! Hardware readouts for the overlay. GPU usage, temperature, power and memory: what Windows itself knows of any
+//! card is in `gpu`, and what the card's maker knows is in `Nvml` here for NVIDIA (nvml.dll, installed with the
+//! driver, loaded at run time), in `amd` and `intel` for the others; `vendors` picks the one with the game's card.
+//! CPU usage, RAM and the render API of a process come through ordinary Windows calls. Nothing here touches the
+//! game's memory or code: the API is read from the list of modules the game has loaded.
 
 use std::collections::HashMap;
 use std::time::Instant;
@@ -20,7 +21,7 @@ use windows::Win32::System::Threading::{
 
 pub const GB: f64 = 1024.0 * 1024.0 * 1024.0;
 
-#[derive(Default, Clone)]
+#[derive(Default, Clone, PartialEq, Debug)]
 pub struct GpuReadout {
     pub usage_pct: Option<u32>,
     pub temp_c: Option<u32>,
@@ -29,7 +30,8 @@ pub struct GpuReadout {
     pub vram_total_gb: Option<f64>,
     /// The game's own VRAM; NVML often cannot report it under Windows' driver model.
     pub vram_game_gb: Option<f64>,
-    /// What holds the GPU's clocks back, by NVML's bits (see `slowdown_name`).
+    /// What holds the GPU's clocks back, by the bits below, which every maker's library sets the same way
+    /// (see `slowdown_name`).
     pub slowdown: u64,
     /// The card the game runs on, where there are several and that is known.
     pub card: Option<PciPlace>,
@@ -37,10 +39,38 @@ pub struct GpuReadout {
     pub card_name: Option<String>,
 }
 
-/// Where a card is on the PCI bus, by which Windows and NVML can tell that they mean the same one: bus and device.
+impl GpuReadout {
+    /// Takes from `windows` what it leaves unsaid: usage and memory, which the libraries of AMD and Intel don't
+    /// give. What both say stays the library's.
+    pub fn fill_from(&mut self, windows: GpuReadout) {
+        let GpuReadout { usage_pct, temp_c, power_w, vram_used_gb, vram_total_gb, vram_game_gb, slowdown: _, card: _, card_name: _ } = windows;
+        if self.usage_pct.is_none() {
+            self.usage_pct = usage_pct;
+        }
+        if self.temp_c.is_none() {
+            self.temp_c = temp_c;
+        }
+        if self.power_w.is_none() {
+            self.power_w = power_w;
+        }
+        if self.vram_used_gb.is_none() {
+            self.vram_used_gb = vram_used_gb;
+        }
+        if self.vram_total_gb.is_none() {
+            self.vram_total_gb = vram_total_gb;
+        }
+        if self.vram_game_gb.is_none() {
+            self.vram_game_gb = vram_game_gb;
+        }
+    }
+}
+
+/// Where a card is on the PCI bus, by which Windows and its maker's library can tell that they mean the same
+/// one: bus and device.
 pub type PciPlace = (u32, u32);
 
-// NVML's reasons for lower clocks (nvmlClocksEventReason*).
+// NVML's reasons for lower clocks (nvmlClocksEventReason*). They stand for every maker's: NVML's readings need
+// no mapping, and the other libraries set the same bits for the same reasons (`LIMIT_*`).
 const SW_POWER_CAP: u64 = 0x4;
 const HW_SLOWDOWN: u64 = 0x8;
 const SW_THERMAL: u64 = 0x20;
@@ -49,6 +79,16 @@ const HW_POWER_BRAKE: u64 = 0x80;
 const BOARD_LIMIT: u64 = 0x200;
 const RELIABILITY: u64 = 0x400;
 
+/// For a library that says why in its own words. The card draws more power than it may.
+pub const LIMIT_POWER: u64 = SW_POWER_CAP | BOARD_LIMIT;
+/// Too hot.
+pub const LIMIT_HEAT: u64 = SW_THERMAL;
+/// More current than its power supply can give, which counts as a power limit here. NVML has no bit for it.
+pub const LIMIT_CURRENT: u64 = 0x800;
+/// At its voltage limit. Any card at full boost sits there and there is nothing to do about it, so the overlay
+/// never says it (see `widget::gpu_limit`); it is kept apart from the power limits so that it doesn't colour the watts.
+pub const LIMIT_VOLTAGE: u64 = RELIABILITY;
+
 /// The reason worth naming, most serious first. Idle and clocks set by the user are no slowdown.
 pub fn slowdown_name(reasons: u64) -> Option<&'static str> {
     let any = |bits: u64| reasons & bits != 0;
@@ -56,7 +96,7 @@ pub fn slowdown_name(reasons: u64) -> Option<&'static str> {
         Some("heat limit")
     } else if any(HW_POWER_BRAKE) {
         Some("PSU limit")
-    } else if any(SW_POWER_CAP | BOARD_LIMIT) {
+    } else if any(SW_POWER_CAP | BOARD_LIMIT | LIMIT_CURRENT) {
         Some("power limit")
     } else if any(HW_SLOWDOWN) {
         Some("hardware limit")
@@ -194,12 +234,12 @@ unsafe fn load_nvml() -> Option<HMODULE> {
     }
 }
 
-/// Why NVML has no figures.
+/// Why a maker's library has no figures.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum NoFigures {
     /// The game runs on another maker's card.
     OtherCard,
-    /// The driver answers nothing any more: it restarted or was updated, and NVML must be opened again.
+    /// The driver answers nothing any more: it restarted or was updated, and the library must be opened again.
     DriverGone,
 }
 
@@ -290,6 +330,11 @@ impl Nvml {
             }
             Some(Nvml { lib: Some(lib), shutdown, fns, devices })
         }
+    }
+
+    /// Where its cards are, for the diagnostic (see `vendors::diagnose`).
+    pub fn places(&self) -> Vec<Option<PciPlace>> {
+        self.devices.iter().map(|d| d.1).collect()
     }
 
     /// The card at `card`, or the first one where that is not known.
@@ -754,6 +799,13 @@ mod tests {
         status(d, 8)
     }
 
+    prop_compose! {
+        fn any_readout()(usage_pct in any::<Option<u32>>(), temp_c in any::<Option<u32>>(), gb in proptest::array::uniform4(proptest::option::of(0.0..999.0f64)), slowdown in any::<u64>(), card in any::<Option<PciPlace>>(), card_name in any::<Option<String>>()) -> GpuReadout {
+            let [power_w, vram_used_gb, vram_total_gb, vram_game_gb] = gb;
+            GpuReadout { usage_pct, temp_c, power_w, vram_used_gb, vram_total_gb, vram_game_gb, slowdown, card, card_name }
+        }
+    }
+
     proptest! {
         /// Whichever calls the driver still answers, it only counts as gone when it answers none, and a card that is
         /// not its own never makes it look gone.
@@ -767,6 +819,33 @@ mod tests {
             } else {
                 prop_assert_eq!(seen.err(), (answers == 0).then_some(NoFigures::DriverGone));
             }
+        }
+
+        /// Whatever a maker's library and Windows say: a figure of the library stays, one it leaves unsaid is Windows', and
+        /// the limits and the card are never Windows' to say.
+        #[test]
+        fn windows_says_only_what_the_library_leaves_unsaid(library in any_readout(), windows in any_readout()) {
+            let mut both = library.clone();
+            both.fill_from(windows.clone());
+            let want = GpuReadout {
+                usage_pct: library.usage_pct.or(windows.usage_pct),
+                temp_c: library.temp_c.or(windows.temp_c),
+                power_w: library.power_w.or(windows.power_w),
+                vram_used_gb: library.vram_used_gb.or(windows.vram_used_gb),
+                vram_total_gb: library.vram_total_gb.or(windows.vram_total_gb),
+                vram_game_gb: library.vram_game_gb.or(windows.vram_game_gb),
+                ..library
+            };
+            prop_assert_eq!(both, want);
+        }
+
+        /// Whichever limits a library sets at once, the most serious is named: heat, then power or current, then voltage.
+        #[test]
+        fn the_most_serious_limit_is_named(heat in any::<bool>(), power in any::<bool>(), current in any::<bool>(), voltage in any::<bool>()) {
+            let bits = [(heat, LIMIT_HEAT), (power, LIMIT_POWER), (current, LIMIT_CURRENT), (voltage, LIMIT_VOLTAGE)];
+            let set = bits.iter().filter(|b| b.0).fold(0, |all, b| all | b.1);
+            let want = if heat { Some("heat limit") } else if power || current { Some("power limit") } else { voltage.then_some("voltage limit") };
+            prop_assert_eq!(slowdown_name(set), want);
         }
     }
 }
