@@ -432,8 +432,8 @@ impl Settings {
                 .text_size(px(12.5))
                 .text_color(rgb(th().text))
                 .when(open, |d| d.occlude())
-                .child(item("Tags", true))
                 .child(item("Chips", false))
+                .child(item("Tags", true))
         });
 
         // The game screen: dark, with the game or the wallpaper faded on it.

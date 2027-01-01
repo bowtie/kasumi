@@ -13,7 +13,7 @@
 - **A calmer bottom line on the Card.** *Spike* is now a red chip beside the frame time, shown only when a frame hitches.
 - **VSync only means VSync.** Below your monitor's refresh rate, a held frame rate now shows as *FPS limit*.
 - **A tidier figure list.** Its rows glide between Card and Bar, and the small *Both*, *Live* and *Game* buttons take their row's colour and show that a click changes them.
-- **A cleaner Bar.** Only the names are coloured now, and thin lines part the groups. For the old look, right-click the Bar in the settings preview and pick *Chips*.
+- **A second look for the Bar.** With *Tags*, only the names are coloured and thin lines part the groups. Right-click the Bar in the settings preview to pick it, or to go back to *Chips*.
 - **Input latency without Reflex.** The Latency widget estimates how long a mouse or key press takes to reach the screen in games without NVIDIA Reflex. It doesn't count controllers, and shows a dash ten seconds after the last press.
 - **A clearer tray menu.** *Overlay* stands out and turns red while off, ticks and icons are larger, and *Settings* and *Quit* light up in their own colours.
 - **Numbers that don't jolt the Bar.** A number that gains a digit gets its room first, so it never runs over its neighbour, and the room glides back when it's no longer needed. When frame generation starts or stops, the real FPS slides out of the FPS or back into it.
