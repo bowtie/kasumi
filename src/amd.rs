@@ -3,7 +3,7 @@
 //! structure is as AMD's display-library SDK lays them out (include/adl_structures.h, adl_defines.h), and is read the
 //! way PresentMon and LibreHardwareMonitor read it.
 //!
-//! Not yet tried on a real Radeon. It only loads when `vendors::others_enabled` says so, until someone has.
+//! Not yet tried on a real Radeon. A file keeps it from loading, should it go wrong (see `vendors::others_enabled`).
 
 use crate::hw::{GpuReadout, NoFigures, PciPlace, LIMIT_CURRENT, LIMIT_HEAT, LIMIT_POWER};
 use windows::core::{s, w};

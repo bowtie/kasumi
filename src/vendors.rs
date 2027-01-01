@@ -1,7 +1,7 @@
 //! Who made the card the game runs on, and so whose library knows it. Each maker's is asked in turn for the card at a
-//! place on the PCI bus (which `gpu` finds): NVIDIA's through NVML always, AMD's and Intel's only when the file
-//! `%ProgramData%\Kasumi\amd-intel.on` is there (see `others_enabled`), as they have not been tried on real hardware
-//! yet. `Kasumi.exe --gputest` tries every one regardless and says what it reads (`diagnose`).
+//! place on the PCI bus (which `gpu` finds): NVIDIA's through NVML, AMD's and Intel's through their own. Those two
+//! have not been tried on real hardware yet, so the file `%ProgramData%\Kasumi\amd-intel.off` turns them off (see
+//! `others_enabled`). `Kasumi.exe --gputest` tries every one regardless and says what it reads (`diagnose`).
 //!
 //! When a driver goes (it restarted, or was updated) its library answers nothing; it is opened again a few seconds
 //! later, then ever less often while it stays silent, and Windows' figures stand in until then.
@@ -16,15 +16,15 @@ use std::time::{Duration, Instant};
 const RETRY_FIRST: Duration = Duration::from_secs(5);
 const RETRY_LAST: Duration = Duration::from_secs(60);
 
-/// The file that turns the AMD and Intel libraries on, in the logs' folder.
-const OTHERS_ON: &str = "amd-intel.on";
+/// The file that turns the AMD and Intel libraries off, in the logs' folder.
+const OTHERS_OFF: &str = "amd-intel.off";
 
-/// Whether the AMD and Intel libraries are to be loaded in the overlay: only while the file `amd-intel.on` is in
+/// Whether the AMD and Intel libraries are to be loaded in the overlay: always, unless the file `amd-intel.off` is in
 /// `%ProgramData%\Kasumi`. They are written from their headers and from how PresentMon and LibreHardwareMonitor read
-/// them, but no one has run them on the hardware; this keeps them from reaching anyone until someone has compared
-/// their figures with Adrenalin and Arc Control.
+/// them, but no one has run them on the hardware; the file is the way out for someone whose driver they crash in or
+/// misread, as Windows' figures then stand in as before.
 pub fn others_enabled() -> bool {
-    crate::logs::folder().join(OTHERS_ON).exists()
+    !crate::logs::folder().join(OTHERS_OFF).exists()
 }
 
 /// Who made a card.
@@ -130,7 +130,7 @@ pub struct Vendors {
 }
 
 impl Vendors {
-    /// The libraries on this computer, NVIDIA's always and the others when `others` says (see `others_enabled`).
+    /// The libraries on this computer, NVIDIA's always and the others if `others` says (see `others_enabled`).
     pub fn open(others: bool) -> Vendors {
         let wanted = Maker::ALL.into_iter().filter(|m| *m == Maker::Nvidia || others);
         Vendors { libraries: wanted.filter_map(|m| m.open().map(|reader| Library::new(m, reader, Instant::now()))).collect() }
@@ -205,9 +205,9 @@ pub fn diagnose(say: &mut dyn FnMut(&str)) {
     }
     say(&format!(
         "AMD and Intel libraries in the overlay: {}",
-        if others_enabled() { "on (amd-intel.on is there)" } else { "off (no amd-intel.on)" }
+        if others_enabled() { "on" } else { "off (amd-intel.off is there)" }
     ));
-    say(&format!("The file that turns them on: {}", crate::logs::folder().join(OTHERS_ON).display()));
+    say(&format!("The file that turns them off: {}", crate::logs::folder().join(OTHERS_OFF).display()));
     for maker in Maker::ALL {
         let Some(reader) = maker.open() else {
             say(&format!("{}: not on this computer, or it doesn't answer.", maker.name()));

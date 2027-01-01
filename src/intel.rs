@@ -3,7 +3,7 @@
 //! System32; loaded at run time, from there and nowhere else). Every function and structure is as its header lays them
 //! out (igcl_api.h), and is read the way PresentMon and LibreHardwareMonitor read it.
 //!
-//! Not yet tried on a real Intel GPU. It only loads when `vendors::others_enabled` says so, until someone has.
+//! Not yet tried on a real Intel GPU. A file keeps it from loading, should it go wrong (see `vendors::others_enabled`).
 
 use crate::gpu;
 use crate::hw::{GpuReadout, NoFigures, PciPlace, LIMIT_CURRENT, LIMIT_HEAT, LIMIT_POWER, LIMIT_VOLTAGE};
