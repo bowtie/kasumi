@@ -132,26 +132,28 @@ pub unsafe fn draw_latency(gfx: &Gfx, rec: &Record, w: f32, h: f32, cfg: &Config
             ("CPU busy", cpu_color(), cpu_ms, false),
             ("GPU latency", th().gpu_latency(), ms("gpu_lat"), false),
             ("Total latency", bright(), total, false),
-            ("PC latency", th().comment, ms("pc_lat"), true),
-            // Without that, an estimate from Windows' own input events.
+            ("PC latency", th().comment, ms("pc_lat"), false),
+            // Without that, an estimate from Windows' own input events: a dash while there is no input, so its place
+            // never stands empty.
             ("Input (est.)", th().comment, ms("input_lat"), false),
         ]
         .into_iter()
         // Render (the frame up to present) stands in for the three Reflex stages when they are missing.
         .filter(|c| if reflex { c.0 != "Render" } else { !c.3 })
         // The estimate stands in for PC latency until that is known: one of the two, there is room for nine.
-        .filter(|c| c.0 != "PC latency" || c.2.is_some() || ms("input_lat").is_none())
-        .filter(|c| c.0 != "Input (est.)" || !reflex || ms("pc_lat").is_none())
+        .filter(|c| c.0 != "PC latency" || c.2.is_some())
+        .filter(|c| c.0 != "Input (est.)" || ms("pc_lat").is_none())
         // Time to screen is not known for every way of presenting: left out then.
-        .filter(|c| !matches!(c.0, "To screen" | "Input (est.)") || c.2.is_some())
+        .filter(|c| c.0 != "To screen" || c.2.is_some())
         .map(|(n, c, v, _)| (n, c, v))
         .collect();
         for (i, (name, color, value)) in cells.iter().copied().enumerate() {
             cell(&p, PAD + (i % 3) as f32 * (cw + gutter), cw, 268.0 + (i / 3) as f32 * 24.0, name, color, value)?;
         }
-        // The estimate's cell takes the note's line.
-        if !reflex && ms("input_lat").is_none() {
-            p.text("Games with NVIDIA Reflex also show simulation, render submit, present and PC latency.", &g.f_text, PAD, 316.0, soft())?;
+        // The note fills what the cells leave of the last line.
+        if !reflex {
+            let x = PAD + (cells.len() % 3) as f32 * (cw + gutter);
+            p.text("Reflex games also show render stages and PC latency.", &g.f_text, x, 316.0, soft())?;
         }
         // A bar of the latency's parts across the bottom, in the same colours, each as its share of
         // their sum, with no text (the cells above name and time them): the stages with Reflex; without it, the frame up

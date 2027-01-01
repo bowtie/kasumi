@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 use crate::overlay::WIDTH;
-use crate::overlay::bar_parts::{badge, BarKind, BarPiece, chip, Parts, plain};
+use crate::overlay::bar_parts::{badge, BarKind, BarPiece, chip, Pair, Parts, plain};
 use crate::overlay::figures::{Figures, lost_short};
 use crate::overlay::gfx::Gfx;
 use crate::overlay::history::{History, Record};
@@ -35,7 +35,13 @@ pub const BAR_WARN_FADE: Duration = Duration::from_millis(300);
 /// How long a limit highlight takes to fade in or out.
 pub const BAR_LIMIT_FADE: Duration = Duration::from_millis(220);
 
-/// How long a group takes to glide to another width.
+/// How long a group takes to make room for a longer text, which shows only once it fits: quick, so no figure lags.
+const BAR_GROW: Duration = Duration::from_millis(120);
+
+/// How long the real frame rate takes to come in beside the other one, or to go, as frame generation starts or stops.
+const PAIR_ANIM: Duration = Duration::from_millis(350);
+
+/// How long a group takes to glide back to a shorter text's width.
 const BAR_GLIDE: Duration = Duration::from_millis(500);
 
 /// How long a group keeps the room of a longer text, so a figure that goes back and forth (99%, 100%) moves nothing.
@@ -60,15 +66,21 @@ fn toward(now: f32, target: f32, step: f32) -> f32 {
     now + (target - now).clamp(-step, step)
 }
 
-/// The room a group has: the width drawn, and its glide from one width to another.
+/// What has a room of its own: a group, or (true) the second number of its pair.
+type Tenant = (BarGroup, bool);
+
+/// The room a tenant has: the width drawn, and its glide from one width to another.
 struct Fit {
-    group: BarGroup,
+    of: Tenant,
     width: f32,
     from: f32,
     to: f32,
     since: Instant,
     /// The widths its text took in the last `BAR_HOLD` that no later one reached, widest first.
     recent: std::collections::VecDeque<(Instant, f32)>,
+    /// What its pieces last said that had room (name, its colour, value), and the room there was beyond that.
+    said: Vec<(String, u32, Option<String>)>,
+    spare: f32,
 }
 
 /// How far a chip (a group's piece) has faded to its warning colour, and that colour.
@@ -102,6 +114,8 @@ pub struct BarState {
     game: String,
     fits: Vec<Fit>,
     groups: Vec<Growing>,
+    /// How far the real frame rate has come in (0 to 1), and what it last was, to go with.
+    pair: (f32, Option<Pair>),
     /// Where each group is, and the Bar's end (None), while a new order has them change places.
     slides: Slides<Option<BarGroup>>,
     /// How far the GPU and CPU limit highlights have faded in (0 to 1).
@@ -190,6 +204,25 @@ impl BarState {
         }
     }
 
+    /// The real frame rate comes in beside the other one and goes again with its last figures. Returns whether it is on
+    /// its way. A game that generates frames from the start simply has it.
+    fn step_pair(&mut self, groups: &mut [(BarGroup, Vec<BarPiece>)], dt: f32) -> bool {
+        let fresh = self.groups.is_empty();
+        let piece = groups.iter_mut().find(|g| g.0 == BarGroup::Fps).and_then(|g| g.1.first_mut());
+        let now = piece.as_ref().and_then(|p| p.pair.clone());
+        let target = if now.is_some() { 1.0 } else { 0.0 };
+        let (progress, last) = &mut self.pair;
+        *progress = if fresh || piece.is_none() { target } else { toward(*progress, target, dt / PAIR_ANIM.as_secs_f32()) };
+        *last = now.or(last.take()).filter(|_| *progress > 0.0);
+        if last.is_none() {
+            self.fits.retain(|f| f.of != (BarGroup::Fps, true));
+        }
+        if let Some(piece) = piece {
+            piece.pair = last.clone().map(|pair| Pair { open: smoothstep(*progress), ..pair });
+        }
+        *progress != target
+    }
+
     /// Groups that come and go (frame generation, say) grow in and shrink out. While a game runs the
     /// groups it shows from the start are simply there; the ones gone keep their last text to shrink
     /// away with.
@@ -210,11 +243,11 @@ impl BarState {
         self.groups = next;
     }
 
-    /// Each group fits its text (`text_w` wide): it glides to a longer one, and back once the longer one has not been
+    /// Each group fits its text (`text_w` wide): it makes room for a longer one, and back once the longer one has not been
     /// needed for `BAR_HOLD`. Returns the group's width and whether it is still on its way.
-    fn fit(&mut self, group: BarGroup, text_w: f32, now: Instant) -> (f32, bool) {
-        let i = self.fits.iter().position(|f| f.group == group).unwrap_or_else(|| {
-            self.fits.push(Fit { group, width: text_w, from: text_w, to: text_w, since: now, recent: Default::default() });
+    fn fit(&mut self, of: Tenant, text_w: f32, now: Instant) -> (f32, bool) {
+        let i = self.fits.iter().position(|f| f.of == of).unwrap_or_else(|| {
+            self.fits.push(Fit { of, width: text_w, from: text_w, to: text_w, since: now, recent: Default::default(), said: Vec::new(), spare: 0.0 });
             self.fits.len() - 1
         });
         let f = &mut self.fits[i];
@@ -226,12 +259,32 @@ impl BarState {
         }
         f.recent.push_back((now, text_w));
         let target = f.recent[0].1;
-        let t = (now.duration_since(f.since).as_secs_f32() / BAR_GLIDE.as_secs_f32()).min(1.0);
+        let time = if f.to > f.from { BAR_GROW } else { BAR_GLIDE };
+        let t = (now.duration_since(f.since).as_secs_f32() / time.as_secs_f32()).min(1.0);
         f.width = if t < 1.0 { f.from + (f.to - f.from) * smoothstep(t) } else { f.to };
         if target != f.to {
             (f.from, f.to, f.since) = (f.width, target, now);
         }
         (f.width, f.width != f.to)
+    }
+
+    /// While a group (`text_w` wide) has no room yet for what its pieces say, they go on saying what they last did, in the
+    /// same place, so a number never runs over the chip or its neighbour and only what is new appears.
+    fn wait_for_room(&mut self, of: Tenant, text_w: f32, pieces: &mut [BarPiece]) {
+        let Some(f) = self.fits.iter_mut().find(|f| f.of == of) else { return };
+        if text_w <= f.width + 0.01 {
+            let said = |p: &BarPiece| (p.text.clone(), p.color, if let BarKind::Split { tail, .. } = &p.kind { Some(tail.clone()) } else { None });
+            f.said = pieces.iter().map(said).collect();
+            f.spare = f.width - text_w;
+        } else if f.said.len() == pieces.len() {
+            for (piece, (name, color, value)) in pieces.iter_mut().zip(&f.said) {
+                piece.text.clone_from(name);
+                (piece.color, piece.spare) = (*color, Some(f.spare));
+                if let (BarKind::Split { tail, .. }, Some(value)) = (&mut piece.kind, value) {
+                    tail.clone_from(value);
+                }
+            }
+        }
     }
 }
 
@@ -338,15 +391,31 @@ pub unsafe fn lay_out(gfx: &Gfx, rec: &Record, hist: &mut History, cfg: &Config)
         let bar = &mut hist.bar;
         animating |= bar.fade_warnings(&mut groups, bright(), dt);
         bar.follow(rec.s("name").unwrap_or(""));
+        animating |= bar.step_pair(&mut groups, dt);
         bar.step_groups(groups, cfg, dt);
         for i in 0..bar.groups.len() {
             let Growing { group, progress, ref pieces } = bar.groups[i];
-            let pieces = pieces.clone();
+            let mut pieces = pieces.clone();
             let mut text_w = 0.0;
             for piece in &pieces {
                 text_w += parts.width(piece)?;
             }
-            let (width, easing) = bar.fit(group, text_w, Instant::now());
+            let now = Instant::now();
+            let (mut width, mut easing) = bar.fit((group, false), text_w, now);
+            bar.wait_for_room((group, false), text_w, &mut pieces);
+            if let Some(piece) = pieces.first_mut() && let Some(mut pair) = piece.pair.take() {
+                // The second number has a room of its own, so neither number moves the other.
+                let text_w = parts.pair_width(&pair)?;
+                let (room, moving) = bar.fit((group, true), text_w, now);
+                let mut real = [plain(&pair.real, 0)];
+                bar.wait_for_room((group, true), text_w, &mut real);
+                let [real] = real;
+                (pair.spare, pair.real, pair.room) = (real.spare.unwrap_or(room - text_w), real.text, room);
+                pair.wider = parts.name_width(&pair.name)? - parts.name_width(&piece.text)?;
+                width += pair.taken();
+                easing |= moving;
+                piece.pair = Some(pair);
+            }
             animating |= easing || progress < 1.0;
             shown.push(Shown { group, progress, pieces, width });
         }
@@ -471,16 +540,64 @@ mod tests {
             for (text_w, ms) in draws {
                 now += Duration::from_millis(ms);
                 (low, high, last) = (low.min(text_w), high.max(text_w), text_w);
-                let (width, _) = bar.fit(BarGroup::Cpu, text_w, now);
+                let (width, _) = bar.fit((BarGroup::Cpu, false), text_w, now);
                 prop_assert!(width >= low - 0.001 && width <= high + 0.001, "{} outside {} to {}", width, low, high);
             }
             // The same text from here on: the hold runs out, then the glide.
             for wait in [BAR_HOLD, BAR_GLIDE] {
                 now += wait;
-                bar.fit(BarGroup::Cpu, last, now);
+                bar.fit((BarGroup::Cpu, false), last, now);
             }
-            let (width, moving) = bar.fit(BarGroup::Cpu, last, now);
+            let (width, moving) = bar.fit((BarGroup::Cpu, false), last, now);
             prop_assert!((width - last).abs() < 0.001 && !moving, "{} for {}", width, last);
+        }
+
+        /// Whatever a figure says and however far apart the draws are: what is drawn always fits its room, and it is the
+        /// newest text as soon as there was time to make room for it.
+        #[test]
+        fn a_figure_never_says_more_than_it_has_room_for(draws in proptest::collection::vec((0u32..100_000, 1u64..700), 1..80)) {
+            let mut bar = BarState::default();
+            let mut now = Instant::now();
+            // Every character ten wide.
+            let wide = |p: &BarPiece| if let BarKind::Split { tail, .. } = &p.kind { 10.0 * (p.text.len() + tail.len()) as f32 } else { 0.0 };
+            for (value, ms) in draws {
+                now += Duration::from_millis(ms);
+                let newest = chip("CPU", value.to_string(), 0, 0, 0.0);
+                for wait in [Duration::ZERO, BAR_GROW] {
+                    now += wait;
+                    let mut piece = [newest.clone()];
+                    let (width, _) = bar.fit((BarGroup::Cpu, false), wide(&newest), now);
+                    bar.wait_for_room((BarGroup::Cpu, false), wide(&newest), &mut piece);
+                    prop_assert!(wide(&piece[0]) <= width + 0.01, "{} in {}", wide(&piece[0]), width);
+                    prop_assert!(wait.is_zero() || wide(&piece[0]) == wide(&newest), "still waiting");
+                }
+            }
+        }
+
+        /// However often frame generation starts and stops and however far apart the draws are: the real frame rate is
+        /// never opened or closed in a jump, and it is whole, or gone with its room, once there was time for it.
+        #[test]
+        fn the_real_frame_rate_comes_and_goes_smoothly(runs in proptest::collection::vec((any::<bool>(), 0.001f32..0.034, 1usize..60), 1..30)) {
+            let mut bar = BarState::default();
+            let mut before = None;
+            for (on, dt, draws) in runs {
+                for draw in 1..=draws {
+                    let mut piece = chip("FPS", "140".into(), 0, 0, 0.0);
+                    piece.pair = on.then(|| Pair::new("DLSS", 0, "70"));
+                    let mut groups = vec![(BarGroup::Fps, vec![piece])];
+                    let moving = bar.step_pair(&mut groups, dt);
+                    let open = groups[0].1[0].pair.as_ref().map_or(0.0, |p| p.open);
+                    bar.step_groups(groups, &Config::default(), dt);
+                    // The steepest a smoothstep gets is 1.5.
+                    let most = 1.5 * dt / PAIR_ANIM.as_secs_f32() + 0.001;
+                    prop_assert!(before.is_none_or(|was: f32| (open - was).abs() <= most), "{:?} to {}", before, open);
+                    if draw as f32 * dt > PAIR_ANIM.as_secs_f32() + dt {
+                        prop_assert_eq!((moving, open), (false, if on { 1.0 } else { 0.0 }));
+                        prop_assert_eq!(bar.pair.1.is_some(), on);
+                    }
+                    before = Some(open);
+                }
+            }
         }
 
         /// Whatever limits come and go and however far apart the draws are: a highlight never moves away from where

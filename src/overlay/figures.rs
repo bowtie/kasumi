@@ -1,6 +1,6 @@
 //! What the stats panel says about the game: the same figures for the Card and the Bar.
 
-use crate::overlay::bar_parts::{BarPiece, chip};
+use crate::overlay::bar_parts::{BarPiece, chip, Pair};
 use crate::overlay::history::{History, LOW_CUTOFFS, Record};
 use crate::overlay::style::{lows_color, th};
 use crate::overlay::widget::{frame_gen_color, frame_gen_label};
@@ -45,13 +45,13 @@ impl Figures<'_> {
         let color = if lost { th().yellow } else { th().fg };
         let screen = self.rec.s("fps").unwrap_or("0");
         let generated = frame_gen_label(self.rec).zip(self.rec.s("real"));
+        let both = generated.as_ref().filter(|_| shown == FpsShown::Both).map(|(kind, real)| Pair::new(kind, frame_gen_color(self.rec), real));
         let (name, value, tint) = match (generated, shown) {
-            (Some((kind, real)), FpsShown::Both) => (kind, format!("{screen} / {real}"), frame_gen_color(self.rec)),
             (Some((kind, _)), FpsShown::Screen) => (kind, screen.into(), frame_gen_color(self.rec)),
             (Some((_, real)), FpsShown::Real) => ("FPS".into(), real.into(), th().fps()),
-            (None, _) => ("FPS".into(), screen.into(), th().fps()),
+            (None, _) | (_, FpsShown::Both) => ("FPS".into(), screen.into(), th().fps()),
         };
-        chip(&name, value, tint, color, 0.0)
+        BarPiece { pair: both, ..chip(&name, value, tint, color, 0.0) }
     }
 
     pub fn frame(&self) -> BarPiece {
