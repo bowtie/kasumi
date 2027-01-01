@@ -162,9 +162,14 @@ pub fn capitalised(text: &str) -> String {
 }
 
 /// The presentation mode with the variable refresh in brackets. `off` says so too while the display could
-/// but doesn't.
+/// but doesn't. Where the driver only says that it is switched on (AMD's and Intel's), it runs while the game's own
+/// frames go to the display, and not while DWM composes them.
 pub fn mode_text(rec: &Record, mode: &str, off: bool) -> String {
-    match rec.s("vrr") {
+    let said = match rec.s("vrr") {
+        Some("ready") => Some(if mode.ends_with("flip") { "VRR" } else { "off" }),
+        said => said,
+    };
+    match said {
         Some("off") if off => format!("{mode} (VRR off)"),
         None | Some("off") => mode.to_string(),
         Some(name) => format!("{mode} ({name})"),

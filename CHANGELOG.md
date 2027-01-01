@@ -4,6 +4,7 @@
 
 ### New
 - **More from AMD and Intel graphics cards.** Kasumi now asks AMD's and Intel's own drivers for the card's power, its temperature, and whether power or heat is holding it back. Not tested on a real AMD or Intel card yet, so tell us if something looks wrong: run *Kasumi.exe --gputest* and send us *C:\ProgramData\Kasumi\gputest.log*. If it causes trouble, an empty file named *amd-intel.off* in that folder turns it off the next time Kasumi starts.
+- **VRR on AMD and Intel.** *VRR* now shows beside the presentation mode on FreeSync and Intel displays too. Their drivers only say that it's switched on, so Kasumi shows it while the game's frames go straight to the screen. Not tested on a real AMD or Intel card yet.
 - **Frame generation without Reflex.** Kasumi now reads the tags that mark generated frames, so real FPS can show for XeSS, FSR and AMD Fluid Motion Frames where the game or driver sends them. Not tested on a real AMD or Intel card yet.
 - **A crash log.** If Kasumi closes because of an error of its own, it notes what went wrong in *C:\ProgramData\Kasumi\crash.log*. The file stays on your PC, and you can add it to a bug report.
 

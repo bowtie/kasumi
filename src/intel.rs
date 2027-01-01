@@ -7,6 +7,7 @@
 
 use crate::gpu;
 use crate::hw::{GpuReadout, NoFigures, PciPlace, LIMIT_CURRENT, LIMIT_HEAT, LIMIT_POWER, LIMIT_VOLTAGE};
+use crate::vrr::{Display, together};
 use std::cell::Cell;
 use windows::core::{s, w};
 use windows::Win32::Foundation::{FreeLibrary, HMODULE, LUID};
@@ -27,6 +28,13 @@ const NAME: usize = 100;
 const RESERVED: usize = 108;
 const PSUS: usize = 5;
 const FANS: usize = 5;
+/// CTL_DISPLAY_CONFIG_FLAG_DISPLAY_ACTIVE and CTL_DISPLAY_CONFIG_FLAG_DISPLAY_ATTACHED
+const OUTPUT_ON: u32 = 1 | 2;
+/// CTL_INTEL_ARC_SYNC_PROFILE_INVALID and CTL_INTEL_ARC_SYNC_PROFILE_OFF: every other profile refreshes at the game's pace.
+const PROFILE_INVALID: i32 = 0;
+const PROFILE_OFF: i32 = 5;
+/// The most outputs a GPU could have.
+const MOST_OUTPUTS: u32 = 64;
 /// A LUID, as many bytes as Windows writes it in.
 const LUID_BYTES: usize = 8;
 
@@ -204,6 +212,67 @@ struct Properties {
     reserved: [u8; RESERVED],
 }
 
+/// ctl_display_timing_t
+#[repr(C)]
+#[allow(dead_code)] // fields mirror the C layout; not read
+struct Timing {
+    size: u32,
+    version: u8,
+    pixel_clock: u64,
+    lines: [u32; 8],
+    refresh_rate: f32,
+    standard: i32,
+    vic: u8,
+}
+
+/// ctl_display_properties_t
+#[repr(C)]
+#[allow(dead_code)] // fields mirror the C layout; not all are read
+struct OutputProperties {
+    size: u32,
+    version: u8,
+    /// ctl_os_display_encoder_identifier_t, a union as large as a pointer and a size: its first half is Windows' number
+    /// of the monitor, the target id of its display paths.
+    target: u64,
+    other_systems: u64,
+    kind: i32,
+    mux: i32,
+    converter_output: i32,
+    spec: [u8; 3],
+    depths: u32,
+    converter: u32,
+    config: u32,
+    features: [u32; 4],
+    timing: Timing,
+    reserved: [u32; 16],
+}
+
+/// ctl_intel_arc_sync_monitor_params_t
+#[repr(C)]
+#[allow(dead_code)] // fields mirror the C layout; not all are read
+struct SyncMonitor {
+    size: u32,
+    version: u8,
+    supported: bool,
+    least: f32,
+    most: f32,
+    increase: u32,
+    decrease: u32,
+}
+
+/// ctl_intel_arc_sync_profile_params_t
+#[repr(C)]
+#[allow(dead_code)] // fields mirror the C layout; not all are read
+struct SyncProfile {
+    size: u32,
+    version: u8,
+    profile: i32,
+    most: f32,
+    least: f32,
+    increase: u32,
+    decrease: u32,
+}
+
 /// ctl_application_id_t, all zeros: the default ID.
 type Application = [u8; 16];
 
@@ -227,6 +296,13 @@ const _: () = {
     assert!(std::mem::size_of::<Properties>() == 320);
     assert!(std::mem::offset_of!(Properties, adapter_bdf) == 200);
     assert!(std::mem::size_of::<InitArgs>() == 36);
+    assert!(std::mem::size_of::<OutputProperties>() == 200);
+    assert!(std::mem::offset_of!(OutputProperties, target) == 8);
+    assert!(std::mem::offset_of!(OutputProperties, config) == 48);
+    assert!(std::mem::size_of::<SyncMonitor>() == 24);
+    assert!(std::mem::offset_of!(SyncMonitor, supported) == 5);
+    assert!(std::mem::size_of::<SyncProfile>() == 28);
+    assert!(std::mem::offset_of!(SyncProfile, profile) == 8);
 };
 
 /// The functions read, by name.
@@ -236,6 +312,16 @@ struct IgclFns {
     devices: unsafe extern "C" fn(Handle, *mut u32, *mut Handle) -> i32,
     properties: unsafe extern "C" fn(Handle, *mut Properties) -> i32,
     telemetry: unsafe extern "C" fn(Handle, *mut Telemetry) -> i32,
+    outputs: Option<OutputFns>,
+}
+
+/// The functions that say how a monitor refreshes, by name; a driver without them still has the figures.
+#[derive(Clone, Copy)]
+struct OutputFns {
+    list: unsafe extern "C" fn(Handle, *mut u32, *mut Handle) -> i32,
+    properties: unsafe extern "C" fn(Handle, *mut OutputProperties) -> i32,
+    monitor: unsafe extern "C" fn(Handle, *mut SyncMonitor) -> i32,
+    profile: unsafe extern "C" fn(Handle, *mut SyncProfile) -> i32,
 }
 
 /// Two snapshots of the energy counter and the time: the power is what lies between them.
@@ -337,11 +423,20 @@ impl Intel {
                 };
             }
             let init: unsafe extern "C" fn(*mut InitArgs, *mut Handle) -> i32 = sym!(s!("ctlInit"))?;
+            let outputs = || {
+                Some(OutputFns {
+                    list: sym!(s!("ctlEnumerateDisplayOutputs"))?,
+                    properties: sym!(s!("ctlGetDisplayProperties"))?,
+                    monitor: sym!(s!("ctlGetIntelArcSyncInfoForMonitor"))?,
+                    profile: sym!(s!("ctlGetIntelArcSyncProfile"))?,
+                })
+            };
             let fns = IgclFns {
                 close: sym!(s!("ctlClose"))?,
                 devices: sym!(s!("ctlEnumerateDevices"))?,
                 properties: sym!(s!("ctlGetDeviceProperties"))?,
                 telemetry: sym!(s!("ctlPowerTelemetryGet"))?,
+                outputs: outputs(),
             };
             // SAFETY: zeros are a value of every field.
             let mut args: InitArgs = std::mem::zeroed();
@@ -391,6 +486,55 @@ impl Intel {
         last.set(now);
         Ok(r)
     }
+
+    /// Whether variable refresh (Intel's word is Arc Sync) is switched on for `display`; `None` if its monitor can't, or
+    /// hangs on another maker's card.
+    pub fn vrr(&self, display: &Display) -> Option<bool> {
+        let fns = self.fns.as_ref()?.outputs?;
+        together(self.devices.iter().flat_map(|(device, place, _)| {
+            // Windows counts the monitors of each card on its own.
+            let ours = display.targets.iter().filter(|(card, _)| place.is_none() || card.is_none() || card == place);
+            arc_sync(&fns, *device, &ours.map(|t| t.1).collect::<Vec<_>>())
+        }))
+    }
+}
+
+/// Whether variable refresh is switched on for each of the GPU's monitors among `targets` that can.
+fn arc_sync(fns: &OutputFns, device: Handle, targets: &[u32]) -> Vec<bool> {
+    let mut said = Vec::new();
+    if targets.is_empty() {
+        return said;
+    }
+    // SAFETY: the functions are called as the header declares them, on this thread only; zeros are a value of every field.
+    unsafe {
+        let mut n = 0;
+        if (fns.list)(device, &mut n, std::ptr::null_mut()) != SUCCESS || !(1..=MOST_OUTPUTS).contains(&n) {
+            return said;
+        }
+        let mut outputs: Vec<Handle> = vec![std::ptr::null_mut(); n as usize];
+        if (fns.list)(device, &mut n, outputs.as_mut_ptr()) != SUCCESS {
+            return said;
+        }
+        for output in outputs.into_iter().filter(|o| !o.is_null()) {
+            let mut props: OutputProperties = std::mem::zeroed();
+            props.size = std::mem::size_of::<OutputProperties>() as u32;
+            let known = (fns.properties)(output, &mut props) == SUCCESS;
+            if !known || props.config & OUTPUT_ON != OUTPUT_ON || !targets.contains(&(props.target as u32)) {
+                continue;
+            }
+            let mut monitor: SyncMonitor = std::mem::zeroed();
+            monitor.size = std::mem::size_of::<SyncMonitor>() as u32;
+            if (fns.monitor)(output, &mut monitor) != SUCCESS || !monitor.supported {
+                continue;
+            }
+            let mut profile: SyncProfile = std::mem::zeroed();
+            profile.size = std::mem::size_of::<SyncProfile>() as u32;
+            if (fns.profile)(output, &mut profile) == SUCCESS && profile.profile != PROFILE_INVALID {
+                said.push(profile.profile != PROFILE_OFF);
+            }
+        }
+    }
+    said
 }
 
 /// The graphics devices, each with where it is: the LUID the library writes when asked with room for one, looked up
@@ -497,6 +641,48 @@ mod tests {
         SUCCESS
     }
 
+    /// A made-up monitor: the GPU it hangs on, Windows' number for it, whether it is on and can, and its profile.
+    #[derive(Clone, Copy, Debug)]
+    struct Monitor {
+        gpu: usize,
+        target: u32,
+        on: bool,
+        able: bool,
+        profile: i32,
+    }
+    // Handles of monitors count from 1, as those of the GPUs do.
+    thread_local! {
+        static MONITORS: std::cell::RefCell<Vec<Monitor>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    fn monitor_of(output: Handle) -> Monitor {
+        MONITORS.with_borrow(|m| m[output as usize - 1])
+    }
+    unsafe extern "C" fn outputs(gpu: Handle, n: *mut u32, handles: *mut Handle) -> i32 {
+        let own: Vec<usize> = MONITORS.with_borrow(|m| (0..m.len()).filter(|&i| m[i].gpu + 1 == gpu as usize).collect());
+        // SAFETY: asked once for the count, once for as many handles.
+        unsafe {
+            *n = own.len() as u32;
+            if !handles.is_null() {
+                own.iter().enumerate().for_each(|(at, i)| *handles.add(at) = (i + 1) as Handle);
+            }
+        }
+        SUCCESS
+    }
+    unsafe extern "C" fn output_properties(output: Handle, p: *mut OutputProperties) -> i32 {
+        let m = monitor_of(output);
+        // SAFETY: the caller hands in a whole structure, here and below. The rest of the union is not zero.
+        unsafe { ((*p).target, (*p).config) = (u64::from(m.target) | 7 << 32, if m.on { OUTPUT_ON } else { 0 }) };
+        SUCCESS
+    }
+    unsafe extern "C" fn sync_monitor(output: Handle, p: *mut SyncMonitor) -> i32 {
+        unsafe { (*p).supported = monitor_of(output).able };
+        SUCCESS
+    }
+    unsafe extern "C" fn sync_profile(output: Handle, p: *mut SyncProfile) -> i32 {
+        unsafe { (*p).profile = monitor_of(output).profile };
+        SUCCESS
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig { failure_persistence: None, ..Default::default() })]
 
@@ -545,7 +731,7 @@ mod tests {
             let gpus: Vec<Gpu> = (0..3).map(|i| Gpu { answers: Cell::new(true), energy: Cell::new(5000.0), time: Cell::new(1.7e9), degrees: 40.0 + i as f64 }).collect();
             let place = |i: usize| (i as u32 + 1, 0);
             let devices = gpus.iter().enumerate().map(|(i, g)| (g as *const Gpu as Handle, Some(place(i)), Cell::new(None))).collect();
-            let intel = Intel { lib: None, api: None, fns: Some(IgclFns { close, devices: no_devices, properties: no_properties, telemetry }), devices };
+            let intel = Intel { lib: None, api: None, fns: Some(IgclFns { close, devices: no_devices, properties: no_properties, telemetry, outputs: None }), devices };
             let mut read = [false; 3];
             for (i, watts, seconds, event) in steps {
                 let Some(gpu) = gpus.get(i) else {
@@ -571,6 +757,21 @@ mod tests {
             }
         }
 
+        /// Whatever monitors hang on which GPU, two with the same number among them: variable refresh is on for a display if
+        /// it is for a monitor of its own that can, off if it is for none of those, and nothing is said without one.
+        #[test]
+        fn variable_refresh_is_that_of_the_displays_own_monitors(all in proptest::collection::vec((0..2usize, 0..3u32, any::<bool>(), any::<bool>(), 0..8i32), 0..7), shown in proptest::collection::vec((0..3usize, 0..3u32), 0..3)) {
+            let all: Vec<Monitor> = all.into_iter().map(|(gpu, target, on, able, profile)| Monitor { gpu, target, on, able, profile }).collect();
+            MONITORS.set(all.clone());
+            let place = |gpu: usize| Some((gpu as u32 + 1, 0));
+            let fns = OutputFns { list: outputs, properties: output_properties, monitor: sync_monitor, profile: sync_profile };
+            let fns = IgclFns { close, devices: no_devices, properties: no_properties, telemetry, outputs: Some(fns) };
+            let intel = Intel { lib: None, api: None, fns: Some(fns), devices: (0..2).map(|i| ((i + 1) as Handle, place(i), Cell::new(None))).collect() };
+            let display = Display { name: String::new(), targets: shown.iter().map(|&(gpu, target)| (place(gpu), target)).collect() };
+            let able: Vec<_> = all.iter().filter(|m| shown.contains(&(m.gpu, m.target)) && m.on && m.able && m.profile != PROFILE_INVALID).collect();
+            prop_assert_eq!(intel.vrr(&display), (!able.is_empty()).then(|| able.iter().any(|m| m.profile != PROFILE_OFF)));
+        }
+
         /// Whatever devices the library has and cards Windows sees: every graphics device is listed once, with the place of
         /// the card with its LUID, or none where Windows has no such card.
         #[test]
@@ -579,7 +780,7 @@ mod tests {
             let windows: Vec<_> = there.iter().enumerate().filter(|(_, (_, d))| d.1)
                 .map(|(i, (l, _))| (LUID { LowPart: *l as u32, HighPart: (*l >> 32) as i32 }, String::new(), Some((i as u32, 0)))).collect();
             let want: Vec<_> = there.values().enumerate().filter(|(_, d)| d.0).map(|(i, d)| ((i + 1) as Handle, d.1.then_some((i as u32, 0)))).collect();
-            let fns = IgclFns { close, devices: listed, properties: described, telemetry };
+            let fns = IgclFns { close, devices: listed, properties: described, telemetry, outputs: None };
             prop_assert_eq!(devices(&fns, 1usize as Handle, &windows), (!want.is_empty()).then_some(want));
         }
     }

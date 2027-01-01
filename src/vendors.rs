@@ -9,12 +9,16 @@
 use crate::amd::Amd;
 use crate::hw::{GpuReadout, NoFigures, Nvml, PciPlace};
 use crate::intel::Intel;
+use crate::vrr::Display;
 use std::time::{Duration, Instant};
 
 /// How long after a library stopped answering before it is opened again. Each time it has no figures after that, it
 /// takes twice as long, up to the second: one that never answers for a card is not opened over and over.
 const RETRY_FIRST: Duration = Duration::from_secs(5);
 const RETRY_LAST: Duration = Duration::from_secs(60);
+
+/// How long what a library said of a display's variable refresh is kept: it only changes when someone changes it.
+const VRR_KEPT: Duration = Duration::from_secs(3);
 
 /// The file that turns the AMD and Intel libraries off, in the logs' folder.
 const OTHERS_OFF: &str = "amd-intel.off";
@@ -64,6 +68,12 @@ trait Reader: Send {
 
     /// Where its cards are, each if the library says.
     fn places(&self) -> Vec<Option<PciPlace>>;
+
+    /// Whether variable refresh is switched on for a display; `None` if it can't or the library doesn't say. NVIDIA's
+    /// says more, through another library (`vrr::Nvidia`).
+    fn vrr(&self, _: &Display) -> Option<bool> {
+        None
+    }
 }
 
 impl Reader for Nvml {
@@ -84,6 +94,10 @@ impl Reader for Amd {
     fn places(&self) -> Vec<Option<PciPlace>> {
         Amd::places(self)
     }
+
+    fn vrr(&self, display: &Display) -> Option<bool> {
+        Amd::vrr(self, display)
+    }
 }
 
 impl Reader for Intel {
@@ -93,6 +107,10 @@ impl Reader for Intel {
 
     fn places(&self) -> Vec<Option<PciPlace>> {
         Intel::places(self)
+    }
+
+    fn vrr(&self, display: &Display) -> Option<bool> {
+        Intel::vrr(self, display)
     }
 }
 
@@ -127,13 +145,15 @@ impl Library {
 pub struct Vendors {
     /// NVIDIA's first, as the one that has been tried; then the others that are there.
     libraries: Vec<Library>,
+    /// The display last asked about, when, and whether variable refresh is switched on for it.
+    vrr: Option<(String, Instant, Option<bool>)>,
 }
 
 impl Vendors {
     /// The libraries on this computer, NVIDIA's always and the others if `others` says (see `others_enabled`).
     pub fn open(others: bool) -> Vendors {
         let wanted = Maker::ALL.into_iter().filter(|m| *m == Maker::Nvidia || others);
-        Vendors { libraries: wanted.filter_map(|m| m.open().map(|reader| Library::new(m, reader, Instant::now()))).collect() }
+        Vendors { libraries: wanted.filter_map(|m| m.open().map(|reader| Library::new(m, reader, Instant::now()))).collect(), vrr: None }
     }
 
     /// Whether no library answered.
@@ -166,6 +186,21 @@ impl Vendors {
             }
         }
         None
+    }
+
+    /// Whether variable refresh is switched on for the display Windows calls `name`, from AMD's or Intel's library;
+    /// `None` if it can't, or neither knows it.
+    pub fn vrr(&mut self, name: &str, now: Instant) -> Option<bool> {
+        if !self.has(Maker::Amd) && !self.has(Maker::Intel) {
+            return None;
+        }
+        if let Some((_, _, said)) = self.vrr.as_ref().filter(|(n, at, _)| n == name && now.duration_since(*at) < VRR_KEPT) {
+            return *said;
+        }
+        let display = crate::vrr::displays().into_iter().find(|d| d.name == name);
+        let said = display.and_then(|d| self.libraries.iter().filter_map(|l| l.reader.as_ref()).find_map(|r| r.vrr(&d)));
+        self.vrr = Some((name.to_string(), now, said));
+        said
     }
 
     /// Whether a library that stopped answering is due to be opened again.
@@ -208,6 +243,12 @@ pub fn diagnose(say: &mut dyn FnMut(&str)) {
         if others_enabled() { "on" } else { "off (amd-intel.off is there)" }
     ));
     say(&format!("The file that turns them off: {}", crate::logs::folder().join(OTHERS_OFF).display()));
+    let displays = crate::vrr::displays();
+    let nvidia = crate::vrr::Nvidia::open();
+    for display in &displays {
+        let said = nvidia.as_ref().and_then(|n| n.state_of(&display.name)).unwrap_or("not one of its displays, or it can't");
+        say(&format!("{}: variable refresh now, NVIDIA: {said}", display.name));
+    }
     for maker in Maker::ALL {
         let Some(reader) = maker.open() else {
             say(&format!("{}: not on this computer, or it doesn't answer.", maker.name()));
@@ -229,6 +270,16 @@ pub fn diagnose(say: &mut dyn FnMut(&str)) {
                 Err(NoFigures::DriverGone) => String::from("answers nothing"),
             };
             say(&format!("  {}: {said}", where_is(place)));
+        }
+        if maker != Maker::Nvidia {
+            for display in &displays {
+                let said = match reader.vrr(display) {
+                    Some(true) => "switched on",
+                    Some(false) => "switched off",
+                    None => "not one of its displays, or it can't",
+                };
+                say(&format!("  {}: variable refresh {said} {:x?}", display.name, display.targets));
+            }
         }
     }
 }
@@ -291,7 +342,7 @@ mod tests {
             let asked: [Arc<AtomicU32>; 3] = Default::default();
             let fake = |number: usize| Box::new(Fake { number, answer: answers[number].clone(), asked: asked[number].clone() }) as Box<dyn Reader + Send>;
             let mut now = Instant::now();
-            let mut all = Vendors { libraries: Maker::ALL.into_iter().enumerate().map(|(i, m)| Library::new(m, fake(i), now)).collect() };
+            let mut all = Vendors { libraries: Maker::ALL.into_iter().enumerate().map(|(i, m)| Library::new(m, fake(i), now)).collect(), vrr: None };
             // When each is due while it is gone, and how long it is let go next.
             let mut due: [Option<Instant>; 3] = [None; 3];
             let mut wait = [5u64; 3];

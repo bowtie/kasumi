@@ -14,7 +14,7 @@
 //! call to GPU work complete, ms; not for kernel-only presents), to_screen (present start to on
 //! screen, ms), cap (the fps a limiter holds the game to, when known), and hardware fields
 //! gpu_name (the card the game runs on), gpu_util, gpu_temp, gpu_power, vram_used, vram_total, vram_game, gpu_limit (what holds
-//! the GPU's clocks back), cpu_pct, cpu_core (the busiest core), cpu_game, vrr (its name, or off, where the display can), ram_used,
+//! the GPU's clocks back), cpu_pct, cpu_core (the busiest core), cpu_game, vrr (its name while it runs, ready where it is switched on and the driver doesn't say whether it runs, or off, where the display can), ram_used,
 //! ram_total, ram_game (GB, %, degrees C, W; sent even while waiting for a game). The frame times,
 //! present gaps and latency series travel beside the line as typed [`Frames`] samples.
 //!
@@ -206,7 +206,7 @@ struct HwWorker {
     windows_gpu: Option<crate::gpu::WindowsGpu>,
     system: crate::hw::System,
     slowdowns: crate::hw::Slowdowns,
-    vrr: Option<crate::vrr::Vrr>,
+    nvidia_vrr: Option<crate::vrr::Nvidia>,
 }
 unsafe impl Send for HwWorker {}
 
@@ -248,7 +248,7 @@ pub fn run(stop: &AtomicBool, on_line: &mut dyn FnMut(&str, Frames) -> bool) -> 
     let hw_stop = HwStop(Arc::new(AtomicBool::new(false)));
     {
         let (fields, pid_cell, stop_flag) = (hw_fields.clone(), hw_pid.clone(), hw_stop.0.clone());
-        let worker = HwWorker { vendors, windows_gpu, system, slowdowns: Default::default(), vrr: crate::vrr::Vrr::open() };
+        let worker = HwWorker { vendors, windows_gpu, system, slowdowns: Default::default(), nvidia_vrr: crate::vrr::Nvidia::open() };
         let window_cell = hw_window.clone();
         std::thread::spawn(move || {
             crate::thread_cpu::name_current("hardware");
@@ -291,10 +291,12 @@ pub fn run(stop: &AtomicBool, on_line: &mut dyn FnMut(&str, Frames) -> bool) -> 
                 }
                 let mut text = hw_record(gpu, worker.system.read(game_pid));
                 let window = window_cell.load(Ordering::Relaxed);
-                if window != 0
-                    && let Some(state) = worker.vrr.as_ref().and_then(|v| v.state_at(windows::Win32::Foundation::HWND(window as *mut _)))
-                {
-                    let _ = write!(text, "{SEP}vrr={state}");
+                if window != 0 && let Some(display) = crate::vrr::display_of(windows::Win32::Foundation::HWND(window as *mut _)) {
+                    let running = worker.nvidia_vrr.as_ref().and_then(|v| v.state_of(&display));
+                    let state = running.or_else(|| worker.vendors.vrr(&display, Instant::now()).map(|on| if on { "ready" } else { "off" }));
+                    if let Some(state) = state {
+                        let _ = write!(text, "{SEP}vrr={state}");
+                    }
                 }
                 *fields.lock().unwrap_or_else(|e| e.into_inner()) = text;
                 std::thread::sleep(HW_INTERVAL);
